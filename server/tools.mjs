@@ -299,7 +299,9 @@ async function input(ctx, s, method, target, opts, send) {
 			const front = await openedByTakeover(ctx, target, m);
 			if (front) return openedReply(method, front, why);
 			const hint = /cannot save the current foreground window/.test(m)
-				? " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
+				? method === "element_set_value"
+					? " No window is in the foreground to hand focus back to. Click the field with element_click and send the text with type_text to its window (both can run in the background), or ask the user."
+					: " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
 				: /refused to activate the exact target window/.test(m)
 					? " Windows' foreground lock refused this time (it is intermittent). Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once."
 					: "";

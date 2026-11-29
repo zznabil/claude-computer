@@ -345,3 +345,15 @@ test("#3 a read-only call's timeout says nothing was sent; an input call's says 
 	impl.axSetValue = never;
 	await assert.rejects(start("element_set_value", { ref: "e1", value: "x" }), /cancelled\. Input may have been partly delivered/);
 });
+
+test("#5 a failed takeover in the set_value fallback does not suggest element_set_value again", async () => {
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 1 characters, but the field now reads ""');
+	};
+	impl.axKeyChord = async (ref, keys, opts) => {
+		throw new Error(opts.takeover ? "InputFailed: cannot save the current foreground window" : "BackgroundUnavailable: needs focus; nothing was sent");
+	};
+	const failed = await start("element_set_value", { ref: "e4", value: "x" }).catch(e => e.message);
+	assert.match(failed, /cannot save the current foreground window.*element_click.*type_text/s);
+	assert.doesNotMatch(failed, /Use an AX route/);
+});
