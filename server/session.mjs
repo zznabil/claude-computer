@@ -89,6 +89,8 @@ export function createWorkerSession() {
 		);
 
 	const target = {
+		// Resolves once the worker sent its capabilities; refuse rules read them synchronously.
+		ready,
 		get escapeStops() {
 			return state.escapeStops;
 		},
@@ -140,8 +142,17 @@ export async function getSession(kind, runMs) {
 			? createWorkerSession()
 			: new native.DesktopSession({ escapeStopKey: ESCAPE_KEY });
 	}
-	live[kind].setRunDeadline(runMs);
-	return live[kind];
+	const s = live[kind];
+	if (s.ready) {
+		try {
+			await s.ready;
+		} catch (error) {
+			if (live[kind] === s) live[kind] = undefined;
+			throw error;
+		}
+	}
+	s.setRunDeadline(runMs);
+	return s;
 }
 
 /** The open session of a kind, if any, without creating one. */
