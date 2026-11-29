@@ -36,3 +36,15 @@ Baseline: `v0.3.2` (`2615f5a`)
 | Script | this commit | `node test/live-issues-excel.mjs` full | exit 0, no crash | `find()` logs AX errors instead of crashing; `dismiss()` tries keys, then the OK button; no Excel left running |
 
 **E verdict: NO.** After the #4 "delivered" reply, the target app is unreachable through this server until a human closes the message box: input fails with InputBusy and AX calls time out. Likely cause: the abandoned `axPerform` still holds the addon's input lock and Excel's UIA provider. #5 and #8 could not run after #4 for the same reason.
+
+### E rerun on `d73b608` (main session in a child process)
+
+| Case | Result | Evidence |
+| :--- | :--- | :--- |
+| Full `node test/live-issues-excel.mjs` | PASS, exit 0, no Excel left | #4 message box `dismissed: enter`; #8 "Bold" first (3417 ms), exact only "Bold"; #5 `value set on e128 by clicking it, selecting its text and typing` (155 ms); #9 found `Rename Sheet` |
+| `screenshot` of a scratch WinForms window | **FAIL (blocking regression)** | `The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object`: `fork()` uses JSON IPC, so the frame's `Uint8Array` arrives as a plain object |
+| Hard kill of the server (`taskkill /F`) | PASS | worker pid 3860 gone within 3 s; no orphan |
+| Fork cost | PASS | first main call 81 ms; `ax_tree` after `reset_session` 91 ms |
+| `npm test` | PASS 43/43, but it does not cover this path | unit tests use the in-process stand-in (`mocked`), so the worker IPC is untested |
+
+**E verdict: NO** until screenshots work again through the worker.
