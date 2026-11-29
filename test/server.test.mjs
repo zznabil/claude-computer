@@ -1,0 +1,115 @@
+// Server-layer behaviour against a stand-in addon: no native code, no desktop.
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+
+process.env.COMPUTER_CALL_TIMEOUT_MS = "2000";
+process.env.COMPUTER_AX_TIMEOUT_MS = "150";
+process.env.COMPUTER_TAKEOVER = "fallback";
+const { callTool, cancelRequest, shutdown, useNative } = await import("../server/tools.mjs");
+
+const never = () => new Promise(() => {});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** What the fake sessions do; each test overrides the methods it needs. */
+let impl;
+let sessions;
+let log;
+class FakeSession {
+	constructor() {
+		sessions.push(this);
+		this.closed = false;
+		return new Proxy(this, {
+			get(target, key) {
+				if (key in target) return target[key];
+				if (typeof key !== "string" || key === "then") return undefined;
+				return async (...args) => {
+					log.push([key, ...args]);
+					if (!impl[key]) throw new Error(`fake has no ${key}`);
+					return impl[key](...args);
+				};
+			},
+		});
+	}
+	capabilities = { backend: "fake", takeover: true };
+	screenState = {};
+	escapeStops = 0;
+	setRunDeadline() {}
+	cancel() {}
+	close() {
+		this.closed = true;
+		return impl.close ? impl.close() : Promise.resolve();
+	}
+}
+useNative({ DesktopSession: FakeSession });
+
+let nextId = 0;
+const start = (name, args = {}, requestId = ++nextId) => callTool(name, args, { requestId });
+const textOf = r => r.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+const run = async (name, args) => textOf(await start(name, args));
+const called = name => log.filter(c => c[0] === name);
+
+beforeEach(async () => {
+	await shutdown(10);
+	impl = { listWindows: async () => [] };
+	sessions = [];
+	log = [];
+});
+
+// ---------- #3: a stuck UI Automation call must not wedge the server ----------
+test("#3 a hung accessibility read times out at the AX deadline and the next call gets a new session", async () => {
+	impl.axSnapshot = never;
+	await assert.rejects(start("ax_tree", { target: "1" }), /^Error: Timeout: ax_tree did not finish within 150 ms.*session was recycled/s);
+	assert.equal(sessions[0].closed, true);
+	impl.axSnapshot = async () => ({ text: "- window", nodeCount: 1 });
+	assert.match(await run("ax_tree", { target: "1" }), /- window/);
+	assert.equal(sessions.length, 2);
+});
+
+test("#3 list_windows answers while another call is stuck", async () => {
+	impl.axQuery = never;
+	impl.listWindows = async () => [{ id: "7", app: "a", title: "t" }];
+	const stuck = start("ax_find", { target: "1" });
+	stuck.catch(() => {});
+	const t0 = Date.now();
+	assert.match(await run("list_windows"), /"id": "7"/);
+	assert.ok(Date.now() - t0 < 100, "did not wait for the stuck call");
+	await assert.rejects(stuck, /Timeout: ax_find/);
+});
+
+test("#3 reset_session succeeds at once when the old worker will not close, and fails the stuck call", async () => {
+	impl.axQuery = never;
+	impl.close = async () => {
+		throw new Error("Timeout: timed out closing native desktop worker");
+	};
+	const stuck = start("ax_find", { target: "1" });
+	const failed = assert.rejects(stuck, /Cancelled: ax_find: reset_session closed the session/);
+	await sleep(20);
+	const reply = await run("reset_session");
+	assert.match(reply, /^session closed\nwarning: .*abandoned.*timed out closing/);
+	await failed;
+});
+
+test("#3 a client cancel frees the queue even when the native call ignores it", async () => {
+	impl.typeText = never;
+	impl.listDisplays = async () => [];
+	impl.axFocused = async () => null;
+	const stuck = start("type_text", { target: "1", text: "x" }, "req-a");
+	const skipped = start("type_text", { target: "1", text: "y" }, "req-b");
+	const first = assert.rejects(stuck, /Cancelled: type_text: the client cancelled/);
+	const second = assert.rejects(skipped, /cancelled before it started; nothing was sent/);
+	await sleep(20);
+	cancelRequest("req-b");
+	cancelRequest("req-a");
+	await first;
+	await second;
+	assert.equal(called("typeText").length, 1, "the cancelled queued call sent nothing");
+	assert.equal(await run("ax_focused"), "null");
+});
+
+test("#3 a native reply that its worker is still busy recycles the session", async () => {
+	impl.click = async () => {
+		throw new Error("AxUnconfirmed: desktop action may already have been sent, but the operation did not reply in time; inspect before retrying");
+	};
+	await assert.rejects(start("click", { target: "1", x: 1, y: 1 }), /did not reply in time.*session was recycled/s);
+	assert.equal(sessions[0].closed, true);
+});

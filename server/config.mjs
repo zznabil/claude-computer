@@ -68,6 +68,7 @@ export const SETTINGS = {
 	max_width: pickSetting("max_width", "COMPUTER_MAX_WIDTH", positive, 1366),
 	max_height: pickSetting("max_height", "COMPUTER_MAX_HEIGHT", positive, 768),
 	call_timeout_ms: pickSetting("call_timeout_ms", "COMPUTER_CALL_TIMEOUT_MS", positive, 120000),
+	ax_timeout_ms: pickSetting("ax_timeout_ms", "COMPUTER_AX_TIMEOUT_MS", positive, 30000),
 	install_timeout_ms: pickSetting("install_timeout_ms", "COMPUTER_INSTALL_TIMEOUT_MS", positive, 600000),
 };
 export const SETTING_SOURCES = sources;
