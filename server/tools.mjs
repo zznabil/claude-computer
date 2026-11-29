@@ -131,7 +131,7 @@ async function watchAction(ctx, label, targetId, action) {
 		if (pid === undefined && !found.some(w => w.focused)) continue;
 		await Promise.race([done, sleep(WATCH_MS)]);
 		if (outcome) break;
-		dropSession("main");
+		await dropSession("main", 300);
 		return [
 			`${label}: delivered. It had not returned because a new window opened: ${describeOpened(found)}. Do not repeat it.`,
 			RECYCLED,
@@ -142,7 +142,7 @@ async function watchAction(ctx, label, targetId, action) {
 	const message = outcome.error?.message ?? String(outcome.error);
 	if (!found.length) throw outcome.error;
 	if (pid !== undefined && /UI Automation failed|AxUnconfirmed|did not reply/.test(message)) {
-		dropSession("main");
+		await dropSession("main", 300);
 		return [
 			`${label}: delivered. The native call then reported "${message}", but a new window opened: ${describeOpened(found)}. Do not repeat it.`,
 			RECYCLED,

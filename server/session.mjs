@@ -1,18 +1,24 @@
 // Native desktop sessions and their recovery.
 //
 // Each DesktopSession runs every request on one native worker thread. A UI
-// Automation call that never returns blocks that thread for good: cancel()
-// cannot interrupt it and close() times out. So a stuck session is abandoned and
-// the next call opens a fresh one. Stateless reads (window, display and
-// application listings) use a second session, so they never wait behind a UIA
-// call or an input call.
+// Automation call that never returns blocks that thread for good and can hold
+// the addon's process-wide input lock: cancel() cannot interrupt it and close()
+// times out. So the "main" native session runs in a child process that can be
+// killed when abandoned, releasing every native lock. Stateless reads (window,
+// display and application listings) use an in-process "probe" session so they
+// never wait behind a UIA or input call.
 
+import { fork } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadNative } from "./native.mjs";
 
 /** Sessions with one key share the physical-Escape count, so recycling never loses a stop. */
 const ESCAPE_KEY = `claude-computer-${process.pid}`;
+const WORKER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "session-worker.mjs");
 
 let native;
+let mocked = false;
 const live = { main: undefined, probe: undefined };
 const listeners = [];
 let log = () => {};
@@ -24,6 +30,7 @@ export function setSessionLogger(fn) {
 /** Test hook: use a stand-in for the native addon. */
 export function useNative(addon) {
 	native = addon;
+	mocked = true;
 }
 
 export async function getNative() {
@@ -31,10 +38,103 @@ export async function getNative() {
 	return native;
 }
 
+function createWorkerSession() {
+	const child = fork(WORKER_PATH, [ESCAPE_KEY], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+	let nextId = 1;
+	const pending = new Map();
+	const state = { escapeStops: 0, capabilities: {}, screenState: undefined, exited: false };
+
+	const failAll = why => {
+		for (const { reject } of pending.values()) reject(new Error(why));
+		pending.clear();
+	};
+
+	const ready = new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", (code, signal) => {
+			state.exited = true;
+			const why = `native desktop worker exited (code=${code}, signal=${signal})`;
+			reject(new Error(why));
+			failAll(why);
+		});
+		child.on("message", msg => {
+			if (!msg || typeof msg !== "object") return;
+			if (msg.meta) Object.assign(state, msg.meta);
+			if (msg.type === "log") log(msg.message);
+			else if (msg.type === "ready") resolve();
+			else if (msg.type === "reply") {
+				const entry = pending.get(msg.id);
+				if (!entry) return;
+				pending.delete(msg.id);
+				if (msg.ok) entry.resolve(msg.result);
+				else entry.reject(new Error(msg.message));
+			}
+		});
+	});
+
+	const call = (method, ...args) =>
+		ready.then(
+			() =>
+				new Promise((resolve, reject) => {
+					if (state.exited || !child.connected) return reject(new Error("native desktop worker is closed"));
+					const id = nextId++;
+					pending.set(id, { resolve, reject });
+					child.send({ id, method, args });
+				}),
+		);
+
+	const target = {
+		get escapeStops() {
+			return state.escapeStops;
+		},
+		get capabilities() {
+			return state.capabilities;
+		},
+		get screenState() {
+			return state.screenState;
+		},
+		setRunDeadline(ms) {
+			if (!state.exited && child.connected) {
+				ready.then(() => {
+					if (!state.exited && child.connected) child.send({ id: 0, method: "setRunDeadline", args: [ms] });
+				}).catch(() => {});
+			}
+		},
+		cancel() {
+			if (!state.exited && child.connected) {
+				try {
+					child.send({ id: 0, method: "cancel", args: [] });
+				} catch {}
+			}
+		},
+		close() {
+			return call("close").catch(() => {});
+		},
+		kill() {
+			if (!state.exited) {
+				try {
+					child.kill("SIGKILL");
+				} catch {}
+			}
+		},
+	};
+
+	return new Proxy(target, {
+		get(obj, prop) {
+			if (prop === "then" || prop in obj || typeof prop === "symbol") return obj[prop];
+			return (...args) => call(prop, ...args);
+		},
+	});
+}
+
 /** The "main" session holds screenshot frames and element refs; "probe" serves stateless reads. */
 export async function getSession(kind, runMs) {
 	await getNative();
-	live[kind] ??= new native.DesktopSession({ escapeStopKey: ESCAPE_KEY });
+	if (!live[kind]) {
+		live[kind] = kind === "main" && !mocked
+			? createWorkerSession()
+			: new native.DesktopSession({ escapeStopKey: ESCAPE_KEY });
+	}
 	live[kind].setRunDeadline(runMs);
 	return live[kind];
 }
@@ -49,6 +149,7 @@ export function onMainDropped(fn) {
 
 /**
  * Drop a session now and close it without waiting for a stuck worker.
+ * Kills a stuck child-process worker so process-wide native locks are freed.
  * Resolves to undefined once closed, or to why it did not close within ms.
  */
 export function dropSession(kind, ms = 2500) {
@@ -64,8 +165,12 @@ export function dropSession(kind, ms = 2500) {
 		() => undefined,
 		error => error?.message ?? String(error),
 	);
+	const killMs = typeof session.kill === "function" ? Math.min(ms, 300) : ms;
 	const late = new Promise(resolve => {
-		timer = setTimeout(() => resolve(`it did not close within ${ms} ms`), ms);
+		timer = setTimeout(() => {
+			if (typeof session.kill === "function") session.kill();
+			resolve(`it did not close within ${killMs} ms`);
+		}, killMs);
 		timer.unref();
 	});
 	return Promise.race([closed, late]).then(why => {

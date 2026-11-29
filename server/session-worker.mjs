@@ -1,0 +1,30 @@
+// Child process host for the main DesktopSession.
+// Running the native addon in a separate OS process lets dropSession() kill a
+// wedged UI Automation / InputBusy worker and release its process-wide locks.
+
+import { loadNative } from "./native.mjs";
+
+const escapeStopKey = process.argv[2];
+const { native } = await loadNative(msg => process.send?.({ type: "log", message: msg }));
+const session = new native.DesktopSession({ escapeStopKey });
+
+const meta = () => ({
+	escapeStops: session.escapeStops,
+	capabilities: session.capabilities,
+	screenState: session.screenState,
+});
+
+process.on("message", async msg => {
+	if (!msg || typeof msg !== "object") return;
+	const { id, method, args = [] } = msg;
+	try {
+		const result = await session[method](...args);
+		process.send?.({ type: "reply", id, ok: true, result, meta: meta() });
+		if (method === "close") process.exit(0);
+	} catch (error) {
+		process.send?.({ type: "reply", id, ok: false, message: error?.message ?? String(error), meta: meta() });
+		if (method === "close") process.exit(1);
+	}
+});
+
+process.send?.({ type: "ready", meta: meta() });
