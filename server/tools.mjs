@@ -5,7 +5,8 @@
 // (setting "refuse").
 
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
-import { dropSession, getNative, getSession as openSession, peekSession, setSessionLogger, useNative } from "./session.mjs";
+import { describeOpened, openedSince, snapshotWindows } from "./windows.mjs";
+import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
@@ -86,6 +87,66 @@ async function getSession(ctx) {
 async function getProbe(ctx) {
 	ctx.used.add("probe");
 	return openSession("probe", ctx.budget);
+}
+
+/** Window each element ref was read from, to tell which process an action on it belongs to. */
+const refTargets = new Map();
+onMainDropped(() => refTargets.clear());
+const noteRefs = (target, refs) => {
+	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
+};
+
+/** How often a pending accessibility action is checked for a window it opened. */
+const WATCH_MS = Math.max(10, Math.min(250, Math.floor(AX_MS / 5)));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/**
+ * Run a UI Automation action that can block while the app shows a modal dialog
+ * (Win32 Invoke is synchronous). A new window of the target's process ends the
+ * wait: the action was delivered, and the blocked worker is abandoned.
+ * Resolves to the report lines.
+ */
+async function watchAction(ctx, label, targetId, action) {
+	const probe = await getProbe(ctx);
+	const before = await snapshotWindows(probe);
+	const pid = before?.find(w => w.id === targetId)?.pid;
+	const opened = async () => openedSince(before, await snapshotWindows(probe), pid);
+	let outcome;
+	const done = Promise.resolve()
+		.then(action)
+		.then(
+			() => (outcome = { ok: true }),
+			error => (outcome = { ok: false, error }),
+		);
+	while (!outcome) {
+		await Promise.race([done, sleep(WATCH_MS)]);
+		if (outcome) break;
+		// The call already ended (deadline or cancel): stop watching, or the timer keeps the process alive.
+		if (ctx.over) return new Promise(() => {});
+		const found = await opened();
+		if (!found.length) continue;
+		// Without a known process, only a window that took the foreground counts.
+		if (pid === undefined && !found.some(w => w.focused)) continue;
+		await Promise.race([done, sleep(WATCH_MS)]);
+		if (outcome) break;
+		dropSession("main");
+		return [
+			`${label}: delivered. It had not returned because a new window opened: ${describeOpened(found)}. Do not repeat it.`,
+			RECYCLED,
+		];
+	}
+	const found = await opened();
+	if (outcome.ok) return found.length ? [label, `new window: ${describeOpened(found)}`] : [label];
+	const message = outcome.error?.message ?? String(outcome.error);
+	if (!found.length) throw outcome.error;
+	if (pid !== undefined && /UI Automation failed|AxUnconfirmed|did not reply/.test(message)) {
+		dropSession("main");
+		return [
+			`${label}: delivered. The native call then reported "${message}", but a new window opened: ${describeOpened(found)}. Do not repeat it.`,
+			RECYCLED,
+		];
+	}
+	throw new Error(`${message} (a new window opened meanwhile: ${describeOpened(found)}; the action may have taken effect, so inspect before retrying)`);
 }
 
 const text = t => ({ type: "text", text: t });
@@ -247,6 +308,8 @@ function treeContent(snap) {
 	return text(lines.join("\n"));
 }
 
+const noteTree = (target, snap) => noteRefs(target, Array.from(String(snap.text ?? "").matchAll(/\[ref=(e\d+)\]/g), m => m[1]));
+
 const caps = a => ({ maxWidth: a.maxWidth ?? MAX_W, maxHeight: a.maxHeight ?? MAX_H });
 const axOpts = a => pick(a, ["maxDepth", "maxNodes", "all"]);
 const CAPS_PROPS = { maxWidth: int(`Max delivered width (default ${MAX_W}).`), maxHeight: int(`Max delivered height (default ${MAX_H}).`) };
@@ -328,7 +391,11 @@ const TOOLS = [
 		'OS accessibility tree of a window as text, one node per line: `- role "label" [ref=eN]: "value"` plus states. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
 		obj({ target: TARGET, ...AX_PROPS }, ["target"]),
 		RO,
-		async (a, ctx) => [treeContent(await (await getSession(ctx)).axSnapshot(a.target, axOpts(a)))],
+		async (a, ctx) => {
+			const snap = await (await getSession(ctx)).axSnapshot(a.target, axOpts(a));
+			noteTree(a.target, snap);
+			return [treeContent(snap)];
+		},
 	),
 	tool(
 		"observe",
@@ -338,6 +405,7 @@ const TOOLS = [
 		RO,
 		async (a, ctx) => {
 			const o = await (await getSession(ctx)).observe(a.target, caps(a), axOpts(a));
+			noteTree(a.target, o.accessibility);
 			return [...imageContent(o.capture, "screenshot"), treeContent(o.accessibility)];
 		},
 	),
@@ -347,7 +415,11 @@ const TOOLS = [
 		"Query a window's AX tree by role/title/value; returns element records with refs and global desktop bounds.",
 		obj({ target: TARGET, role: str("Role, e.g. button, textfield."), title: str("Label."), value: str("Value."), limit: int("Max results.") }, ["target"]),
 		RO,
-		async (a, ctx) => [json(await (await getSession(ctx)).axQuery(a.target, pick(a, ["role", "title", "value", "limit"])))],
+		async (a, ctx) => {
+			const nodes = await (await getSession(ctx)).axQuery(a.target, pick(a, ["role", "title", "value", "limit"]));
+			noteRefs(a.target, nodes.map(n => n.ref));
+			return [json(nodes)];
+		},
 	),
 	tool(
 		"ax_element",
@@ -543,8 +615,10 @@ const TOOLS = [
 					if (key === "axpress") refuseControlMenu(s, call, await roleFor(s, a.ref));
 				}
 			}
-			await s.axPerform(a.ref, action, a.menu);
-			return [text(`${a.action ?? "press"} performed on ${a.ref}; verify with a fresh read`)];
+			const lines = await watchAction(ctx, `${a.action ?? "press"} performed on ${a.ref}`, refTargets.get(a.ref), () =>
+				s.axPerform(a.ref, action, a.menu),
+			);
+			return [text(`${lines.join("\n")}\nVerify with a fresh read.`)];
 		},
 	),
 	tool(
@@ -640,8 +714,8 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			checkEscape(s);
-			await s.menuSelect(a.target, a.path);
-			return [text(`selected ${a.path.join(" > ")}`)];
+			const lines = await watchAction(ctx, `selected ${a.path.join(" > ")}`, a.target, () => s.menuSelect(a.target, a.path));
+			return [text(lines.join("\n"))];
 		},
 	),
 	tool(
@@ -763,7 +837,7 @@ async function execute(entry, name, args, call) {
 				: 0;
 	const base = AX_BOUND.has(name) ? AX_MS : CALL_MS;
 	const budget = base + extraMs;
-	const ctx = { name, budget, used: new Set() };
+	const ctx = { name, budget, used: new Set(), over: false };
 	if (call.cancelled) throw new Error(`Cancelled: ${name} was cancelled before it started; nothing was sent`);
 	let timer;
 	let graceTimer;
@@ -795,6 +869,7 @@ async function execute(entry, name, args, call) {
 			throw new Error(message + recycle(ctx));
 		throw error;
 	} finally {
+		ctx.over = true;
 		clearTimeout(timer);
 		clearTimeout(graceTimer);
 		call.active = false;

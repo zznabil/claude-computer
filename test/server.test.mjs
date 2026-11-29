@@ -113,3 +113,47 @@ test("#3 a native reply that its worker is still busy recycles the session", asy
 	await assert.rejects(start("click", { target: "1", x: 1, y: 1 }), /did not reply in time.*session was recycled/s);
 	assert.equal(sessions[0].closed, true);
 });
+
+// ---------- #4: a press that opens a modal ----------
+const main = { id: "1", pid: 10, app: "Excel", title: "Book1", focused: false };
+const dialog = { id: "2", pid: 10, app: "Excel", title: "All done", focused: true };
+
+test("#4 element_press returns once the modal it opened appears, although Invoke is still blocked", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, dialog] : [main]);
+	impl.axQuery = async () => [{ ref: "e1" }];
+	impl.axPerform = () => {
+		open = true;
+		return never();
+	};
+	await start("ax_find", { target: "1" });
+	const reply = await run("element_press", { ref: "e1" });
+	assert.match(reply, /press performed on e1: delivered.*new window opened: id 2 "All done".*Do not repeat/);
+	assert.match(reply, /session was recycled/);
+});
+
+test("#4 element_press reports success when Invoke fails after its modal opened", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, dialog] : [main]);
+	impl.axQuery = async () => [{ ref: "e1" }];
+	impl.axPerform = async () => {
+		open = true;
+		throw new Error("AxFailed: UI Automation failed");
+	};
+	await start("ax_find", { target: "1" });
+	assert.match(await run("element_press", { ref: "e1" }), /delivered\. The native call then reported "AxFailed.*id 2/);
+});
+
+test("#4 element_press still fails when nothing opened, and ignores other processes' windows", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, { ...dialog, pid: 99 }] : [main]);
+	impl.axQuery = async () => [{ ref: "e1" }];
+	impl.axPerform = async () => {
+		open = true;
+		throw new Error("AxFailed: UI Automation failed");
+	};
+	await start("ax_find", { target: "1" });
+	await assert.rejects(start("element_press", { ref: "e1" }), /^Error: AxFailed: UI Automation failed$/);
+	impl.axPerform = never;
+	await assert.rejects(start("element_press", { ref: "e1" }), /Timeout: element_press did not finish within 150 ms/);
+});
