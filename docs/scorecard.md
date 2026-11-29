@@ -126,7 +126,7 @@ The action still runs and records its result; the score leaves it out. Round 4 r
 | HEAD run B `4ea9836-noise` | 96.5 | 96.3 |
 | #6 fix removed | 91.8 | 91.2 |
 
-Gate for later rounds: at or above 95.1 (rescored round 4 low run 95.5, noise ±0.4 at most from the rescored pair; the brief's ±0.7 band is kept as the stricter bound: 95.9 − 0.7 = 95.2).
+Gate for later rounds under this rule: a score at or above 95.2, the rescored round 4 HEAD mean (95.9) minus the ±0.7 noise band.
 
 ### Results
 
