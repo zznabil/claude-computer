@@ -245,3 +245,35 @@ test("#2 press_keys still fails when another process took the foreground", async
 	};
 	await assert.rejects(start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }), /^Error: InputFailed: foreground changed/);
 });
+
+// ---------- #5: element_set_value falls back to typed input ----------
+test("#5 element_set_value types the value when the accessibility write does not stick", async () => {
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 11 characters, but the field now reads "General"');
+	};
+	impl.axKeyChord = async () => ({});
+	impl.axType = async () => ({});
+	impl.axNode = async () => ({ value: "dd-mmm-yyyy" });
+	const reply = await run("element_set_value", { ref: "e4", value: "dd-mmm-yyyy" });
+	assert.match(reply, /^value set on e4 by selecting its text and typing, because .*now reads "General"/);
+	assert.deepEqual(
+		log.filter(c => ["axSetValue", "axKeyChord", "axType", "axNode"].includes(c[0])).map(c => c.slice(0, 3)),
+		[["axSetValue", "e4", "dd-mmm-yyyy"], ["axKeyChord", "e4", ["ctrl", "a"]], ["axType", "e4", "dd-mmm-yyyy"], ["axNode", "e4"]],
+	);
+});
+
+test("#5 element_set_value reports what the field reads when typing did not stick either, and rethrows other errors", async () => {
+	impl.axSetValue = async () => {
+		throw new Error("AxFailed: UI Automation failed");
+	};
+	impl.axKeyChord = async () => ({});
+	impl.axType = async () => ({});
+	impl.axNode = async () => ({ value: "Custom" });
+	await assert.rejects(start("element_set_value", { ref: "e4", value: "List" }), /did not stick.*field reading "Custom"\. Keys were sent/);
+	impl.axSetValue = async () => {
+		throw new Error("StaleRef: e4 is gone");
+	};
+	log.length = 0;
+	await assert.rejects(start("element_set_value", { ref: "e4", value: "List" }), /^Error: StaleRef/);
+	assert.equal(called("axKeyChord").length, 0, "no keys sent");
+});

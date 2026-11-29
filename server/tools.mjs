@@ -356,6 +356,8 @@ function treeContent(snap) {
 
 /** Results ax_find reads from native before ranking, so an exact match past the caller's limit is still found. */
 const FIND_POOL = 200;
+/** element_set_value errors after which typed input is tried: the write did not stick or is not supported. */
+const SET_VALUE_RETRY = /but the field now reads|^AxUnsupported|UI Automation failed/;
 const same = (actual, wanted) => String(actual ?? "").trim().toLowerCase() === String(wanted).trim().toLowerCase();
 
 function findQuery(a) {
@@ -698,7 +700,7 @@ const TOOLS = [
 	tool(
 		"element_set_value",
 		"Set element value",
-		"Set an element's value through accessibility (text fields, sliders, pickers) without keystrokes.",
+		"Set an element's value through accessibility (text fields, sliders, pickers) without keystrokes. When the accessibility write does not stick (classic Win32 edit and combo boxes), it selects the field's text and types the value instead, then reads it back.",
 		obj({ ref: REF, value: { type: ["string", "number"], description: "New value." } }, ["ref", "value"]),
 		ACT,
 		async (a, ctx) => {
@@ -708,8 +710,25 @@ const TOOLS = [
 			// Native chooses a popup's option by opening its menu.
 			const role = await roleFor(s, a.ref);
 			if (role === "AXPopUpButton") refuseControlMenu(s, "element_set_value", role);
-			await s.axSetValue(a.ref, value);
-			return [text(`value set on ${a.ref}; verify with ax_element`)];
+			try {
+				await s.axSetValue(a.ref, value);
+				return [text(`value set on ${a.ref}; verify with ax_element`)];
+			} catch (error) {
+				const why = error?.message ?? String(error);
+				if (!SET_VALUE_RETRY.test(why)) throw error;
+				const all = quartz(s) ? ["cmd", "a"] : ["ctrl", "a"];
+				const [sent] = await input(ctx, s, "element_set_value", "element", {}, async opts => {
+					await s.axKeyChord(a.ref, all, opts);
+					return s.axType(a.ref, value, opts);
+				});
+				const now = (await s.axNode(a.ref))?.value;
+				if (!same(now, value))
+					throw new Error(
+						`AxFailed: the accessibility write did not stick (${why}); selecting the text and typing the value then left the field reading ${JSON.stringify(now ?? "")}. Keys were sent: inspect before retrying.`,
+					);
+				const notes = sent.text.split("\n").slice(1, -1);
+				return [text([`value set on ${a.ref} by selecting its text and typing, because the accessibility write did not stick (${why})`, ...notes].join("\n"))];
+			}
 		},
 	),
 	tool(
