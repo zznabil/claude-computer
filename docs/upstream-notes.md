@@ -1,0 +1,49 @@
+# Upstream notes
+
+Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1) that this server can only mitigate. Each entry gives the repro, what the server does about it, and what a native fix would look like. Found while driving Excel for Microsoft 365 on Windows 11 (build 26300).
+
+## Windows: a UI Automation call blocks the session's only worker (#3)
+
+**Repro**: Excel → Home → Conditional Formatting → New Rule…; `ax_tree` on the "New Formatting Rule" dialog. The native call never returns.
+
+**Effect**: every request of a `DesktopSession` runs on one worker thread; `cancel()` does not interrupt a UIA call in progress, and `close()` times out waiting on its channel.
+
+**Server mitigation**: AX calls have a shorter deadline (`ax_timeout_ms`). A call past it abandons the session and the next call opens a new one. Window, display and application listings use a second session, so they answer while the main one is stuck.
+
+**Native fix**: a per-call deadline inside the UIA walk that returns a partial tree, or a UIA worker that can be abandoned without wedging the session.
+
+## Windows: UIA Invoke is synchronous while a modal is up (#4)
+
+**Repro**: Find and Replace (Ctrl+H), Find what "-", `element_press` on "Replace All". Excel shows its "We made N replacements" message box.
+
+**Effect**: `axPerform` blocks until the message box closes, or fails after about 60 s with `AxFailed: UI Automation failed`, although the press took effect.
+
+**Server mitigation**: `element_press` and `menu_select` watch the target process's windows. A new window ends the wait with a "delivered, do not repeat" reply and recycles the blocked worker.
+
+**Native fix**: post the invoke (or run it on a thread that can be abandoned) and return once it is dispatched.
+
+## Windows: posted mouse drags are ignored by some apps (#7)
+
+**Repro**: Excel, "Jan" in D1, D1 selected. `drag` from the fill handle down to row 12 without `takeover`. The reply is `drag: sent`; D2:D12 stay empty. With `takeover: true` the series fills.
+
+**Effect**: the background route posts mouse messages; Excel's fill handle reads the real cursor and button state, so it never sees a drag. Native cannot tell, so it reports success.
+
+**Server mitigation**: a background drag reply and the tool description tell the caller to check the result and rerun once with `takeover: true`.
+
+**Native fix**: raise `BackgroundUnavailable` for drags into windows known to read the real pointer, so the `fallback` setting takes over by itself.
+
+## Windows: the UIA value write does not stick on classic Win32 edit and combo boxes (#5)
+
+**Repro**: Format Cells → Number → Custom → "Type:"; `element_set_value` "dd-mmm-yyyy". Native reports `AxFailed: wrote 11 characters, but the field now reads "General"`. Same on Page Setup "Rows to repeat at top:" and the Data Validation "Allow:" and "Source:" fields.
+
+**Server mitigation**: `element_set_value` selects the field's text, types the value through the element input route and reads it back.
+
+**Native fix**: for Win32 `Edit` and `ComboBox` classes, send `WM_SETTEXT` or `CB_SELECTSTRING` and notify the parent (`EN_CHANGE`, `CBN_SELCHANGE`).
+
+## Windows: takeover needs a foreground window (#2, #5)
+
+**Repro**: a session where `GetForegroundWindow()` returns null (for example a remote or headless desktop). Any takeover fails with `InputFailed: cannot save the current foreground window`.
+
+**Server mitigation**: the error names the background routes that still work (`element_click` plus `type_text`, AX actions).
+
+**Native fix**: allow takeover without a window to hand focus back to, and report that focus was not handed back.
