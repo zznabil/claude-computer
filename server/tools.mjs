@@ -395,6 +395,14 @@ function rankFound(a, nodes) {
 	return a.limit === undefined ? ranked : ranked.slice(0, a.limit);
 }
 
+/** Other windows of the target's process (popups, menus, dialogs), newest first, at most five. */
+async function siblingWindows(ctx, target) {
+	const list = await snapshotWindows(await getProbe(ctx));
+	const pid = list?.find(w => String(w.id) === String(target))?.pid;
+	if (pid === undefined) return [];
+	return list.filter(w => w.pid === pid && String(w.id) !== String(target)).reverse().slice(0, 5);
+}
+
 const noteTree = (target, snap) => noteRefs(target, Array.from(String(snap.text ?? "").matchAll(/\[ref=(e\d+)\]/g), m => m[1]));
 
 const caps = a => ({ maxWidth: a.maxWidth ?? MAX_W, maxHeight: a.maxHeight ?? MAX_H });
@@ -515,7 +523,12 @@ const TOOLS = [
 		async (a, ctx) => {
 			const nodes = rankFound(a, await (await getSession(ctx)).axQuery(a.target, findQuery(a)));
 			noteRefs(a.target, nodes.map(n => n.ref));
-			return [json(nodes)];
+			const others = nodes.length || isScreen(a.target) ? [] : await siblingWindows(ctx, a.target);
+			if (!others.length) return [json(nodes)];
+			return [
+				json(nodes),
+				text(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`),
+			];
 		},
 	),
 	tool(

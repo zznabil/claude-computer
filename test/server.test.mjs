@@ -313,3 +313,14 @@ test("#11 a covered element_click presses the element through accessibility inst
 	await assert.rejects(start("element_click", { ref: "e5", button: "right" }), /occluded/);
 	assert.equal(called("axPerform").length, 1);
 });
+
+// ---------- #9: an empty ax_find names the process's other windows ----------
+test("#9 an empty ax_find lists the other windows of the target's process", async () => {
+	impl.listWindows = async () => [main, dialog, { id: "3", pid: 99, app: "Other", title: "x" }];
+	impl.axQuery = async () => [];
+	const reply = await run("ax_find", { target: "1", title: "Rename Sheet", role: "menuitem" });
+	assert.match(reply, /^\[\]\nNo match in window 1\..*other windows of this process: id 2 "All done".*Search those ids/s);
+	assert.doesNotMatch(reply, /id 3/);
+	impl.listWindows = async () => [main];
+	assert.equal(await run("ax_find", { target: "1", title: "Rename Sheet" }), "[]");
+});
