@@ -277,3 +277,39 @@ test("#5 element_set_value reports what the field reads when typing did not stic
 	await assert.rejects(start("element_set_value", { ref: "e4", value: "List" }), /^Error: StaleRef/);
 	assert.equal(called("axKeyChord").length, 0, "no keys sent");
 });
+
+// ---------- #11: pointer input without a screenshot ----------
+const win1 = { id: "1", pid: 10, app: "Excel", title: "Book1", x: 100, y: 50, width: 1000, height: 500 };
+const halfFrame = { target: "1", width: 500, height: 250, sourceWidth: 1000, sourceHeight: 500, coordinateWidth: 500, coordinateHeight: 250, data: new Uint8Array() };
+
+test("#11 frame: window maps window pixels into a silent capture's frame", async () => {
+	impl.listWindows = async () => [win1];
+	impl.capture = async () => halfFrame;
+	impl.click = async () => ({});
+	impl.drag = async () => ({});
+	assert.match(await run("click", { target: "1", x: 100, y: 50, frame: "window" }), /^click: sent/);
+	assert.deepEqual(called("click")[0].slice(1, 4), ["1", 50, 25]);
+	await run("drag", { target: "window:1", path: [{ x: 0, y: 0 }, { x: 10, y: 400 }], frame: "window" });
+	assert.deepEqual(called("drag")[0][2], [{ x: 0, y: 0 }, { x: 5, y: 200 }]);
+	await assert.rejects(start("click", { target: "1", x: 1000, y: 1, frame: "window" }), /outside window 1 \(1000x500\); nothing was sent/);
+	await assert.rejects(start("click", { target: "desktop", x: 1, y: 1, frame: "window" }), /needs a window id target/);
+	assert.equal(called("click").length, 1);
+});
+
+test("#11 a missing frame error names the screenshot-free routes", async () => {
+	impl.click = async () => {
+		throw new Error("InvalidCoordinateFrame: no capture of '1' yet — take a screenshot of this target first");
+	};
+	await assert.rejects(start("click", { target: "1", x: 1, y: 1 }), /take a screenshot.*frame: "window".*element_click/);
+});
+
+test("#11 a covered element_click presses the element through accessibility instead", async () => {
+	impl.axClick = async () => {
+		throw new Error("InputFailed: pointer location is occluded or outside the exact target");
+	};
+	impl.axPerform = async () => {};
+	assert.match(await run("element_click", { ref: "e5" }), /covered or outside its window, so the element was pressed through accessibility/);
+	assert.deepEqual(called("axPerform")[0].slice(1, 3), ["e5", "press"]);
+	await assert.rejects(start("element_click", { ref: "e5", button: "right" }), /occluded/);
+	assert.equal(called("axPerform").length, 1);
+});

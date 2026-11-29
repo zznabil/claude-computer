@@ -35,7 +35,10 @@ const TARGET = str(
 		"Prefer a window id: window input runs in the background; desktop/display input drives the user's real pointer and keyboard.",
 );
 const REF = str('Element ref from ax_tree/ax_find, e.g. "e12".');
-const X = numb("x in pixels of the most recent FULL screenshot of the same target (not zoom pixels, not AX coordinates).");
+const X = numb('x in pixels of the most recent FULL screenshot of the same target (not zoom pixels, not AX coordinates); with frame: "window", pixels from the window\'s top-left corner.');
+const FRAME = str(
+	'"screenshot" (default): x,y are pixels of the latest full screenshot of this target. "window": x,y are logical pixels from the window\'s top-left corner (list_windows width/height; an ax_find bound minus the window x,y); needs no screenshot. It takes a silent screenshot at the default size, which becomes this target\'s input frame.',
+);
 const Y = numb("y in the same frame as x.");
 const TAKEOVER_OPT = bool(
 	"Omit (default): background first; the server decides any takeover. true: activate the window and post real input now. false: background only, never take over.",
@@ -48,7 +51,6 @@ const POINTER = {
 	menu: strs('Menu item path to choose in the menu this click opens, e.g. ["Add to", "Fonts"].'),
 	takeover: TAKEOVER_OPT,
 };
-
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const ACT = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
@@ -282,6 +284,8 @@ async function input(ctx, s, method, target, opts, send) {
 		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
 			const front = await openedByTakeover(ctx, target, msg);
 			if (front) return openedReply(method, front);
+			if (/^InvalidCoordinateFrame/.test(msg))
+				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
 			throw error;
 		}
 		if (TAKEOVER === "refuse")
@@ -330,6 +334,23 @@ function tabbed(value, sendText, sendTab) {
 		for (; done < steps.length; done++) result = (await steps[done](opts)) ?? result;
 		return result;
 	};
+}
+
+/** Points of a pointer call in the input frame: unchanged for frame "screenshot", scaled from window pixels for "window". */
+async function framePoints(s, ctx, a, points) {
+	const frame = a.frame ?? "screenshot";
+	if (frame === "screenshot") return points;
+	if (frame !== "window") throw new Error(`InvalidArguments: frame must be "screenshot" or "window"; got ${JSON.stringify(frame)}; nothing was sent`);
+	if (isScreen(a.target)) throw new Error('InvalidArguments: frame "window" needs a window id target; nothing was sent');
+	const win = (await (await getProbe(ctx)).listWindows()).find(w => String(w.id) === String(a.target));
+	if (!win) throw new Error(`WindowNotFound: window ${a.target} is not in list_windows; nothing was sent`);
+	for (const p of points)
+		if (!(p.x >= 0 && p.y >= 0 && p.x < win.width && p.y < win.height))
+			throw new Error(`InvalidArguments: point (${p.x}, ${p.y}) is outside window ${a.target} (${win.width}x${win.height}); nothing was sent`);
+	const f = await s.capture(a.target, caps({}));
+	const sx = f.coordinateWidth / win.width;
+	const sy = f.coordinateHeight / win.height;
+	return points.map(p => ({ x: p.x * sx, y: p.y * sy }));
 }
 
 function imageContent(frame, label) {
@@ -551,25 +572,27 @@ const TOOLS = [
 		"click",
 		"Click",
 		"Click at screenshot pixels in a target window (background by default, without moving the user's pointer).",
-		obj({ target: TARGET, x: X, y: Y, ...POINTER }, ["target", "x", "y"]),
+		obj({ target: TARGET, x: X, y: Y, frame: FRAME, ...POINTER }, ["target", "x", "y"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
 			refusePointerMenu(s, "click", o);
 			refuseMenuPress(s, o);
-			return input(ctx, s, "click", a.target, o, opts => s.click(a.target, a.x, a.y, opts));
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "click", a.target, o, opts => s.click(a.target, p.x, p.y, opts));
 		},
 	),
 	tool(
 		"move_mouse",
 		"Move pointer",
 		"Move the pointer to screenshot pixels in a target (background moves give no hover).",
-		obj({ target: TARGET, x: X, y: Y, takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
+		obj({ target: TARGET, x: X, y: Y, frame: FRAME, takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(ctx, s, "move_mouse", a.target, pick(a, ["takeover"]), opts => s.moveMouse(a.target, a.x, a.y, opts));
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "move_mouse", a.target, pick(a, ["takeover"]), opts => s.moveMouse(a.target, p.x, p.y, opts));
 		},
 	),
 	tool(
@@ -583,6 +606,7 @@ const TOOLS = [
 				button: POINTER.button,
 				modifiers: POINTER.modifiers,
 				keys: strs("Keys held for the whole drag, e.g. [\"space\"]."),
+				frame: FRAME,
 				takeover: TAKEOVER_OPT,
 			},
 			["target", "path"],
@@ -593,18 +617,20 @@ const TOOLS = [
 			const o = pick(a, ["button", "modifiers", "keys", "takeover"]);
 			refusePointerMenu(s, "drag", o);
 			refuseMenuPress(s, o);
-			return input(ctx, s, "drag", a.target, o, opts => s.drag(a.target, a.path, opts));
+			const path = await framePoints(s, ctx, a, a.path);
+			return input(ctx, s, "drag", a.target, o, opts => s.drag(a.target, path, opts));
 		},
 	),
 	tool(
 		"scroll",
 		"Scroll",
 		"Scroll at screenshot pixels. Positive dy scrolls down, positive dx right (wheel detents).",
-		obj({ target: TARGET, x: X, y: Y, dx: numb("Horizontal amount (default 0)."), dy: numb("Vertical amount (default 0)."), takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
+		obj({ target: TARGET, x: X, y: Y, frame: FRAME, dx: numb("Horizontal amount (default 0)."), dy: numb("Vertical amount (default 0)."), takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(ctx, s, "scroll", a.target, pick(a, ["takeover"]), opts => s.scroll(a.target, a.x, a.y, a.dx ?? 0, a.dy ?? 0, opts));
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "scroll", a.target, pick(a, ["takeover"]), opts => s.scroll(a.target, p.x, p.y, a.dx ?? 0, a.dy ?? 0, opts));
 		},
 	),
 	tool(
@@ -653,6 +679,7 @@ const TOOLS = [
 				duration: numb("Seconds to hold, 0 to 100."),
 				button: POINTER.button,
 				keys: strs('Keys held during the hold, e.g. ["shift"].'),
+				frame: FRAME,
 				takeover: TAKEOVER_OPT,
 			},
 			["target", "x", "y", "duration"],
@@ -664,7 +691,8 @@ const TOOLS = [
 			const o = { duration, ...pick(a, ["button", "keys", "takeover"]) };
 			refusePointerMenu(s, "hold_mouse", o);
 			refuseMenuPress(s, o);
-			return input(ctx, s, "hold_mouse", a.target, o, opts => s.holdMouse(a.target, a.x, a.y, opts));
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "hold_mouse", a.target, o, opts => s.holdMouse(a.target, p.x, p.y, opts));
 		},
 	),
 	tool(
@@ -753,7 +781,7 @@ const TOOLS = [
 	tool(
 		"element_click",
 		"Click element",
-		"Click the centre of an element by ref (no screenshot needed).",
+		"Click the centre of an element by ref (no screenshot needed). A plain left click whose point is covered by another window presses the element through accessibility instead.",
 		obj({ ref: REF, ...POINTER }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
@@ -761,7 +789,15 @@ const TOOLS = [
 			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
 			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
 			refuseMenuPress(s, o);
-			return input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
+			try {
+				return await input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
+			} catch (error) {
+				const plain = (o.button ?? "left") === "left" && (o.count ?? 1) === 1 && !o.modifiers?.length && o.menu === undefined && o.takeover === undefined;
+				if (!plain || !/occluded or outside the exact target/.test(error?.message ?? "")) throw error;
+				const label = `element_click on ${a.ref}: its centre is covered or outside its window, so the element was pressed through accessibility instead`;
+				const lines = await watchAction(ctx, label, refTargets.get(a.ref), () => s.axPerform(a.ref, "press"));
+				return [text(`${lines.join("\n")}\nVerify with a fresh read.`)];
+			}
 		},
 	),
 	tool(
