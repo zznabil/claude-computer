@@ -1004,6 +1004,9 @@ async function execute(entry, name, rawArgs, call) {
 	const base = AX_BOUND.has(name) ? AX_MS : CALL_MS;
 	const budget = base + extraMs;
 	const ctx = { name, budget, used: new Set(), over: false };
+	const after = entry.def.annotations.readOnlyHint
+		? "It only reads, so nothing was sent."
+		: "Input may have been partly delivered: inspect the target before retrying.";
 	if (call.cancelled) throw new Error(`Cancelled: ${name} was cancelled before it started; nothing was sent`);
 	let timer;
 	let graceTimer;
@@ -1013,14 +1016,14 @@ async function execute(entry, name, rawArgs, call) {
 			const note = recycle(ctx);
 			reject(
 				new Error(
-					`Timeout: ${name} did not finish within ${budget} ms and was cancelled. Input may have been partly delivered: inspect the target before retrying.${note}`,
+					`Timeout: ${name} did not finish within ${budget} ms and was cancelled. ${after}${note}`,
 				),
 			);
 		}, budget + Math.min(1000, Math.ceil(base / 10)));
 		call.abort = (why, graceMs = 0) => {
 			call.cancelled = true;
 			for (const kind of ctx.used) peekSession(kind)?.cancel();
-			const give = () => reject(new Error(`Cancelled: ${name}: ${why}. Input may have been partly delivered: inspect the target before retrying.${recycle(ctx)}`));
+			const give = () => reject(new Error(`Cancelled: ${name}: ${why}. ${after}${recycle(ctx)}`));
 			if (graceMs) graceTimer ??= setTimeout(give, graceMs);
 			else give();
 		};

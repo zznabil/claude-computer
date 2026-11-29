@@ -338,3 +338,10 @@ test("#7 a background drag reply says to rerun in takeover when nothing changed;
 	assert.doesNotMatch(await run("drag", { target: "1", path }), /ran in the background/);
 });
 
+// ---------- #3 follow-up: a read-only timeout says nothing was sent ----------
+test("#3 a read-only call's timeout says nothing was sent; an input call's says it may have been delivered", async () => {
+	impl.axSnapshot = never;
+	await assert.rejects(start("ax_tree", { target: "1" }), /cancelled\. It only reads, so nothing was sent\./);
+	impl.axSetValue = never;
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "x" }), /cancelled\. Input may have been partly delivered/);
+});
