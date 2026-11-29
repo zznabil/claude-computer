@@ -170,6 +170,15 @@ async function select(name) {
 }
 
 // ---------- recording ----------
+/**
+ * Actions run and reported but left out of the score, with why. The #11 occlusion
+ * error never reproduced here (docs/scorecard.md, round 5), so the check cannot
+ * tell a broken build from a fixed one.
+ */
+const UNSCORED = {
+	element_click_covered:
+		"the #11 occlusion error does not reproduce on this machine: background, takeover, Shift (takeover fallback), activating and non-activating topmost covers and a same-process dialog all click through on v0.3.2 and HEAD",
+};
 const results = {};
 /** Each action: budget (p95 target, ms) and the runs it records. */
 function rec(name, budgetMs) {
@@ -453,13 +462,30 @@ function score() {
 			...(r.detail ? { detail: r.detail } : {}),
 		};
 	}
-	const scored = Object.values(per).filter(a => a.n > 0);
+	const scored = Object.entries(per).filter(([name, a]) => a.n > 0 && !UNSCORED[name]).map(([, a]) => a);
 	const mean = k => scored.reduce((s, a) => s + a[k], 0) / Math.max(1, scored.length);
 	const parts = { correctness: 60 * mean("correctness"), reliability: 25 * mean("reliability"), speed: 15 * mean("speed") };
-	return { score: Math.round((parts.correctness + parts.reliability + parts.speed) * 10) / 10, parts, per, unscored: Object.keys(per).filter(k => per[k].n === 0) };
+	return {
+		score: Math.round((parts.correctness + parts.reliability + parts.speed) * 10) / 10,
+		parts,
+		per,
+		unscored: Object.keys(per).filter(k => per[k].n === 0),
+		reportOnly: Object.fromEntries(Object.keys(per).filter(k => UNSCORED[k]).map(k => [k, UNSCORED[k]])),
+	};
 }
 
 // ---------- run ----------
+// --rescore <file>: recompute the score of a saved result with the current rules, then exit.
+if (opt("rescore")) {
+	const { readFileSync } = await import("node:fs");
+	const saved = JSON.parse(readFileSync(opt("rescore"), "utf8"));
+	const scored = Object.entries(saved.per).filter(([name, a]) => a.n > 0 && !UNSCORED[name]).map(([, a]) => a);
+	const mean = k => scored.reduce((s, a) => s + a[k], 0) / Math.max(1, scored.length);
+	const total = 60 * mean("correctness") + 25 * mean("reliability") + 15 * mean("speed");
+	console.log(JSON.stringify({ file: opt("rescore"), saved: saved.score, rescored: Math.round(total * 10) / 10 }));
+	process.exit(0);
+}
+
 const ORDER = [
 	["list_windows", RUNS], ["capabilities", RUNS], ["ax_find_substring", RUNS], ["ax_find_exact", RUNS], ["ax_find_empty", RUNS],
 	["type_text_tab", RUNS], ["press_keys_dialog", RUNS], ["element_press_modal", RUNS], ["set_value_format_type", RUNS],
