@@ -153,6 +153,8 @@ async function watchAction(ctx, label, targetId, action) {
 
 const text = t => ({ type: "text", text: t });
 const json = v => text(JSON.stringify(v, null, 1));
+/** A note beside a JSON reply: an embedded text resource, so text items stay parseable JSON. */
+const hint = t => ({ type: "resource", resource: { uri: "computer://hint", mimeType: "text/plain", text: t } });
 const isScreen = target => target === "desktop" || String(target).startsWith("display:");
 const chord = keys => {
 	const list = typeof keys === "string" ? keys.split("+").map(k => k.trim()).filter(Boolean) : keys;
@@ -534,9 +536,10 @@ const TOOLS = [
 			noteRefs(a.target, nodes.map(n => n.ref));
 			const others = nodes.length || isScreen(a.target) ? [] : await siblingWindows(ctx, a.target);
 			if (!others.length) return [json(nodes)];
+			// The text stays pure JSON (clients parse it); the hint is a separate, non-text item.
 			return [
 				json(nodes),
-				text(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`),
+				hint(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`),
 			];
 		},
 	),

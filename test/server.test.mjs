@@ -318,9 +318,13 @@ test("#11 a covered element_click presses the element through accessibility inst
 test("#9 an empty ax_find lists the other windows of the target's process", async () => {
 	impl.listWindows = async () => [main, dialog, { id: "3", pid: 99, app: "Other", title: "x" }];
 	impl.axQuery = async () => [];
-	const reply = await run("ax_find", { target: "1", title: "Rename Sheet", role: "menuitem" });
-	assert.match(reply, /^\[\]\nNo match in window 1\..*other windows of this process: id 2 "All done".*Search those ids/s);
-	assert.doesNotMatch(reply, /id 3/);
+	const r = await start("ax_find", { target: "1", title: "Rename Sheet", role: "menuitem" });
+	// Clients join the text items and parse them as JSON: that MUST still work.
+	assert.deepEqual(JSON.parse(textOf(r)), []);
+	const note = r.content.find(c => c.type === "resource")?.resource;
+	assert.equal(note?.mimeType, "text/plain");
+	assert.match(note.text, /^No match in window 1\..*other windows of this process: id 2 "All done".*Search those ids/s);
+	assert.doesNotMatch(note.text, /id 3/);
 	impl.listWindows = async () => [main];
 	assert.equal(await run("ax_find", { target: "1", title: "Rename Sheet" }), "[]");
 });
@@ -357,3 +361,4 @@ test("#5 a failed takeover in the set_value fallback does not suggest element_se
 	assert.match(failed, /cannot save the current foreground window.*element_click.*type_text/s);
 	assert.doesNotMatch(failed, /Use an AX route/);
 });
+
