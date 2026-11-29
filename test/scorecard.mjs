@@ -1,0 +1,504 @@
+// MCP scorecard: one number (0-100) for how well a server build serves agents
+// on a real desktop. Every check observes the effect through a separate
+// observer server (this repo's code), never through the reply of the server
+// under test. Own apps only: an isolated Excel (/x) on a throwaway workbook in
+// %TEMP% and a scratch WinForms window; no screenshot reaches a model.
+// Weights, budgets and how to read the result: docs/scorecard.md.
+//
+// Usage: node test/scorecard.mjs [--server <repo root>] [--label <name>]
+//          [--runs 5] [--stall-runs 2] [--only a,b] [--out <file>]
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+if (process.platform !== "win32") {
+	console.log("skipped: the scorecard drives Excel on Windows");
+	process.exit(0);
+}
+
+const here = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const argv = process.argv.slice(2);
+const opt = (name, fallback) => {
+	const i = argv.indexOf("--" + name);
+	return i >= 0 ? argv[i + 1] : fallback;
+};
+const serverRoot = path.resolve(opt("server", here));
+const RUNS = Number(opt("runs", 5));
+const STALL_RUNS = Number(opt("stall-runs", 2));
+const ONLY = opt("only") ? new Set(opt("only").split(",")) : null;
+const git = (...a) => {
+	try {
+		return execFileSync("git", a, { cwd: serverRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+	} catch {
+		return undefined;
+	}
+};
+const LABEL = opt("label", git("rev-parse", "--short", "HEAD") ?? path.basename(serverRoot));
+const OUT = opt("out", path.join(here, "test", "scorecard-results", LABEL + ".json"));
+const EXCEL = "C:\\Program Files\\Microsoft Office\\Root\\Office16\\EXCEL.EXE";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const ps = cmd => execFileSync("powershell.exe", ["-NoProfile", "-Command", cmd], { encoding: "utf8" }).trim();
+
+// ---------- MCP client ----------
+function startServer(root) {
+	const child = spawn(process.execPath, [path.join(root, "server", "index.mjs")], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+	let buf = "";
+	let next = 1;
+	const pending = new Map();
+	child.stdout.on("data", d => {
+		buf += d;
+		let i;
+		while ((i = buf.indexOf("\n")) >= 0) {
+			const line = buf.slice(0, i);
+			buf = buf.slice(i + 1);
+			let msg;
+			try {
+				msg = JSON.parse(line);
+			} catch {
+				continue;
+			}
+			pending.get(msg.id)?.(msg);
+			pending.delete(msg.id);
+		}
+	});
+	const request = (method, params, ms = 140_000) =>
+		new Promise(resolve => {
+			const id = next++;
+			const timer = setTimeout(() => {
+				pending.delete(id);
+				resolve({ timedOut: true });
+			}, ms);
+			pending.set(id, msg => {
+				clearTimeout(timer);
+				resolve(msg);
+			});
+			child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+		});
+	return {
+		pid: child.pid,
+		init: () => request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "scorecard", version: "1" } }),
+		/** Resolves {ms, isError, text, content, timedOut}; never throws. */
+		async call(name, args = {}, ms) {
+			const t0 = Date.now();
+			const msg = await request("tools/call", { name, arguments: args }, ms);
+			const elapsed = Date.now() - t0;
+			if (msg.timedOut) return { ms: elapsed, timedOut: true, isError: true, text: "client timeout", content: [] };
+			const r = msg.result ?? { isError: true, content: [{ type: "text", text: msg.error?.message ?? "no result" }] };
+			const text = (r.content ?? []).filter(c => c.type === "text").map(c => c.text).join("\n");
+			return { ms: elapsed, isError: !!r.isError, text, content: r.content ?? [], timedOut: false };
+		},
+		kill() {
+			try {
+				execFileSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" });
+			} catch {}
+		},
+	};
+}
+const parse = r => {
+	try {
+		return JSON.parse(r.text);
+	} catch {
+		return undefined;
+	}
+};
+
+// ---------- servers ----------
+const ob = startServer(here); // observer: checks effects and sets up state
+let ut; // the server under test
+async function restartUt() {
+	ut?.kill();
+	ut = startServer(serverRoot);
+	await ut.init();
+}
+
+// ---------- the isolated Excel ----------
+const dir = mkdtempSync(path.join(os.tmpdir(), "cc-scorecard-"));
+const wbName = "scorecard-" + process.pid + ".xlsx";
+const wbPath = path.join(dir, wbName);
+const DRAG_COLS = ["J", "K", "L", "M", "N", "O", "P", "Q", "R", "S"];
+function makeWorkbook() {
+	const seeds = [
+		"$ws.Range('H1').Value2='ExtraBold'; $ws.Range('H2').Value2='Bolder'; $ws.Range('H3').Value2='Bold'",
+		"$ws.Range('B10').Value2='x-1'",
+		DRAG_COLS.map(c => "$ws.Range('" + c + "1').Value2='Jan'").join("; "),
+		"$ws.Range('A12').Validation.Add(3,1,1,'a,b')",
+	].join("; ");
+	ps(
+		"$xl = New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; $wb=$xl.Workbooks.Add(); $ws=$wb.Worksheets.Item(1); " +
+			seeds +
+			"; $wb.SaveAs('" + wbPath.replace(/'/g, "''") + "'); $wb.Close($false); $xl.Quit(); [Runtime.InteropServices.Marshal]::ReleaseComObject($xl) | Out-Null",
+	);
+}
+let excelPid;
+let xl; // {id, pid, x, y, width, height}
+
+// ---------- observer helpers ----------
+const windows = async () => parse(await ob.call("list_windows", {})) ?? [];
+const excelWindows = async () => (await windows()).filter(w => w.pid === xl.pid);
+async function waitWindow(pred, ms = 4000) {
+	const end = Date.now() + ms;
+	do {
+		const w = (await excelWindows()).find(pred);
+		if (w) return w;
+		await sleep(100);
+	} while (Date.now() < end);
+	return undefined;
+}
+async function cell(name) {
+	return (parse(await ob.call("ax_find", { target: xl.id, title: name, exact: true, limit: 1 })) ?? [])[0];
+}
+async function obFind(target, q) {
+	return parse(await ob.call("ax_find", { target, ...q })) ?? [];
+}
+/** Close every window of the Excel process except the workbook. */
+async function closeExtras() {
+	for (let i = 0; i < 4; i++) {
+		const extra = (await excelWindows()).filter(w => w.id !== xl.id);
+		if (!extra.length) return true;
+		for (const w of extra) await ob.call("press_keys", { target: w.id, keys: "escape" });
+		await sleep(300);
+	}
+	return !(await excelWindows()).some(w => w.id !== xl.id);
+}
+async function select(name) {
+	const c = await cell(name);
+	if (c) await ob.call("element_click", { ref: c.ref });
+	await sleep(150);
+	return !!c;
+}
+
+// ---------- recording ----------
+const results = {};
+/** Each action: budget (p95 target, ms) and the runs it records. */
+function rec(name, budgetMs) {
+	results[name] ??= { budgetMs, runs: [] };
+	return results[name];
+}
+/**
+ * One measured run. effect: did the real effect happen (observer)? honest: was the
+ * reply true to it? A run with setup false is recorded as invalid, not as a failure.
+ */
+function record(name, budgetMs, { setup = true, call, effect, honest, note }) {
+	const r = rec(name, budgetMs);
+	if (!setup) return r.runs.push({ invalid: true, note });
+	const timedOut = !!call?.timedOut || /^Timeout: /.test(call?.text ?? "");
+	const ok = !!effect && honest !== false && !call?.isError;
+	r.runs.push({
+		ms: call?.ms,
+		ok,
+		falseFailure: !!call?.isError && !!effect,
+		falseSuccess: !call?.isError && !effect,
+		timedOut,
+		note: ok ? undefined : (note ?? call?.text ?? "").slice(0, 240),
+	});
+}
+const want = name => !ONLY || ONLY.has(name);
+
+// ---------- actions ----------
+const actions = {
+	async list_windows() {
+		const call = await ut.call("list_windows", {});
+		const list = parse(call);
+		record("list_windows", 200, { call, effect: Array.isArray(list) && list.some(w => w.id === xl.id) });
+	},
+	async capabilities() {
+		const call = await ut.call("capabilities", {});
+		const c = parse(call);
+		record("capabilities", 300, { call, effect: !!c && typeof c === "object" && !!c.backend });
+	},
+	async ax_find_substring() {
+		const call = await ut.call("ax_find", { target: xl.id, value: "Bold", limit: 1 });
+		const n = parse(call);
+		record("ax_find_substring", 5000, { call, effect: Array.isArray(n) && n[0]?.value === "Bold", note: "top hit " + JSON.stringify(n?.[0]?.value) });
+	},
+	async ax_find_exact() {
+		const call = await ut.call("ax_find", { target: xl.id, value: "Bold", exact: true, limit: 5 });
+		const n = parse(call);
+		record("ax_find_exact", 5000, { call, effect: Array.isArray(n) && n.length > 0 && n.every(x => x.value === "Bold") });
+	},
+	async ax_find_empty() {
+		const call = await ut.call("ax_find", { target: xl.id, value: "zz-no-such-value-qq", limit: 5 });
+		const n = parse(call);
+		record("ax_find_empty", 5000, { call, effect: Array.isArray(n) && n.length === 0, note: "text is not a JSON array: " + call.text.slice(0, 120) });
+	},
+	async type_text_tab(i) {
+		const row = 2 + i;
+		const tag = process.pid + "x" + i;
+		const setup = await select("F" + row);
+		const call = setup ? await ut.call("type_text", { target: xl.id, text: "Item" + tag + "\tPrice" + tag + "\n" }) : undefined;
+		await sleep(300);
+		const [f, g] = [await cell("F" + row), await cell("G" + row)];
+		const effect = f?.value === "Item" + tag && g?.value === "Price" + tag;
+		record("type_text_tab", 1000, { setup, call, effect, note: "F=" + JSON.stringify(f?.value) + " G=" + JSON.stringify(g?.value) });
+		// #6 follow-up: a value search for text the observer just read in a cell.
+		if (effect) {
+			const find = await ut.call("ax_find", { target: xl.id, value: "Item" + tag, limit: 3 });
+			const n = parse(find);
+			record("ax_find_value_hit", 5000, { call: find, effect: Array.isArray(n) && n.some(x => x.value === "Item" + tag), note: "value search missed a cell that reads it" });
+		}
+	},
+	async press_keys_dialog() {
+		const setup = await closeExtras();
+		const call = setup ? await ut.call("press_keys", { target: xl.id, keys: "ctrl+h" }) : undefined;
+		const dlg = setup ? await waitWindow(w => /Find and Replace/.test(w.title), 3000) : undefined;
+		const count = (await excelWindows()).filter(w => /Find and Replace/.test(w.title)).length;
+		record("press_keys_dialog", 1000, { setup, call, effect: !!dlg && count === 1, note: "dialogs open: " + count + "; " + (call?.text ?? "") });
+		await closeExtras();
+	},
+	async element_press_modal() {
+		let setup = await closeExtras();
+		let dlg;
+		if (setup) {
+			await ob.call("press_keys", { target: xl.id, keys: "ctrl+h" });
+			dlg = await waitWindow(w => /Find and Replace/.test(w.title), 3000);
+			setup = !!dlg;
+		}
+		let btn;
+		if (setup) {
+			for (const title of ["Find what:", "Replace with:"]) {
+				const f = (await obFind(dlg.id, { role: "textfield", title, limit: 1 }))[0];
+				if (f) await ob.call("element_set_value", { ref: f.ref, value: "-" });
+			}
+			btn = (parse(await ut.call("ax_find", { target: dlg.id, role: "button", title: "Replace All", limit: 1 })) ?? [])[0];
+			setup = !!btn;
+		}
+		if (!setup) {
+			record("element_press_modal", 3000, { setup: false, note: "could not open Find and Replace" });
+			return closeExtras();
+		}
+		const known = new Set((await excelWindows()).map(w => w.id));
+		let box;
+		const watching = (async () => {
+			box = await waitWindow(w => !known.has(w.id) && /Microsoft Excel/.test(w.title), 70_000);
+		})();
+		const call = await ut.call("element_press", { ref: btn.ref }, 75_000);
+		await Promise.race([watching, sleep(3000)]);
+		record("element_press_modal", 3000, { call, effect: !!box, note: "message box seen: " + !!box + "; " + call.text });
+		if (call.timedOut) await restartUt();
+		await closeExtras();
+	},
+	async set_value_format_type() {
+		let setup = (await closeExtras()) && (await select("A1"));
+		let fc;
+		let box;
+		if (setup) {
+			await ob.call("press_keys", { target: xl.id, keys: "ctrl+1" });
+			fc = await waitWindow(w => /Format Cells/.test(w.title), 3000);
+			const tab = fc && (await obFind(fc.id, { title: "Number", exact: true, limit: 1 }))[0];
+			if (tab) await ob.call("element_press", { ref: tab.ref });
+			await sleep(250);
+			const custom = fc && (await obFind(fc.id, { title: "Custom", exact: true, limit: 1 }))[0];
+			if (custom) await ob.call("element_click", { ref: custom.ref });
+			await sleep(250);
+			box = fc && (parse(await ut.call("ax_find", { target: fc.id, role: "textfield", title: "Type:", limit: 1 })) ?? [])[0];
+			setup = !!box;
+		}
+		const call = setup ? await ut.call("element_set_value", { ref: box.ref, value: "dd-mmm-yyyy" }) : undefined;
+		const now = setup ? (await obFind(fc.id, { role: "textfield", title: "Type:", limit: 1 }))[0]?.value : undefined;
+		record("set_value_format_type", 2000, { setup, call, effect: now === "dd-mmm-yyyy", note: "field reads " + JSON.stringify(now) + "; " + (call?.text ?? "Format Cells Type: not reached") });
+		await closeExtras();
+	},
+	async set_value_dv_source(i) {
+		let setup = (await closeExtras()) && (await select("A12"));
+		let dv;
+		let src;
+		if (setup) {
+			await ob.call("press_keys", { target: xl.id, keys: "alt+d" });
+			await ob.call("press_keys", { target: xl.id, keys: "l" });
+			dv = await waitWindow(w => /Data Validation/.test(w.title), 3000);
+			src = dv && (parse(await ut.call("ax_find", { target: dv.id, role: "textfield", title: "Source:", limit: 1 })) ?? [])[0];
+			setup = !!src;
+		}
+		const value = "p" + i + ",q" + i;
+		const call = setup ? await ut.call("element_set_value", { ref: src.ref, value }) : undefined;
+		const now = setup ? (await obFind(dv.id, { role: "textfield", title: "Source:", limit: 1 }))[0]?.value : undefined;
+		record("set_value_dv_source", 2000, { setup, call, effect: now === value, note: "field reads " + JSON.stringify(now) + "; " + (call?.text ?? "Source: not reached") });
+		await closeExtras();
+	},
+	async click_window_frame(i) {
+		const name = "C" + (5 + i);
+		const target = (await closeExtras()) && (await cell(name));
+		await ut.call("reset_session", {});
+		const win = (await windows()).find(w => w.id === xl.id);
+		const call = target ? await ut.call("click", { target: xl.id, x: target.x + target.width / 2 - win.x, y: target.y + target.height / 2 - win.y, frame: "window" }) : undefined;
+		await sleep(200);
+		record("click_window_frame", 1000, { setup: !!target, call, effect: (await cell(name))?.focused === true });
+	},
+	async element_click_covered(i) {
+		const name = "D" + (7 + i);
+		const target = (await closeExtras()) && (await cell(name));
+		const ref = target && (parse(await ut.call("ax_find", { target: xl.id, title: name, limit: 5 })) ?? []).find(n => n.title === name)?.ref;
+		let cover;
+		if (ref) {
+			const title = "cc-cover-" + process.pid + "-" + i;
+			const left = Math.round(target.x + target.width / 2 - 60);
+			const top = Math.round(target.y + target.height / 2 - 30);
+			cover = spawn("powershell.exe", ["-NoProfile", "-Command",
+				"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = '" + title + "'; $f.StartPosition = 'Manual'; $f.Location = New-Object System.Drawing.Point(" + left + "," + top + "); $f.Size = New-Object System.Drawing.Size(120,60); $f.TopMost = $true; $f.FormBorderStyle = 'None'; [void]$f.ShowDialog()"], { stdio: "ignore", windowsHide: false });
+			const end = Date.now() + 5000;
+			while (Date.now() < end && !(await windows()).some(w => w.title === title)) await sleep(100);
+		}
+		const call = ref ? await ut.call("element_click", { ref }) : undefined;
+		await sleep(200);
+		record("element_click_covered", 1000, { setup: !!ref, call, effect: (await cell(name))?.focused === true });
+		if (cover) try { execFileSync("taskkill", ["/T", "/F", "/PID", String(cover.pid)], { stdio: "ignore" }); } catch {}
+	},
+	async drag_background(i) {
+		await dragRun("drag_background", DRAG_COLS[i], false);
+	},
+	async drag_takeover(i) {
+		await dragRun("drag_takeover", DRAG_COLS[5 + i], true);
+	},
+	async aliases() {
+		const raise = await ut.call("raise_window", { target: xl.id });
+		const prefixed = await ut.call("ax_find", { target: "window:" + xl.id, value: "Bold", limit: 1 });
+		const call = { ms: raise.ms + prefixed.ms, isError: raise.isError || prefixed.isError, text: raise.text + " | " + prefixed.text };
+		record("aliases", 5000, { call, effect: !raise.isError && Array.isArray(parse(prefixed)) });
+	},
+	async uia_stall() {
+		let setup = await closeExtras();
+		let dlg;
+		if (setup) {
+			const cf = (await obFind(xl.id, { title: "Conditional Formatting", role: "menuitem", limit: 1 }))[0];
+			if (cf) await ob.call("element_press", { ref: cf.ref });
+			await sleep(400);
+			const nr = cf && (await obFind(xl.id, { title: "New Rule...", exact: true, limit: 1 }))[0];
+			if (nr) await ob.call("element_press", { ref: nr.ref });
+			dlg = await waitWindow(w => /New Formatting Rule/.test(w.title), 4000);
+			setup = !!dlg;
+		}
+		if (!setup) {
+			record("uia_stall", 40_000, { setup: false, note: "could not open New Formatting Rule" });
+			return closeExtras();
+		}
+		const stalled = ut.call("ax_tree", { target: dlg.id }, 130_000);
+		await sleep(1000);
+		const during = await ut.call("list_windows", {}, 130_000);
+		const tree = await stalled;
+		await closeExtras();
+		const t0 = Date.now();
+		let after;
+		while (Date.now() - t0 < 30_000) {
+			after = await ut.call("ax_find", { target: xl.id, value: "Bold", limit: 1 }, 60_000);
+			if (!after.isError) break;
+			if (after.timedOut) await restartUt();
+		}
+		const recoverMs = Date.now() - t0;
+		const blocked = during.ms > 1000;
+		const call = { ms: tree.ms + recoverMs, isError: !!after?.isError, timedOut: tree.timedOut || during.timedOut, text: "ax_tree " + tree.ms + " ms; list_windows during " + during.ms + " ms; recovered in " + recoverMs + " ms" };
+		record("uia_stall", 40_000, { call, effect: !blocked && !after?.isError, note: call.text });
+		results.uia_stall.detail ??= [];
+		results.uia_stall.detail.push({ axTreeMs: tree.ms, listWindowsDuringMs: during.ms, recoverMs });
+		if (tree.timedOut || during.timedOut) await restartUt();
+	},
+};
+
+async function dragRun(name, col, takeover) {
+	const from = (await closeExtras()) && (await cell(col + "1"));
+	const to = from && (await cell(col + "4"));
+	let call;
+	if (to) {
+		// Pointer input needs a screenshot frame of this target (both versions); the image goes nowhere.
+		const shot = await ut.call("screenshot", { target: xl.id });
+		const frame = /input coordinate frame (\d+)x(\d+)/.exec(shot.text);
+		const win = (await windows()).find(w => w.id === xl.id);
+		if (frame) {
+			const sx = Number(frame[1]) / win.width;
+			const sy = Number(frame[2]) / win.height;
+			const pt = (gx, gy) => ({ x: (gx - win.x) * sx, y: (gy - win.y) * sy });
+			const path = [pt(from.x + from.width - 2, from.y + from.height - 2), pt(to.x + to.width / 2, to.y + to.height - 3)];
+			await select(col + "1");
+			call = await ut.call("drag", { target: xl.id, path, ...(takeover ? { takeover: true } : {}) });
+		}
+	}
+	await sleep(400);
+	const filled = to ? (await cell(col + "4"))?.value : undefined;
+	const effect = filled === "Apr";
+	// A background drag Excel ignores is still honest when the reply says to rerun it in takeover.
+	const honestMiss = !takeover && !effect && call && !call.isError && /takeover: true/.test(call.text);
+	record(name, 2000, { setup: !!call, call, effect: effect || honestMiss, note: col + "4 reads " + JSON.stringify(filled) + "; " + (call?.text ?? "") });
+}
+
+// ---------- score ----------
+const pct = (list, p) => {
+	const s = [...list].sort((a, b) => a - b);
+	return s.length ? s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)] : undefined;
+};
+function score() {
+	const per = {};
+	for (const [name, r] of Object.entries(results)) {
+		const valid = r.runs.filter(x => !x.invalid);
+		const times = valid.filter(x => !x.timedOut && x.ms !== undefined).map(x => x.ms);
+		const p95 = pct(times, 95);
+		per[name] = {
+			n: valid.length,
+			invalid: r.runs.length - valid.length,
+			ok: valid.filter(x => x.ok).length,
+			falseFailures: valid.filter(x => x.falseFailure).length,
+			falseSuccesses: valid.filter(x => x.falseSuccess).length,
+			timeouts: valid.filter(x => x.timedOut).length,
+			p50: pct(times, 50),
+			p95,
+			budgetMs: r.budgetMs,
+			correctness: valid.length ? valid.filter(x => x.ok).length / valid.length : 0,
+			reliability: valid.length ? 1 - valid.filter(x => x.timedOut).length / valid.length : 0,
+			speed: p95 === undefined ? 0 : Math.min(1, r.budgetMs / Math.max(1, p95)),
+			notes: [...new Set(valid.filter(x => x.note).map(x => x.note))].slice(0, 3),
+			...(r.detail ? { detail: r.detail } : {}),
+		};
+	}
+	const scored = Object.values(per).filter(a => a.n > 0);
+	const mean = k => scored.reduce((s, a) => s + a[k], 0) / Math.max(1, scored.length);
+	const parts = { correctness: 60 * mean("correctness"), reliability: 25 * mean("reliability"), speed: 15 * mean("speed") };
+	return { score: Math.round((parts.correctness + parts.reliability + parts.speed) * 10) / 10, parts, per, unscored: Object.keys(per).filter(k => per[k].n === 0) };
+}
+
+// ---------- run ----------
+const ORDER = [
+	["list_windows", RUNS], ["capabilities", RUNS], ["ax_find_substring", RUNS], ["ax_find_exact", RUNS], ["ax_find_empty", RUNS],
+	["type_text_tab", RUNS], ["press_keys_dialog", RUNS], ["element_press_modal", RUNS], ["set_value_format_type", RUNS],
+	["set_value_dv_source", RUNS], ["click_window_frame", RUNS], ["element_click_covered", RUNS], ["drag_background", Math.min(RUNS, 5)],
+	["drag_takeover", Math.min(RUNS, 5)], ["aliases", RUNS], ["uia_stall", STALL_RUNS],
+];
+const started = new Date().toISOString();
+let failure;
+try {
+	await ob.init();
+	await restartUt();
+	makeWorkbook();
+	excelPid = Number(ps("(Start-Process '" + EXCEL + "' -ArgumentList '/x','\"" + wbPath + "\"' -PassThru).Id"));
+	const lw = parse(await ob.call("list_windows", { title: wbName, wait: 10000 }));
+	xl = lw?.[0];
+	if (!xl) throw new Error("the scorecard workbook window did not appear");
+	await sleep(1500);
+	for (const [name, n] of ORDER) {
+		if (!want(name)) continue;
+		for (let i = 0; i < n; i++) {
+			try {
+				await actions[name](i);
+			} catch (error) {
+				rec(name, 0).runs.push({ invalid: true, note: "harness error: " + String(error?.message ?? error).slice(0, 200) });
+			}
+		}
+		const r = results[name] ?? { runs: [] };
+		console.log(name.padEnd(24) + r.runs.map(x => (x.invalid ? "-" : x.ok ? "+" : "x")).join(""));
+	}
+} catch (error) {
+	failure = String(error?.stack ?? error);
+} finally {
+	ob.kill();
+	ut?.kill();
+	if (excelPid) try { execFileSync("taskkill", ["/F", "/PID", String(excelPid)], { stdio: "ignore" }); } catch {}
+}
+const out = { label: LABEL, server: serverRoot, commit: git("rev-parse", "HEAD"), started, finished: new Date().toISOString(), runs: RUNS, stallRuns: STALL_RUNS, ...(failure ? { failure } : {}), ...score() };
+mkdirSync(path.dirname(OUT), { recursive: true });
+writeFileSync(OUT, JSON.stringify(out, null, 1) + "\n");
+console.log("score " + out.score + " (correctness " + out.parts.correctness.toFixed(1) + ", reliability " + out.parts.reliability.toFixed(1) + ", speed " + out.parts.speed.toFixed(1) + ")" + (out.unscored.length ? "; unscored: " + out.unscored.join(", ") : ""));
+console.log("ax_find_value_hit (#6): " + (out.per.ax_find_value_hit ? out.per.ax_find_value_hit.ok + "/" + out.per.ax_find_value_hit.n : "not run"));
+console.log("written " + OUT);
+if (failure) {
+	console.error(failure);
+	process.exit(1);
+}
