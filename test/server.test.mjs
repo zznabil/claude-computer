@@ -362,3 +362,19 @@ test("#5 a failed takeover in the set_value fallback does not suggest element_se
 	assert.doesNotMatch(failed, /Use an AX route/);
 });
 
+// ---------- #2 follow-up: a dialog opened while focus was handed back ----------
+test("#2 an input reply names a window of the target's process that it opened, also after focus was handed back", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, { ...dialog, focused: false }] : [main]);
+	impl.keyChord = async (target, keys, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		open = true;
+		return { focusReturn: { handedBack: true } };
+	};
+	const reply = await run("press_keys", { target: "1", keys: "ctrl+h" });
+	assert.match(reply, /focus was handed back.*\nit opened id 2 "All done" .*\(not in front now\)\. Act on that window id and do not repeat/s);
+	open = false;
+	impl.keyChord = async () => ({});
+	assert.doesNotMatch(await run("press_keys", { target: "1", keys: "a" }), /it opened/);
+});
+

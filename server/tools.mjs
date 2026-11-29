@@ -248,6 +248,15 @@ function checkEscape(s) {
  * what a keystroke that opens a dialog does. Resolves to the window now in front
  * when it belongs to the target's process, else undefined.
  */
+/** Reads the windows now; the returned function lists windows of the target's process opened since. */
+async function windowWatch(ctx, target) {
+	const probe = await getProbe(ctx);
+	const before = await snapshotWindows(probe);
+	const pid = before?.find(w => String(w.id) === String(target))?.pid;
+	if (pid === undefined) return undefined;
+	return async () => openedSince(before, await snapshotWindows(probe), pid);
+}
+
 async function openedByTakeover(ctx, target, message) {
 	if (!/foreground changed during takeover/.test(message) || target === "element" || isScreen(target)) return undefined;
 	const list = await snapshotWindows(await getProbe(ctx));
@@ -278,6 +287,7 @@ async function input(ctx, s, method, target, opts, send) {
 		if (screen) refuse(`${method} on ${target}`, "drive the user's real pointer and keyboard");
 	}
 	const notes = [];
+	const watch = target !== "element" && !screen ? await windowWatch(ctx, target) : undefined;
 	let result;
 	try {
 		result = await send(opts);
@@ -324,6 +334,9 @@ async function input(ctx, s, method, target, opts, send) {
 				? "the drag ran in the background; apps that read the real pointer (Excel's fill handle, many canvases) ignore it, and this plugin's takeover setting is \"refuse\": if nothing changed, ask the user"
 				: "the drag ran in the background; apps that read the real pointer (Excel's fill handle, many canvases) ignore it: if nothing changed, rerun it once with takeover: true",
 		);
+	const opened = watch ? await watch() : [];
+	if (opened.length)
+		notes.push(`it opened ${describeOpened(opened)}${opened.some(w => w.focused) ? "" : " (not in front now)"}. Act on that window id and do not repeat the input.`);
 	if (result?.unconfirmed) notes.push(`text was sent but not confirmed read: ${result.unconfirmed}`);
 	const selection = result && "text" in result && "start" in result ? result : result?.selection;
 	if (selection) notes.push(`selection: ${JSON.stringify(selection)}`);
