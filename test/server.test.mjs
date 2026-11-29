@@ -157,3 +157,17 @@ test("#4 element_press still fails when nothing opened, and ignores other proces
 	impl.axPerform = never;
 	await assert.rejects(start("element_press", { ref: "e1" }), /Timeout: element_press did not finish within 150 ms/);
 });
+
+// ---------- #10: window id spellings ----------
+test("#10 a window:<id> target is the bare id, and raise_window takes target as an alias of id", async () => {
+	impl.capture = async () => ({ target: "5", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, data: new Uint8Array() });
+	impl.raiseWindow = async () => {};
+	await run("screenshot", { target: "window:5" });
+	assert.equal(called("capture")[0][1], "5");
+	assert.match(await run("raise_window", { target: "window:6" }), /^raised 6$/);
+	assert.match(await run("raise_window", { id: "7" }), /^raised 7$/);
+	assert.deepEqual(called("raiseWindow").map(c => c[1]), ["6", "7"]);
+	await assert.rejects(start("raise_window", {}), /InvalidArguments: missing required "id"/);
+	await assert.rejects(start("raise_window", { id: "1", target: "2" }), /both "id" and "target"/);
+});
+

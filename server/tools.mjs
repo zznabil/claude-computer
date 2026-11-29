@@ -31,7 +31,7 @@ const strs = description => ({ type: "array", items: { type: "string" }, descrip
 const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 
 const TARGET = str(
-	'Window id from list_windows, "desktop", or "display:<id>" / "display:active" / "display:all". ' +
+	'Window id from list_windows (a "window:<id>" prefix is accepted), "desktop", or "display:<id>" / "display:active" / "display:all". ' +
 		"Prefer a window id: window input runs in the background; desktop/display input drives the user's real pointer and keyboard.",
 );
 const REF = str('Element ref from ax_tree/ax_find, e.g. "e12".');
@@ -722,11 +722,12 @@ const TOOLS = [
 		"raise_window",
 		"Raise window",
 		"Bring a window to the front. It takes the user's keyboard; never use it just to make input work (background input reaches covered windows).",
-		obj({ id: str("Window id.") }, ["id"]),
+		obj({ id: str('Window id ("window:<id>" accepted).'), target: str("Alias of id.") }),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			checkEscape(s);
+			if (a.id === undefined) throw new Error('InvalidArguments: missing required "id" (or its alias "target"); nothing was sent');
 			if (TAKEOVER === "refuse") refuse("raise_window", "bring the window forward and take the user's keyboard");
 			await s.raiseWindow(a.id);
 			return [text(`raised ${a.id}`)];
@@ -825,8 +826,24 @@ function recycle(ctx) {
 	return ctx.used.has("main") ? ` ${RECYCLED}` : "";
 }
 
-async function execute(entry, name, args, call) {
-	validate(entry.def.inputSchema, args);
+/** Accepted spellings: "window:<id>" for a window id, and raise_window's target as an alias of id. */
+function normalise(name, args) {
+	const out = { ...(args ?? {}) };
+	if (name === "raise_window" && out.target !== undefined) {
+		if (out.id !== undefined && out.id !== out.target) throw new Error('InvalidArguments: raise_window got both "id" and "target" with different values; nothing was sent');
+		out.id = out.target;
+		delete out.target;
+	}
+	for (const key of name === "raise_window" ? ["id"] : ["target"]) {
+		const m = typeof out[key] === "string" ? /^\s*window:\s*(\S+)\s*$/i.exec(out[key]) : null;
+		if (m) out[key] = m[1];
+	}
+	return out;
+}
+
+async function execute(entry, name, rawArgs, call) {
+	validate(entry.def.inputSchema, rawArgs ?? {});
+	const args = normalise(name, rawArgs);
 	// A first-run install has its own timeout; the call deadline starts once the addon is loaded.
 	await getNative();
 	const extraMs =
