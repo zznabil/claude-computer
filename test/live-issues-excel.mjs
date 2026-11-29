@@ -38,6 +38,39 @@ async function timedCall(tool, toolArgs) {
 	return { r, ms: Date.now() - t0, text: textOf(r), isError: !!r.isError };
 }
 
+/** ax_find that logs an error reply and returns [] instead of crashing on JSON.parse. */
+async function find(target, query) {
+	const r = await s.call("ax_find", { target, ...query });
+	if (r.isError) {
+		console.log(`[ax_find error] target=${target} ${JSON.stringify(query)}: ${textOf(r)}`);
+		return [];
+	}
+	return JSON.parse(textOf(r));
+}
+
+/**
+ * Close a message box by id, by keystroke first: while it is up, accessibility calls into its app can
+ * block (see #4), so an ax_find for its OK button would time out. Resolves to how it closed, or false.
+ */
+async function dismiss(id) {
+	const gone = async () => {
+		for (let i = 0; i < 20; i++) {
+			const all = JSON.parse(textOf(await s.call("list_windows", {})));
+			if (!all.some(w => String(w.id) === String(id))) return true;
+			await sleep(100);
+		}
+		return false;
+	};
+	for (const keys of ["enter", "escape"]) {
+		const r = await s.call("press_keys", { target: id, keys });
+		if (r.isError) console.log(`[dismiss] press_keys(${keys}) on ${id}: ${textOf(r)}`);
+		if (await gone()) return keys;
+	}
+	const ok = (await find(id, { role: "button", title: "OK", exact: true, limit: 1 }))[0];
+	if (ok) await s.call("element_press", { ref: ok.ref });
+	return (await gone()) ? "OK button" : false;
+}
+
 async function findWindowByTitle(titleSub, waitMs = 4000) {
 	const r = await s.call("list_windows", { title: titleSub, wait: waitMs });
 	if (r.isError) return null;
@@ -91,29 +124,27 @@ try {
 
 	// --- #4: element_press on Replace All opens modal ---
 	if (shouldRun("4")) {
-		const fsBtn = JSON.parse(textOf(await s.call("ax_find", { target: excelId, title: "Find & Select", limit: 3 })))[0];
+		const fsBtn = (await find(excelId, { title: "Find & Select", limit: 3 }))[0];
 		if (fsBtn) {
 			await s.call("element_press", { ref: fsBtn.ref });
 			await sleep(300);
-			const repItem = JSON.parse(textOf(await s.call("ax_find", { target: excelId, title: "Replace", limit: 3 })))[0];
+			const repItem = (await find(excelId, { title: "Replace", limit: 3 }))[0];
 			if (repItem) await s.call("element_press", { ref: repItem.ref });
 		}
 		const frWin = await findWindowByTitle("Find and Replace", 4000);
 		console.log(`[#4-setup] Find and Replace window present: ${!!frWin} (id=${frWin?.id})`);
 		if (frWin) {
-			const findBox = JSON.parse(textOf(await s.call("ax_find", { target: frWin.id, role: "combobox", title: "Find what", limit: 1 })))[0]
-				?? JSON.parse(textOf(await s.call("ax_find", { target: frWin.id, role: "textfield", limit: 1 })))[0];
+			const findBox = (await find(frWin.id, { role: "combobox", title: "Find what", limit: 1 }))[0]
+				?? (await find(frWin.id, { role: "textfield", limit: 1 }))[0];
 			if (findBox) await s.call("element_set_value", { ref: findBox.ref, value: "-" });
-			const repAll = JSON.parse(textOf(await s.call("ax_find", { target: frWin.id, role: "button", title: "Replace All", limit: 1 })))[0];
+			const repAll = (await find(frWin.id, { role: "button", title: "Replace All", limit: 1 }))[0];
 			if (repAll) {
 				const r4 = await timedCall("element_press", { ref: repAll.ref });
 				console.log(`[#4] element_press("Replace All") -> isError=${r4.isError} (${r4.ms}ms): ${r4.text}`);
-				// Dismiss any modal alert
-				const alertWin = await findWindowByTitle("Microsoft Excel", 1000);
-				if (alertWin) {
-					await s.call("press_keys", { target: alertWin.id, keys: "enter" });
-					await sleep(200);
-				}
+				// Dismiss the message box the press opened, by the id the reply names, before any other AX call.
+				const alertId = /new window opened: id (\S+)/.exec(r4.text)?.[1];
+				if (alertId) console.log(`[#4-cleanup] message box ${alertId} dismissed: ${await dismiss(alertId)}`);
+				else console.log("[#4-cleanup] reply named no new window");
 			}
 			await s.call("press_keys", { target: frWin.id, keys: "escape" });
 			await sleep(200);
@@ -122,7 +153,7 @@ try {
 
 	// --- #8 & #5: Format Cells via "Format Cell Font" button ---
 	if (shouldRun("8") || shouldRun("5")) {
-		const fcBtn = JSON.parse(textOf(await s.call("ax_find", { target: excelId, title: "Format Cell Font", role: "button", limit: 3 })))[0];
+		const fcBtn = (await find(excelId, { title: "Format Cell Font", role: "button", limit: 3 }))[0];
 		if (fcBtn) await s.call("element_press", { ref: fcBtn.ref });
 		const fcWin = await findWindowByTitle("Format Cells", 4000);
 		console.log(`[#8/#5-setup] Format Cells window present: ${!!fcWin} (id=${fcWin?.id})`);
@@ -136,15 +167,15 @@ try {
 				console.log(`[#8-exact] ax_find({title:"Bold", exact:true, limit:5}) -> isError=${r8e.isError} (${r8e.ms}ms): ${JSON.stringify(exactMatches)}`);
 			}
 			if (shouldRun("5")) {
-				const numTab = JSON.parse(textOf(await s.call("ax_find", { target: fcWin.id, title: "Number", limit: 1 })))[0];
+				const numTab = (await find(fcWin.id, { title: "Number", limit: 1 }))[0];
 				if (numTab) await s.call("element_press", { ref: numTab.ref });
 				await sleep(250);
-				const customItem = JSON.parse(textOf(await s.call("ax_find", { target: fcWin.id, title: "Custom", exact: true, limit: 1 })))[0];
+				const customItem = (await find(fcWin.id, { title: "Custom", exact: true, limit: 1 }))[0];
 				if (customItem) {
 					await s.call("element_click", { ref: customItem.ref });
 					await sleep(250);
 				}
-				const typeBox = JSON.parse(textOf(await s.call("ax_find", { target: fcWin.id, role: "textfield", title: "Type:", limit: 1 })))[0];
+				const typeBox = (await find(fcWin.id, { role: "textfield", title: "Type:", limit: 1 }))[0];
 				if (typeBox) {
 					const r5 = await timedCall("element_set_value", { ref: typeBox.ref, value: "dd-mmm-yyyy" });
 					console.log(`[#5] element_set_value("dd-mmm-yyyy") on Format Cells Type: -> isError=${r5.isError} (${r5.ms}ms): ${r5.text}`);
@@ -159,7 +190,7 @@ try {
 
 	// --- #9: Home -> Format ribbon popup missing Rename Sheet ---
 	if (shouldRun("9")) {
-		const fmtMatches = JSON.parse(textOf(await s.call("ax_find", { target: excelId, title: "Format", role: "menuitem", limit: 20 })));
+		const fmtMatches = (await find(excelId, { title: "Format", role: "menuitem", limit: 20 }));
 		const fmtBtn = fmtMatches.find(n => n.title === "Format");
 		if (fmtBtn) {
 			await s.call("element_press", { ref: fmtBtn.ref });

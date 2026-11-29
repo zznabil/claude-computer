@@ -23,3 +23,16 @@ Baseline: `v0.3.2` (`2615f5a`)
 1. **#3 read-only timeout wording** (`ax_tree` timeout said `"Input may have been partly delivered"`): **Fixed** in `fe3484b`.
 2. **#5 failed-takeover hint** (`element_set_value` fallback suggested `element_set_value` again): **Fixed** in `851c225`.
 3. **#11 `ax_focused({})` schema**: takes no `target` argument (by design; documented in tool schema).
+
+## Round N+1 (reviewer: Claude, implementer: agy)
+
+| Item | Commit | Case | Result | Evidence |
+| :--- | :--- | :--- | :--- | :--- |
+| E sibling-window hint | `c7fbeaf` | AX timeout on Excel main window while the "Microsoft Excel" message box is open | PASS | Timeout text ends `Other windows of this process are open (a modal may be blocking it): id 3674850 "Find and Replace" ...; id 789200 "Microsoft Excel" ... Dismiss or target those first.` |
+| E `npm test` | `c7fbeaf` | unit suite | PASS | 43/43 |
+| E modal can be dismissed after #4 | `c7fbeaf` | `press_keys` enter/escape on the message box id named by the #4 reply | **FAIL (blocking)** | `InputBusy: another desktop operation owns input/focus control; no input was sent` (both keys); `ax_find` on the message box itself: `Timeout ... 30000 ms` |
+| #2 in a session with a foreground | `adc5966` | `press_keys("ctrl+h")` on Excel | PASS | `it opened id 2034450 "Find and Replace" ... Act on that window id and do not repeat the input.` (51 ms) |
+| #6 recheck | `48b827e` | `type_text("Item\tPrice\n")` | PASS | A1 = "Item", B1 = "Price" (first run read A1 empty once; second run correct) |
+| Script | this commit | `node test/live-issues-excel.mjs` full | exit 0, no crash | `find()` logs AX errors instead of crashing; `dismiss()` tries keys, then the OK button; no Excel left running |
+
+**E verdict: NO.** After the #4 "delivered" reply, the target app is unreachable through this server until a human closes the message box: input fails with InputBusy and AX calls time out. Likely cause: the abandoned `axPerform` still holds the addon's input lock and Excel's UIA provider. #5 and #8 could not run after #4 for the same reason.
