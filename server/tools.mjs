@@ -5,7 +5,7 @@
 // (setting "refuse").
 
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
-import { describeOpened, openedSince, snapshotWindows } from "./windows.mjs";
+import { describeOpened, describeWindow, openedSince, snapshotWindows } from "./windows.mjs";
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
@@ -240,10 +240,33 @@ function checkEscape(s) {
 }
 
 /**
+ * Native fails a takeover call when the foreground changes under it, which is
+ * what a keystroke that opens a dialog does. Resolves to the window now in front
+ * when it belongs to the target's process, else undefined.
+ */
+async function openedByTakeover(ctx, target, message) {
+	if (!/foreground changed during takeover/.test(message) || target === "element" || isScreen(target)) return undefined;
+	const list = await snapshotWindows(await getProbe(ctx));
+	const pid = list?.find(w => String(w.id) === String(target))?.pid;
+	const front = list?.find(w => w.focused);
+	return pid !== undefined && front && String(front.id) !== String(target) && front.pid === pid ? front : undefined;
+}
+
+const openedReply = (method, front, why) => [
+	text(
+		[
+			`${method}: sent`,
+			...(why ? [`${method} ran in takeover because ${why}`] : []),
+			`it opened ${describeWindow(front)}, which is now in front; focus was left there on purpose. Act on that window id and do not repeat the input.`,
+		].join("\n"),
+	),
+];
+
+/**
  * Send one input call: background first; on BackgroundUnavailable (raised only
  * before anything was sent) rerun once in takeover under "fallback".
  */
-async function input(s, method, target, opts, send) {
+async function input(ctx, s, method, target, opts, send) {
 	checkEscape(s);
 	const screen = target !== "element" && isScreen(target);
 	if (TAKEOVER === "refuse") {
@@ -256,7 +279,11 @@ async function input(s, method, target, opts, send) {
 		result = await send(opts);
 	} catch (error) {
 		const msg = error?.message ?? String(error);
-		if (!msg.startsWith(BG) || opts.takeover !== undefined) throw error;
+		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
+			const front = await openedByTakeover(ctx, target, msg);
+			if (front) return openedReply(method, front);
+			throw error;
+		}
 		if (TAKEOVER === "refuse")
 			throw new Error(`${msg}; the plugin's takeover setting is "refuse", so no takeover happened`);
 		if (!s.capabilities.takeover) throw new Error(`${msg}; this backend has no takeover, so no takeover happened`);
@@ -265,6 +292,8 @@ async function input(s, method, target, opts, send) {
 			result = await send({ ...opts, takeover: true, returnFocus: true });
 		} catch (rerun) {
 			const m = rerun?.message ?? String(rerun);
+			const front = await openedByTakeover(ctx, target, m);
+			if (front) return openedReply(method, front, why);
 			const hint = /cannot save the current foreground window/.test(m)
 				? " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
 				: /refused to activate the exact target window/.test(m)
@@ -527,7 +556,7 @@ const TOOLS = [
 			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
 			refusePointerMenu(s, "click", o);
 			refuseMenuPress(s, o);
-			return input(s, "click", a.target, o, opts => s.click(a.target, a.x, a.y, opts));
+			return input(ctx, s, "click", a.target, o, opts => s.click(a.target, a.x, a.y, opts));
 		},
 	),
 	tool(
@@ -538,7 +567,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(s, "move_mouse", a.target, pick(a, ["takeover"]), opts => s.moveMouse(a.target, a.x, a.y, opts));
+			return input(ctx, s, "move_mouse", a.target, pick(a, ["takeover"]), opts => s.moveMouse(a.target, a.x, a.y, opts));
 		},
 	),
 	tool(
@@ -562,7 +591,7 @@ const TOOLS = [
 			const o = pick(a, ["button", "modifiers", "keys", "takeover"]);
 			refusePointerMenu(s, "drag", o);
 			refuseMenuPress(s, o);
-			return input(s, "drag", a.target, o, opts => s.drag(a.target, a.path, opts));
+			return input(ctx, s, "drag", a.target, o, opts => s.drag(a.target, a.path, opts));
 		},
 	),
 	tool(
@@ -573,7 +602,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(s, "scroll", a.target, pick(a, ["takeover"]), opts => s.scroll(a.target, a.x, a.y, a.dx ?? 0, a.dy ?? 0, opts));
+			return input(ctx, s, "scroll", a.target, pick(a, ["takeover"]), opts => s.scroll(a.target, a.x, a.y, a.dx ?? 0, a.dy ?? 0, opts));
 		},
 	),
 	tool(
@@ -584,7 +613,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(s, "type_text", a.target, pick(a, ["takeover"]), tabbed(a.text, (t, opts) => s.typeText(a.target, t, opts), opts => s.keyChord(a.target, ["tab"], opts)));
+			return input(ctx, s, "type_text", a.target, pick(a, ["takeover"]), tabbed(a.text, (t, opts) => s.typeText(a.target, t, opts), opts => s.keyChord(a.target, ["tab"], opts)));
 		},
 	),
 	tool(
@@ -595,7 +624,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(s, "press_keys", a.target, pick(a, ["takeover"]), opts => s.keyChord(a.target, chord(a.keys), opts));
+			return input(ctx, s, "press_keys", a.target, pick(a, ["takeover"]), opts => s.keyChord(a.target, chord(a.keys), opts));
 		},
 	),
 	tool(
@@ -607,7 +636,7 @@ const TOOLS = [
 		async (a, ctx) => {
 			const duration = holdSeconds(a.duration);
 			const s = await getSession(ctx);
-			return input(s, "hold_keys", a.target, { duration, ...pick(a, ["takeover"]) }, opts => s.holdKeys(a.target, chord(a.keys), opts));
+			return input(ctx, s, "hold_keys", a.target, { duration, ...pick(a, ["takeover"]) }, opts => s.holdKeys(a.target, chord(a.keys), opts));
 		},
 	),
 	tool(
@@ -633,7 +662,7 @@ const TOOLS = [
 			const o = { duration, ...pick(a, ["button", "keys", "takeover"]) };
 			refusePointerMenu(s, "hold_mouse", o);
 			refuseMenuPress(s, o);
-			return input(s, "hold_mouse", a.target, o, opts => s.holdMouse(a.target, a.x, a.y, opts));
+			return input(ctx, s, "hold_mouse", a.target, o, opts => s.holdMouse(a.target, a.x, a.y, opts));
 		},
 	),
 	tool(
@@ -713,7 +742,7 @@ const TOOLS = [
 			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
 			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
 			refuseMenuPress(s, o);
-			return input(s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
+			return input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
 		},
 	),
 	tool(
@@ -724,7 +753,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(s, "element_type", "element", pick(a, ["takeover"]), opts => s.axType(a.ref, a.text, opts));
+			return input(ctx, s, "element_type", "element", pick(a, ["takeover"]), opts => s.axType(a.ref, a.text, opts));
 		},
 	),
 	tool(
@@ -735,7 +764,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(s, "element_press_keys", "element", pick(a, ["takeover"]), opts => s.axKeyChord(a.ref, chord(a.keys), opts));
+			return input(ctx, s, "element_press_keys", "element", pick(a, ["takeover"]), opts => s.axKeyChord(a.ref, chord(a.keys), opts));
 		},
 	),
 	tool(

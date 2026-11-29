@@ -221,3 +221,27 @@ test("#8 ax_find exact: true returns only whole-label matches, case-insensitive"
 	};
 	assert.equal(JSON.parse(await run("ax_find", { target: "1", role: "listitem" })).length, 4);
 });
+
+// ---------- #2: a takeover keystroke that opens a dialog ----------
+test("#2 press_keys succeeds when its takeover rerun opened a window of the target's process", async () => {
+	impl.listWindows = async () => [main, dialog];
+	impl.keyChord = async (target, keys, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		throw new Error("InputFailed: foreground changed during takeover; left the newly active window untouched");
+	};
+	const reply = await run("press_keys", { target: "1", keys: "ctrl+h" });
+	assert.match(reply, /^press_keys: sent\npress_keys ran in takeover because modifier chords need the foreground\nit opened id 2 "All done".*do not repeat/s);
+	assert.equal(called("keyChord").length, 2, "not sent a third time");
+	impl.keyChord = async () => {
+		throw new Error("InputFailed: foreground changed during takeover; left the newly active window untouched");
+	};
+	assert.match(await run("press_keys", { target: "1", keys: "alt+e", takeover: true }), /^press_keys: sent\nit opened id 2/);
+});
+
+test("#2 press_keys still fails when another process took the foreground", async () => {
+	impl.listWindows = async () => [main, { ...dialog, pid: 99 }];
+	impl.keyChord = async () => {
+		throw new Error("InputFailed: foreground changed during takeover; left the newly active window untouched");
+	};
+	await assert.rejects(start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }), /^Error: InputFailed: foreground changed/);
+});
