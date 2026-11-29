@@ -1,0 +1,106 @@
+# Review & Live Dogfood Log
+
+Branch: `fix/mcp-smooth`  
+Baseline: `v0.3.2` (`2615f5a`)
+
+## Issue Status
+
+| Issue | Baseline (live) | After fix (live) | Sign-off | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| #2 `press_keys` dialog takeover | Blocked on headless foreground lock (`cannot save the current foreground window`) | Takeover still blocked by session foreground lock; `adc5966` reports opened dialog even when focus is handed back (verified by unit tests; ready for coordinator live run) | **pending live** (unit pass) | Run `node test/live-issues-excel.mjs --only 2` in foreground session |
+| #3 `ax_tree`/`ax_find` hang & wedge | Hung/wedged in v0.3.2 | `ax_tree` on New Formatting Rule times out at 31007 ms and recycles session; `list_windows` answers in 1–2 ms; `reset_session` closes in 2016 ms (`44529d1`); read-only wording fixed in `fe3484b` | **yes** | Unit + live pass |
+| #4 `element_press` modal block | Pending modal repro in baseline | `element_press("Replace All")` returned in 2364 ms with `delivered. It had not returned because a new window opened: id ... "Microsoft Excel"`; plain press returned in 2049 ms (`b44b712`) | **yes** | Unit + live pass |
+| #5 `element_set_value` Win32 edit/combo | `AxFailed: wrote 11 characters, but the field now reads "General"` (2017 ms) | `a49d536` clicks field (`axClick`) and sends `ctrl+a` + `typeText` to dialog window; script updated to `element_click` `Custom` first; live takeover blocked here by null foreground | **pending live** (unit pass) | Run `node test/live-issues-excel.mjs --only 5` in foreground session |
+| #6 `type_text` `\t` handling | Takeover blocked on Notepad; Excel background needed cell readback | Excel `type_text("Item\tPrice\n")` (169 ms) wrote `"Item"` to `A1` and `"Price"` to `B1` (`48b827e`) | **yes** | Unit + live pass |
+| #7 Background `drag` in Excel | Not tested in baseline | Background `drag` with `frame: "window"` returned `drag: sent` + takeover rerun hint (`10a494a`) | **yes** | Unit + live pass |
+| #8 `ax_find` exact match | `ax_find({title:"Bold", limit:5})` returned `Aptos ExtraBold`..`Arial Rounded MT Bold` (3792 ms) | `ax_find({title:"Bold", limit:5})` returned `"Bold"` first (5210 ms); `exact:true` returned only `"Bold"` (5441 ms) (`f015519`) | **yes** | Unit + live pass |
+| #9 Ribbon popup missing `Rename Sheet` | `Rename Sheet` found on main Excel window (`e17`, 2769 ms) | Empty `ax_find` keeps pure JSON in `textOf` (`[]`) and puts sibling-window hint in `content[1].resource.text` (`45e1d50`, verified live in `test/live-issue-7-9.mjs` and `test/live-issues-excel.mjs:104`) | **yes** | Mitigated; unit + live pass |
+| #10 `raise_window` `target` & `window:<id>` | `raise_window({target})` -> `InvalidArguments` (1 ms); `ax_tree({target:"window:<id>"})` -> `WindowNotFound` (3 ms) | `ax_tree({target:"window:<id>"})` returned tree (47 ms); `raise_window({target})` passed validation and reached native (`fa27aee`) | **yes** | Unit + live pass |
+| #11 `click` after `reset_session` / occluded `element_click` | `click` after `reset_session` -> `InvalidCoordinateFrame` (1 ms) | `click({frame:"window"})` after `reset_session` clicked `B2` (172 ms, verified via `"ClickedB2"`); covered `element_click` on `"Column left"` succeeded (43 ms) (`9089dc2`) | **yes** | Unit + live pass |
+
+## New Items Raised During Dogfooding
+
+1. **#3 read-only timeout wording** (`ax_tree` timeout said `"Input may have been partly delivered"`): **Fixed** in `fe3484b`.
+2. **#5 failed-takeover hint** (`element_set_value` fallback suggested `element_set_value` again): **Fixed** in `851c225`.
+3. **#11 `ax_focused({})` schema**: takes no `target` argument (by design; documented in tool schema).
+
+## Round N+1 (reviewer: Claude, implementer: agy)
+
+| Item | Commit | Case | Result | Evidence |
+| :--- | :--- | :--- | :--- | :--- |
+| E sibling-window hint | `c7fbeaf` | AX timeout on Excel main window while the "Microsoft Excel" message box is open | PASS | Timeout text ends `Other windows of this process are open (a modal may be blocking it): id 3674850 "Find and Replace" ...; id 789200 "Microsoft Excel" ... Dismiss or target those first.` |
+| E `npm test` | `c7fbeaf` | unit suite | PASS | 43/43 |
+| E modal can be dismissed after #4 | `c7fbeaf` | `press_keys` enter/escape on the message box id named by the #4 reply | **FAIL (blocking)** | `InputBusy: another desktop operation owns input/focus control; no input was sent` (both keys); `ax_find` on the message box itself: `Timeout ... 30000 ms` |
+| #2 in a session with a foreground | `adc5966` | `press_keys("ctrl+h")` on Excel | PASS | `it opened id 2034450 "Find and Replace" ... Act on that window id and do not repeat the input.` (51 ms) |
+| #6 recheck | `48b827e` | `type_text("Item\tPrice\n")` | PASS | A1 = "Item", B1 = "Price" (first run read A1 empty once; second run correct) |
+| Script | this commit | `node test/live-issues-excel.mjs` full | exit 0, no crash | `find()` logs AX errors instead of crashing; `dismiss()` tries keys, then the OK button; no Excel left running |
+
+**E verdict: NO.** After the #4 "delivered" reply, the target app is unreachable through this server until a human closes the message box: input fails with InputBusy and AX calls time out. Likely cause: the abandoned `axPerform` still holds the addon's input lock and Excel's UIA provider. #5 and #8 could not run after #4 for the same reason.
+
+### E rerun on `d73b608` (main session in a child process)
+
+| Case | Result | Evidence |
+| :--- | :--- | :--- |
+| Full `node test/live-issues-excel.mjs` | PASS, exit 0, no Excel left | #4 message box `dismissed: enter`; #8 "Bold" first (3417 ms), exact only "Bold"; #5 `value set on e128 by clicking it, selecting its text and typing` (155 ms); #9 found `Rename Sheet` |
+| `screenshot` of a scratch WinForms window | **FAIL (blocking regression)** | `The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object`: `fork()` uses JSON IPC, so the frame's `Uint8Array` arrives as a plain object |
+| Hard kill of the server (`taskkill /F`) | PASS | worker pid 3860 gone within 3 s; no orphan |
+| Fork cost | PASS | first main call 81 ms; `ax_tree` after `reset_session` 91 ms |
+| `npm test` | PASS 43/43, but it does not cover this path | unit tests use the in-process stand-in (`mocked`), so the worker IPC is untested |
+
+**E verdict: NO** until screenshots work again through the worker.
+
+### E rerun on `858674e` (advanced IPC serialisation)
+
+| Case | Result | Evidence |
+| :--- | :--- | :--- |
+| `screenshot`, `observe`, zoom on a scratch WinForms window | PASS | PNG headers valid: 8415 / 8415 / 1728 bytes; `observe` tree present |
+| Regression test calibration | PASS | Removing `serialization: "advanced"` in a scratch copy fails `E worker IPC preserves Uint8Array frames in capture and observe` |
+| Full `node test/live-issues-excel.mjs` | PASS, exit 0, no Excel left | #4 box `dismissed: enter`; #5 typed fallback (158 ms); #8 "Bold" first; #9 found |
+| Hard kill of the server | PASS | worker exits, no orphan |
+| `npm test` | PASS | 44/44 |
+| #6 repeat (`--only 6` x4, cells read back) | PASS 4/4 | A1 "Item", B1 "Price"; 2 of 7 full runs earlier showed `ax_find(value:"Item")` empty, so the value search is intermittent, not the typing |
+
+**E verdict: YES** on `858674e`.
+
+## Round 4: MCP Scorecard (implementer: Claude, reviewer: agy)
+
+Reviewed `cb1ea30` (`test/scorecard.mjs`, `docs/scorecard.md`, `test/scorecard-results/*.json`):
+
+- **Design & real-effect checks:** Every action uses a separate observer server (`ob`, repo HEAD) to set up state and verify real desktop/AX effects (`cell()`, `obFind`, `excelWindows`, `ax_element_at`) rather than trusting `ut`'s reply text (`drag_background` checks either real fill to `"Apr"` or an honest `takeover: true` hint).
+- **Unit suite (`npm test`):** 44/44 pass on `cb1ea30`.
+- **Committed full results (`4ea9836`):**
+  - `v0.3.2` (`2615f5a`): **55.4** (correctness 18.8, reliability 23.4, speed 13.2)
+  - `HEAD` run A / run B: **95.8** / **96.5** (delta +40.4 to +41.1; noise band **±0.7**); `ax_find_value_hit` (#6) **5/5** + **5/5** (10/10)
+  - `HEAD` broken `#6` (`4ea9836-calib-tab-broken`): **91.8** (−4.0 to −4.7 below HEAD, outside noise band)
+  - Open Round 5 items surfaced: `set_value_dv_source` **0/5** (fallback appends instead of replacing) and `ax_find_substring` **2/15** top-hit misses.
+- **Reviewer live calibration (non-takeover 9-action subset, N=2; coordinator stopped before running full takeover checks in foreground):**
+  - `HEAD` (`cb1ea30`, `review-head-partial`): **98.8** (correctness 60.0, reliability 25.0, speed 13.8); `type_text_tab` `++`, `ax_find_value_hit` **2/2**.
+  - Broken `#6` (`%TEMP%\cc-score-calib`, `review-calib-partial`): **91.1** (correctness 52.5, reliability 25.0, speed 13.6); `type_text_tab` `xx`, delta **−7.7**.
+- **Minor non-blocking note:** `test/scorecard.mjs` does not remove its `%TEMP%\cc-scorecard-*` workbook directory in `finally`.
+
+**Round 4 verdict: YES** on `cb1ea30`.
+
+## Round 6: Items I and J (implementer: Claude, reviewer: agy)
+
+Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and docs):
+
+- **Item I (`type_text` 100 ms settle after Tab before text):**
+  - Code (`server/tools.mjs`): `TAB_SETTLE_MS = 100` waits after a Tab only when text follows (not trailing or doubled Tab); covered by unit test in `test/server.test.mjs` (`47/47` `npm test` pass).
+  - Scorecard (`717c00e-r1..r3.json`): `type_text_tab` **15/15** (`5/5`, `5/5`, `5/5`) with 0 character drops.
+  - Stress check (`--only type_text_tab_stress --stress-tab 50`): reviewer independent run passed **50/50** (100 Tab+text transitions, 0 drops, 0 unreadable cells). Pre-fix `627a418-stress-tab.json` had 1/50 drop (`"rice40172s22"`), confirming calibration. The `T=undefined U=undefined V=undefined` on run 0 of `717c00e-stress-tab.json` is a harness scroll/setup miss on column `T`, not a dropped character after Tab.
+- **Item J (`element_click_covered` invalid in full runs):**
+  - Code (`test/scorecard.mjs`): WinForms cover re-applies `TopMost` on `Shown` and harness waits until topmost.
+  - Scorecard (`717c00e-r1..r3.json`): `element_click_covered` valid **15/15** (`invalid: 0`, report-only).
+- **Overall scorecard:** Round 5 `99.9 / 99.2 / 100` -> Round 6 `100 / 100 / 99.9` (`717c00e-r1..r3.json`), above the `99.2` gate with 0 open defects.
+
+**Round 6 verdict: YES** for I and J on `717c00e`.
+
+## Round 5 (reviewer: Claude, implementer: agy)
+
+| Item | Commit | Status | Evidence |
+| :--- | :--- | :--- | :--- |
+| F set_value on Data Validation Source appends | `79f7854` | **YES** | scorecard `set_value_dv_source` 15/15 over 3 runs (was 0/5) |
+| G value ax_find flake | `79f7854` | **YES** | `ax_find_substring` 15/15, `ax_find_value_hit` 14/14, p95 ≤ 3078 ms (budget 5000) |
+| H covered click does not discriminate | scorecard (this round) | documented, report only | occlusion error not reproducible: 5 cover setups x 2 builds (docs/scorecard.md) |
+| Gate | `79f7854` | PASS | 99.9 / 99.2 / 100 vs rescored round 4 HEAD 95.5 / 96.3 |
+| New: Tab drops the next character | `79f7854` | open | `type_text_tab` 1/15: G read `"rice…"`; candidate for round 6 |

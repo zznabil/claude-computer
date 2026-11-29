@@ -1,0 +1,186 @@
+# MCP scorecard
+
+The scorecard gives one number, 0 to 100, for how well a build of this server serves agents on a real Windows desktop. Each round of work MUST keep the score or raise it beyond the noise band.
+
+## How it measures
+
+- **Two servers.** The server under test performs each measured action. A separate observer server (always this repo's code) sets up state and checks the effect through accessibility. A check never trusts the reply text of the server under test.
+- **Own apps only.** The suite opens its own Excel with `/x` on a throwaway workbook in `%TEMP%` and a scratch WinForms window. It closes both when it ends. It never touches other windows.
+- **No images for a model.** `drag` needs a screenshot frame for its coordinates; the script reads only the frame size from that reply.
+- **Runs.** Each action runs 5 times (`--runs`); `uia_stall` runs 2 times (`--stall-runs`), because one stall costs up to 130 s on v0.3.2.
+
+## Score
+
+| Part | Weight | Per action | What it rewards |
+| :--- | ---: | :--- | :--- |
+| Correctness | 60 | runs with the effect seen, an honest reply and no error, divided by valid runs | doing the right thing and saying so |
+| Reliability | 25 | 1 minus the share of runs that timed out | no stalls or wedged sessions |
+| Speed | 15 | `min(1, budget / p95)` | p95 latency within its budget |
+
+Score = 60 × mean correctness + 25 × mean reliability + 15 × mean speed, over scored actions with at least one valid run. Each scored action has equal weight. `node test/scorecard.mjs --rescore <result.json>` recomputes a saved result with the current rules.
+
+- **False failure:** the reply is an error, but the effect happened.
+- **False success:** the reply is not an error, but the effect is missing.
+- **Invalid run:** the observer could not set up the state (for example a dialog did not open). It counts in `invalid`, not against the server.
+
+## Actions and budgets
+
+| Action | Issue | Effect the observer checks | p95 budget (ms) |
+| :--- | :--- | :--- | ---: |
+| `list_windows` | #3 | JSON list contains the workbook window | 200 |
+| `capabilities` | | JSON object with a backend | 300 |
+| `ax_find_substring` | #8 | `value: "Bold", limit: 1` returns the cell that reads exactly "Bold" (seeded after "ExtraBold" and "Bolder") | 5000 |
+| `ax_find_exact` | #8 | `exact: true` returns only "Bold" | 5000 |
+| `ax_find_empty` | #9 | text of an empty result parses as `[]` | 5000 |
+| `type_text_tab` | #6 | `"Item…\tPrice…\n"` fills two adjacent cells | 1000 |
+| `ax_find_value_hit` | #6 | a value search finds the text the observer just read in a cell (hit rate) | 5000 |
+| `press_keys_dialog` | #2 | Ctrl+H opens exactly one Find and Replace; the reply is not an error | 1000 |
+| `element_press_modal` | #4 | Replace All opens the message box; the call returns without error | 3000 |
+| `set_value_format_type` | #5 | Format Cells → Custom → Type: reads "dd-mmm-yyyy" | 2000 |
+| `set_value_dv_source` | #5 | Data Validation → Source: reads the new list | 2000 |
+| `click_window_frame` | #11 | after `reset_session`, `frame: "window"` click selects the cell | 1000 |
+| `element_click_covered` | #11 | `element_click` on a cell under a topmost scratch window selects it. Report only, not scored (see round 5). | 1000 |
+| `drag_background` | #7 | fill-handle drag fills to "Apr", or the reply says to rerun with `takeover: true` | 2000 |
+| `drag_takeover` | #7 | the same drag with `takeover: true` fills to "Apr" | 2000 |
+| `aliases` | #10 | `raise_window({target})` and `target: "window:<id>"` are accepted | 5000 |
+| `uia_stall` | #3 | `ax_tree` on New Formatting Rule: `list_windows` during the stall answers within 1 s, and `ax_find` works again after the dialog closes | 40000 |
+
+## Run it
+
+1. Unlock the screen; the suite needs a foreground window for takeover.
+2. Close nothing; the suite opens and closes its own Excel.
+3. Run `node test/scorecard.mjs` from the repo root. It writes `test/scorecard-results/<short sha>.json`.
+4. To score another build, extract it and pass its root: `git archive 2615f5a | tar -x -C %TEMP%/cc-score-v032`, then `node test/scorecard.mjs --server %TEMP%/cc-score-v032 --label 2615f5a`. The addon loads from the shared data folder, so no install is needed.
+5. `--only a,b` runs some actions; a partial run MUST NOT be compared with a full one.
+
+## Calibration
+
+- **Broken build:** a copy of HEAD with the #6 fix removed (`type_text` sends `\t` as text) MUST score lower than HEAD by more than the noise band.
+- **Noise band:** two HEAD runs without changes give the band (`|run A − run B|`). A later round MUST NOT lower the score by more than it.
+
+## Results (2026-11-30, scorecard script `4ea9836`)
+
+| Build | Label | Score | Correctness | Reliability | Speed |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| v0.3.2 baseline | `2615f5a` | 55.4 | 18.8 | 23.4 | 13.2 |
+| HEAD run A | `4ea9836` | 95.8 | 55.8 | 25.0 | 15.0 |
+| HEAD run B (no change) | `4ea9836-noise` | 96.5 | 56.5 | 25.0 | 15.0 |
+| HEAD with the #6 fix removed | `4ea9836-calib-tab-broken` | 91.8 | 51.8 | 25.0 | 15.0 |
+
+- **Delta:** HEAD is 40.4 to 41.1 points above v0.3.2.
+- **Noise band:** ±0.7 (two HEAD runs, no change).
+- **Calibration:** the broken build scores 91.8, 4.0 to 4.7 points below HEAD, outside the noise band.
+
+### Per action (ok / valid runs; p95 in ms)
+
+| Action | v0.3.2 | HEAD A | HEAD B | p95 v0.3.2 | p95 HEAD A |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `list_windows` | 5/5 | 5/5 | 5/5 | 80 | 5 |
+| `capabilities` | 5/5 | 5/5 | 5/5 | 2 | 1 |
+| `ax_find_substring` | 0/5 | 4/5 | 5/5 | 2702 | 2759 |
+| `ax_find_exact` | 0/5 | 5/5 | 5/5 | 1 | 2709 |
+| `ax_find_empty` | 5/5 | 5/5 | 5/5 | 2465 | 2668 |
+| `type_text_tab` | 0/5 | 5/5 | 5/5 | 406 | 378 |
+| `ax_find_value_hit` | not run | 5/5 | 5/5 | – | 2543 |
+| `press_keys_dialog` | 0/5 | 5/5 | 5/5 | 51 | 52 |
+| `element_press_modal` | 0/5 | 5/5 | 5/5 | 65564 | 848 |
+| `set_value_format_type` | 0/5 | 5/5 | 5/5 | 5 | 157 |
+| `set_value_dv_source` | 0/5 | 0/5 | 0/5 | 5 | 153 |
+| `click_window_frame` | 0/5 | 5/5 | 5/5 | 0 | 252 |
+| `element_click_covered` | 5/5 | 5/5 | 5/5 | 43 | 46 |
+| `drag_background` | 0/5 | 5/5 | 5/5 | 64 | 68 |
+| `drag_takeover` | 5/5 | 5/5 | 5/5 | 157 | 160 |
+| `aliases` | 0/5 | 5/5 | 5/5 | 3 | 2753 |
+| `uia_stall` | 0/2 | 2/2 | 2/2 | – | 33806 |
+
+### Open defects the scorecard found
+
+| Action | Finding | Evidence |
+| :--- | :--- | :--- |
+| `set_value_dv_source` | The #5 fallback appends instead of replacing: Ctrl+A does not select the text of the Data Validation Source field. | 0/5 on HEAD; the field reads `"a,bp0,q0"` after setting `"p0,q0"` |
+| `ax_find_substring` | A value search sometimes returns no top hit (the #6 flake). | 2 misses in 15 runs of HEAD code (A, B, broken build); `ax_find_value_hit` 10/10 |
+
+- `element_click_covered` passes on v0.3.2 too: a topmost window over the cell (checked with `ax_element_at`) does not reproduce the #11 occlusion error on this machine. It still checks the effect.
+- `ax_find_value_hit` runs only after `type_text_tab` succeeds, so builds where typing fails do not score it.
+
+## Round 5 (2026-11-30, server `79f7854`, scorecard `780731d`)
+
+### Rule change: `element_click_covered` is report only
+
+The #11 occlusion error (`the pointer location is occluded or outside the exact target`) did not reproduce on this machine with any of these covers. Both v0.3.2 and HEAD clicked through each time, so the check cannot tell them apart.
+
+| Cover over the cell | Click | v0.3.2 | HEAD |
+| :--- | :--- | :--- | :--- |
+| Activating topmost window | background | cell selected | cell selected |
+| Activating topmost window | `takeover: true` or Shift | `refused to activate` (foreground lock) | same |
+| Non-activating topmost window (`WS_EX_NOACTIVATE`) | background, `takeover: true`, Shift | sent, no occlusion error | same |
+| Excel's own Find and Replace dialog | background, `takeover: true` | not run (no `exact` option) | cell selected |
+| Cell outside the window | any | Excel exposes no such cell | same |
+
+The action still runs and records its result; the score leaves it out. Round 4 results rescored under this rule:
+
+| Result | Saved | Rescored |
+| :--- | ---: | ---: |
+| v0.3.2 `2615f5a` | 55.4 | 52.4 |
+| HEAD run A `4ea9836` | 95.8 | 95.5 |
+| HEAD run B `4ea9836-noise` | 96.5 | 96.3 |
+| #6 fix removed | 91.8 | 91.2 |
+
+Gate for later rounds under this rule: a score at or above 95.2, the rescored round 4 HEAD mean (95.9) minus the ±0.7 noise band.
+
+### Results
+
+| Run | Score | `set_value_dv_source` | `ax_find_substring` | `ax_find_value_hit` | `type_text_tab` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `79f7854-r1` | 99.9 | 5/5 | 5/5 (p95 3078) | 5/5 (p95 2702) | 5/5 |
+| `79f7854-r2` | 99.2 | 5/5 | 5/5 (p95 2985) | 4/4 (p95 2546) | 4/5 |
+| `79f7854-r3` | 100 | 5/5 | 5/5 (p95 2827) | 5/5 (p95 2474) | 5/5 |
+
+- **F:** 15/15 over three runs (was 0/5).
+- **G:** `ax_find_substring` 15/15 and `ax_find_value_hit` 14/14 (one run skipped because typing failed first); every p95 is within the 5000 ms budget.
+- **New defect:** `type_text_tab` lost the first character after a Tab once in 15 runs: G read `"rice…"` for `"Price…"`.
+
+## Round 6 (2026-11-30, server and scorecard `717c00e`)
+
+### I: first character lost after a Tab
+
+`type_text` sends `"Item\tPrice\n"` as text, a Tab key press, then text. While Excel was busy with UI Automation queries, it sometimes lost the first character of the text after the Tab: `"rice…"` for `"Price…"`. The fix: `type_text` waits 100 ms after a Tab when text follows. It does not wait after a trailing Tab or between two Tabs.
+
+`--stress-tab N` adds the opt-in, unscored check `type_text_tab_stress`. It types `"Item…\tPrice…\tQty…\n"` into T:V (two Tabs, each followed by text) while the observer runs `ax_find` value queries in a loop. One value search reads the three cells, with a per-cell read as fallback.
+
+| Result | Server | Runs ok | First character lost | p95 (ms) |
+| :--- | :--- | ---: | ---: | ---: |
+| `627a418-stress-tab` | before the fix | 49/50 | 1 (`U="rice…"`) | 577 |
+| `717c00e-stress-tab` | fix | 49/50 | 0 | 828 |
+| `717c00e-stress-tab-2` | fix | 50/50 | 0 | 864 |
+| not committed: working tree, same server code as `717c00e` | fix | 99/100 | 0 | 873 |
+
+- With the fix, 197 of 200 runs read back, 394 Tabs each followed by text, and no first character was lost.
+- In two of the three runs with the fix, run 0 read no cell at all (all three `undefined`, also through the per-cell fallback). That is a cell read that failed, not a dropped character. It did not come back in six later short runs or the third 50-run stress.
+- In full runs, `type_text_tab` p95 rises from about 376 ms to 500 ms (the 100 ms wait plus load), within the 1000 ms budget.
+
+### J: `element_click_covered` invalid in full runs
+
+The scratch cover is a WinForms form with `TopMost` set before `ShowDialog`. After any earlier action that opened an Excel dialog (`element_press_modal`, `set_value_format_type`, `set_value_dv_source`), Excel held the foreground and the new form came up without `WS_EX_TOPMOST`. It sat under the workbook window, the hit test returned the cell, and every run was invalid. Alone, the action ran first and the form stayed topmost. The checks that showed it:
+
+| Run | Cover topmost | Valid |
+| :--- | :--- | ---: |
+| `element_click_covered` alone | yes | 2/2 |
+| after `set_value_format_type`, `set_value_dv_source` or `element_press_modal` | no (`GetWindowLong` exstyle) | 0/2 each |
+| after `set_value_format_type`, cover re-applies `TopMost` on `Shown` | yes | 5/5 |
+
+- The fix is in the harness only. The cover re-applies `TopMost` on `Shown`, and the run waits until the cover reads topmost. An invalid run's note now gives the cell and cover rectangles, the window z-order and both topmost flags.
+- The action stays report only: it now runs validly, but the #11 occlusion error still does not reproduce here.
+- A scorecard run killed before its cleanup leaves its Excel open. A leftover Format Cells dialog covered later covers in the same way, so the scorecard now closes `scorecard-<pid>.xlsx` Excel windows when it starts.
+
+### Results
+
+| Run | Score | Correctness | Reliability | Speed | `type_text_tab` | `element_click_covered` (report only) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `717c00e-r1` | 100 | 60.0 | 25.0 | 15.0 | 5/5 (p95 499) | 5/5 valid |
+| `717c00e-r2` | 100 | 60.0 | 25.0 | 15.0 | 5/5 (p95 500) | 5/5 valid |
+| `717c00e-r3` | 99.9 | 60.0 | 25.0 | 14.9 | 5/5 (p95 500) | 5/5 valid |
+
+- **Gate:** at or above 98.5 (the round 5 low of 99.2, minus the ±0.7 noise band). All three runs pass.
+- **I:** `type_text_tab` 15/15 over three full runs (round 5: 14/15), plus the stress results above.
+- **J:** 15 of 15 runs valid over three full runs (round 5: 0 of 15).

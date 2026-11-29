@@ -16,7 +16,7 @@ const instructions = `Desktop computer use on the host OS (windows, screenshots,
 Workflow:
 - list_windows -> pick a window id -> ax_tree (semantic controls, refs like e12) and/or screenshot (pixels).
 - Prefer accessibility for exposed controls: element_press / element_set_value / element_type by ref. Use screenshot pixels for canvases and custom-drawn UI.
-- Pointer x,y = pixels of the latest FULL screenshot of the SAME target. Zoom (screenshot with region) never changes that frame. AX/list_windows coordinates are global desktop coordinates; never mix them.
+- Pointer x,y = pixels of the latest FULL screenshot of the SAME target. Zoom (screenshot with region) never changes that frame. AX/list_windows coordinates are global desktop coordinates; never mix them. Without a screenshot, pass frame: "window" and x,y in pixels from the window's top-left corner (an ax_find bound minus the window's x,y).
 - Window input runs in the background without moving the user's pointer. Do not pass takeover unless a screenshot proves a background call did nothing and AX cannot do it. Never raise_window just to make input work.
 - desktop/display targets drive the user's real pointer and keyboard; act through window ids instead.
 - After any input, verify with a fresh ax_tree or screenshot. OS acceptance does not prove the app acted. On partial-delivery errors inspect before retrying; never blindly repeat.

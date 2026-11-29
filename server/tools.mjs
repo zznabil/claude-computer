@@ -5,12 +5,21 @@
 // (setting "refuse").
 
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
-import { loadNative } from "./native.mjs";
+import { describeOpened, describeWindow, openedSince, snapshotWindows } from "./windows.mjs";
+import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
 const MAX_H = SETTINGS.max_height;
 const CALL_MS = SETTINGS.call_timeout_ms;
+const AX_MS = Math.min(SETTINGS.ax_timeout_ms, CALL_MS);
+/** Calls that wait on another app's UI Automation provider: a shorter deadline, because a hung one never returns. */
+const AX_BOUND = new Set([
+	"ax_tree", "observe", "ax_find", "ax_element", "ax_element_at", "ax_focused", "menu_items",
+	"element_press", "element_set_value", "element_focus", "element_select_text", "menu_select",
+]);
+/** Stateless reads: their own session, outside the call queue, so nothing stuck delays them. */
+const UNQUEUED = new Set(["capabilities", "list_displays", "list_windows", "list_applications", "clipboard_read", "reset_session"]);
 const BG = "BackgroundUnavailable: ";
 
 // ---------- schema helpers ----------
@@ -22,11 +31,14 @@ const strs = description => ({ type: "array", items: { type: "string" }, descrip
 const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 
 const TARGET = str(
-	'Window id from list_windows, "desktop", or "display:<id>" / "display:active" / "display:all". ' +
+	'Window id from list_windows (a "window:<id>" prefix is accepted), "desktop", or "display:<id>" / "display:active" / "display:all". ' +
 		"Prefer a window id: window input runs in the background; desktop/display input drives the user's real pointer and keyboard.",
 );
 const REF = str('Element ref from ax_tree/ax_find, e.g. "e12".');
-const X = numb("x in pixels of the most recent FULL screenshot of the same target (not zoom pixels, not AX coordinates).");
+const X = numb('x in pixels of the most recent FULL screenshot of the same target (not zoom pixels, not AX coordinates); with frame: "window", pixels from the window\'s top-left corner.');
+const FRAME = str(
+	'"screenshot" (default): x,y are pixels of the latest full screenshot of this target. "window": x,y are logical pixels from the window\'s top-left corner (list_windows width/height; an ax_find bound minus the window x,y); needs no screenshot. It takes a silent screenshot at the default size, which becomes this target\'s input frame.',
+);
 const Y = numb("y in the same frame as x.");
 const TAKEOVER_OPT = bool(
 	"Omit (default): background first; the server decides any takeover. true: activate the window and post real input now. false: background only, never take over.",
@@ -39,7 +51,6 @@ const POINTER = {
 	menu: strs('Menu item path to choose in the menu this click opens, e.g. ["Add to", "Fonts"].'),
 	takeover: TAKEOVER_OPT,
 };
-
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const ACT = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
@@ -48,15 +59,14 @@ function tool(name, title, description, inputSchema, annotations, run) {
 }
 
 // ---------- session ----------
-let native;
-let session;
-let escapeSeen = 0;
-let activeRequest;
+let escapeSeen;
 let queue = Promise.resolve();
-let log = () => {};
+/** Calls queued or running, by request id, so a client cancel reaches the right one. */
+const calls = new Map();
+/** Grace for a cancelled call to settle before its session is abandoned. */
+const CANCEL_GRACE_MS = 1000;
 
-/** Extra run time granted to the current call (a hold lasts up to 100 s; a window wait up to 10 s). */
-let extraMs = 0;
+/** Extra run time a call may use (a hold lasts up to 100 s; a window wait up to 10 s). */
 const MAX_WINDOW_WAIT_MS = 10_000;
 
 /** omp's validateHold: a hold lasts 0..100 seconds. */
@@ -66,18 +76,85 @@ function holdSeconds(d) {
 	return d;
 }
 
-async function getSession() {
-	native ??= (await loadNative(log)).native;
-	if (!session) {
-		session = new native.DesktopSession({});
-		escapeSeen = session.escapeStops;
+/** The session that holds frames and refs; queued calls only. */
+async function getSession(ctx) {
+	ctx.used.add("main");
+	const s = await openSession("main", ctx.budget);
+	// The Escape count is shared by every session of this process, so it survives a recycle.
+	escapeSeen = Math.min(escapeSeen ?? s.escapeStops, s.escapeStops);
+	return s;
+}
+
+/** The session for stateless reads. */
+async function getProbe(ctx) {
+	ctx.used.add("probe");
+	return openSession("probe", ctx.budget);
+}
+
+/** Window each element ref was read from, to tell which process an action on it belongs to. */
+const refTargets = new Map();
+onMainDropped(() => refTargets.clear());
+const noteRefs = (target, refs) => {
+	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
+};
+
+/** How often a pending accessibility action is checked for a window it opened. */
+const WATCH_MS = Math.max(10, Math.min(250, Math.floor(AX_MS / 5)));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/**
+ * Run a UI Automation action that can block while the app shows a modal dialog
+ * (Win32 Invoke is synchronous). A new window of the target's process ends the
+ * wait: the action was delivered, and the blocked worker is abandoned.
+ * Resolves to the report lines.
+ */
+async function watchAction(ctx, label, targetId, action) {
+	const probe = await getProbe(ctx);
+	const before = await snapshotWindows(probe);
+	const pid = before?.find(w => w.id === targetId)?.pid;
+	const opened = async () => openedSince(before, await snapshotWindows(probe), pid);
+	let outcome;
+	const done = Promise.resolve()
+		.then(action)
+		.then(
+			() => (outcome = { ok: true }),
+			error => (outcome = { ok: false, error }),
+		);
+	while (!outcome) {
+		await Promise.race([done, sleep(WATCH_MS)]);
+		if (outcome) break;
+		// The call already ended (deadline or cancel): stop watching, or the timer keeps the process alive.
+		if (ctx.over) return new Promise(() => {});
+		const found = await opened();
+		if (!found.length) continue;
+		// Without a known process, only a window that took the foreground counts.
+		if (pid === undefined && !found.some(w => w.focused)) continue;
+		await Promise.race([done, sleep(WATCH_MS)]);
+		if (outcome) break;
+		await dropSession("main", 300);
+		return [
+			`${label}: delivered. It had not returned because a new window opened: ${describeOpened(found)}. Do not repeat it.`,
+			RECYCLED,
+		];
 	}
-	session.setRunDeadline(CALL_MS + extraMs);
-	return session;
+	const found = await opened();
+	if (outcome.ok) return found.length ? [label, `new window: ${describeOpened(found)}`] : [label];
+	const message = outcome.error?.message ?? String(outcome.error);
+	if (!found.length) throw outcome.error;
+	if (pid !== undefined && /UI Automation failed|AxUnconfirmed|did not reply/.test(message)) {
+		await dropSession("main", 300);
+		return [
+			`${label}: delivered. The native call then reported "${message}", but a new window opened: ${describeOpened(found)}. Do not repeat it.`,
+			RECYCLED,
+		];
+	}
+	throw new Error(`${message} (a new window opened meanwhile: ${describeOpened(found)}; the action may have taken effect, so inspect before retrying)`);
 }
 
 const text = t => ({ type: "text", text: t });
 const json = v => text(JSON.stringify(v, null, 1));
+/** A note beside a JSON reply: an embedded text resource, so text items stay parseable JSON. */
+const hint = t => ({ type: "resource", resource: { uri: "computer://hint", mimeType: "text/plain", text: t } });
 const isScreen = target => target === "desktop" || String(target).startsWith("display:");
 const chord = keys => {
 	const list = typeof keys === "string" ? keys.split("+").map(k => k.trim()).filter(Boolean) : keys;
@@ -167,10 +244,42 @@ function checkEscape(s) {
 }
 
 /**
+ * Native fails a takeover call when the foreground changes under it, which is
+ * what a keystroke that opens a dialog does. Resolves to the window now in front
+ * when it belongs to the target's process, else undefined.
+ */
+/** Reads the windows now; the returned function lists windows of the target's process opened since. */
+async function windowWatch(ctx, target) {
+	const probe = await getProbe(ctx);
+	const before = await snapshotWindows(probe);
+	const pid = before?.find(w => String(w.id) === String(target))?.pid;
+	if (pid === undefined) return undefined;
+	return async () => openedSince(before, await snapshotWindows(probe), pid);
+}
+
+async function openedByTakeover(ctx, target, message) {
+	if (!/foreground changed during takeover/.test(message) || target === "element" || isScreen(target)) return undefined;
+	const list = await snapshotWindows(await getProbe(ctx));
+	const pid = list?.find(w => String(w.id) === String(target))?.pid;
+	const front = list?.find(w => w.focused);
+	return pid !== undefined && front && String(front.id) !== String(target) && front.pid === pid ? front : undefined;
+}
+
+const openedReply = (method, front, why) => [
+	text(
+		[
+			`${method}: sent`,
+			...(why ? [`${method} ran in takeover because ${why}`] : []),
+			`it opened ${describeWindow(front)}, which is now in front; focus was left there on purpose. Act on that window id and do not repeat the input.`,
+		].join("\n"),
+	),
+];
+
+/**
  * Send one input call: background first; on BackgroundUnavailable (raised only
  * before anything was sent) rerun once in takeover under "fallback".
  */
-async function input(s, method, target, opts, send) {
+async function input(ctx, s, method, target, opts, send) {
 	checkEscape(s);
 	const screen = target !== "element" && isScreen(target);
 	if (TAKEOVER === "refuse") {
@@ -178,12 +287,19 @@ async function input(s, method, target, opts, send) {
 		if (screen) refuse(`${method} on ${target}`, "drive the user's real pointer and keyboard");
 	}
 	const notes = [];
+	const watch = target !== "element" && !screen ? await windowWatch(ctx, target) : undefined;
 	let result;
 	try {
 		result = await send(opts);
 	} catch (error) {
 		const msg = error?.message ?? String(error);
-		if (!msg.startsWith(BG) || opts.takeover !== undefined) throw error;
+		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
+			const front = await openedByTakeover(ctx, target, msg);
+			if (front) return openedReply(method, front);
+			if (/^InvalidCoordinateFrame/.test(msg))
+				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
+			throw error;
+		}
 		if (TAKEOVER === "refuse")
 			throw new Error(`${msg}; the plugin's takeover setting is "refuse", so no takeover happened`);
 		if (!s.capabilities.takeover) throw new Error(`${msg}; this backend has no takeover, so no takeover happened`);
@@ -192,8 +308,12 @@ async function input(s, method, target, opts, send) {
 			result = await send({ ...opts, takeover: true, returnFocus: true });
 		} catch (rerun) {
 			const m = rerun?.message ?? String(rerun);
+			const front = await openedByTakeover(ctx, target, m);
+			if (front) return openedReply(method, front, why);
 			const hint = /cannot save the current foreground window/.test(m)
-				? " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
+				? method === "element_set_value"
+					? " No window is in the foreground to hand focus back to. Click the field with element_click and send the text with type_text to its window (both can run in the background), or ask the user."
+					: " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
 				: /refused to activate the exact target window/.test(m)
 					? " Windows' foreground lock refused this time (it is intermittent). Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once."
 					: "";
@@ -206,11 +326,66 @@ async function input(s, method, target, opts, send) {
 			: focus?.frontPid !== undefined ? `pid ${focus.frontPid} is now in front (before: pid ${focus.previousPid ?? "unknown"})`
 			: "where focus ended was not confirmed";
 		notes.push(`${method} ran in takeover because ${why}; ${where}`);
+		opts = { ...opts, takeover: true };
 	}
+	if (method === "drag" && opts.takeover !== true)
+		notes.push(
+			TAKEOVER === "refuse"
+				? "the drag ran in the background; apps that read the real pointer (Excel's fill handle, many canvases) ignore it, and this plugin's takeover setting is \"refuse\": if nothing changed, ask the user"
+				: "the drag ran in the background; apps that read the real pointer (Excel's fill handle, many canvases) ignore it: if nothing changed, rerun it once with takeover: true",
+		);
+	const opened = watch ? await watch() : [];
+	if (opened.length)
+		notes.push(`it opened ${describeOpened(opened)}${opened.some(w => w.focused) ? "" : " (not in front now)"}. Act on that window id and do not repeat the input.`);
 	if (result?.unconfirmed) notes.push(`text was sent but not confirmed read: ${result.unconfirmed}`);
 	const selection = result && "text" in result && "start" in result ? result : result?.selection;
 	if (selection) notes.push(`selection: ${JSON.stringify(selection)}`);
 	return [text([`${method}: sent`, ...notes].join("\n") + "\nVerify the effect with a fresh screenshot or ax_tree.")];
+}
+
+/**
+ * A send for input() that types text with each "\t" as a Tab key press. Steps
+ * already sent are not repeated when input() reruns the call in takeover: a
+ * BackgroundUnavailable step sent nothing, so the rerun goes on from it.
+ * A Tab followed by text waits TAB_SETTLE_MS first: a busy grid (Excel under
+ * UIA load) can still be moving the selection and drop the next character
+ * (round 6, item I: "rice" for "Price", about 1 in 50).
+ */
+const TAB_SETTLE_MS = 100;
+function tabbed(value, sendText, sendTab) {
+	const tab = before => async opts => {
+		const result = await sendTab(opts);
+		if (before) await sleep(TAB_SETTLE_MS);
+		return result;
+	};
+	return stepped(value.split("\t").flatMap((part, i) => [...(i ? [tab(!!part)] : []), ...(part ? [opts => sendText(part, opts)] : [])]));
+}
+
+/** A send for input() that runs steps in order; a takeover rerun resumes at the step that sent nothing. */
+function stepped(steps) {
+	let done = 0;
+	return async opts => {
+		let result;
+		for (; done < steps.length; done++) result = (await steps[done](opts)) ?? result;
+		return result;
+	};
+}
+
+/** Points of a pointer call in the input frame: unchanged for frame "screenshot", scaled from window pixels for "window". */
+async function framePoints(s, ctx, a, points) {
+	const frame = a.frame ?? "screenshot";
+	if (frame === "screenshot") return points;
+	if (frame !== "window") throw new Error(`InvalidArguments: frame must be "screenshot" or "window"; got ${JSON.stringify(frame)}; nothing was sent`);
+	if (isScreen(a.target)) throw new Error('InvalidArguments: frame "window" needs a window id target; nothing was sent');
+	const win = (await (await getProbe(ctx)).listWindows()).find(w => String(w.id) === String(a.target));
+	if (!win) throw new Error(`WindowNotFound: window ${a.target} is not in list_windows; nothing was sent`);
+	for (const p of points)
+		if (!(p.x >= 0 && p.y >= 0 && p.x < win.width && p.y < win.height))
+			throw new Error(`InvalidArguments: point (${p.x}, ${p.y}) is outside window ${a.target} (${win.width}x${win.height}); nothing was sent`);
+	const f = await s.capture(a.target, caps({}));
+	const sx = f.coordinateWidth / win.width;
+	const sy = f.coordinateHeight / win.height;
+	return points.map(p => ({ x: p.x * sx, y: p.y * sy }));
 }
 
 function imageContent(frame, label) {
@@ -235,6 +410,36 @@ function treeContent(snap) {
 	return text(lines.join("\n"));
 }
 
+/** Results ax_find reads from native before ranking, so an exact match past the caller's limit is still found. */
+const FIND_POOL = 200;
+/** element_set_value errors after which typed input is tried: the write did not stick or is not supported. */
+const SET_VALUE_RETRY = /but the field now reads|^AxUnsupported|UI Automation failed/;
+const same = (actual, wanted) => String(actual ?? "").trim().toLowerCase() === String(wanted).trim().toLowerCase();
+
+function findQuery(a) {
+	const q = pick(a, ["role", "title", "value", "limit"]);
+	if (a.title !== undefined || a.value !== undefined) q.limit = Math.max(FIND_POOL, a.limit ?? 0);
+	return q;
+}
+
+/** Exact title/value matches first (or only, with exact), then the caller's limit. */
+function rankFound(a, nodes) {
+	if (a.title === undefined && a.value === undefined) return nodes;
+	const exact = n => (a.title === undefined || same(n.title, a.title)) && (a.value === undefined || same(n.value, a.value));
+	const ranked = a.exact ? nodes.filter(exact) : [...nodes.filter(exact), ...nodes.filter(n => !exact(n))];
+	return a.limit === undefined ? ranked : ranked.slice(0, a.limit);
+}
+
+/** Other windows of the target's process (popups, menus, dialogs), newest first, at most five. */
+async function siblingWindows(ctx, target) {
+	const list = await snapshotWindows(await getProbe(ctx));
+	const pid = list?.find(w => String(w.id) === String(target))?.pid;
+	if (pid === undefined) return [];
+	return list.filter(w => w.pid === pid && String(w.id) !== String(target)).reverse().slice(0, 5);
+}
+
+const noteTree = (target, snap) => noteRefs(target, Array.from(String(snap.text ?? "").matchAll(/\[ref=(e\d+)\]/g), m => m[1]));
+
 const caps = a => ({ maxWidth: a.maxWidth ?? MAX_W, maxHeight: a.maxHeight ?? MAX_H });
 const axOpts = a => pick(a, ["maxDepth", "maxNodes", "all"]);
 const CAPS_PROPS = { maxWidth: int(`Max delivered width (default ${MAX_W}).`), maxHeight: int(`Max delivered height (default ${MAX_H}).`) };
@@ -247,11 +452,12 @@ const AX_PROPS = {
 // ---------- catalogue ----------
 const TOOLS = [
 	// ----- inspection (read-only) -----
-	tool("capabilities", "Computer capabilities", "Backend, permissions, display count, lock state, takeover setting and loaded addon.", obj({}), RO, async () => {
-		const s = await getSession();
-		return [json({ ...s.capabilities, screenState: s.screenState, serverVersion: VERSION, takeoverSetting: TAKEOVER, escapeStops: s.escapeStops, host: HOST, dataDir: dataDir(), settings: SETTINGS, settingSources: SETTING_SOURCES, settingsFile: SETTINGS_FILE, platform: `${process.platform}-${process.arch}` })];
+	tool("capabilities", "Computer capabilities", "Backend, permissions, display count, lock state, takeover setting and loaded addon.", obj({}), RO, async (a, ctx) => {
+		const s = await getProbe(ctx);
+		const stops = (peekSession("main") ?? s).escapeStops;
+		return [json({ ...s.capabilities, screenState: s.screenState, serverVersion: VERSION, takeoverSetting: TAKEOVER, escapeStops: stops, host: HOST, dataDir: dataDir(), settings: SETTINGS, settingSources: SETTING_SOURCES, settingsFile: SETTINGS_FILE, platform: `${process.platform}-${process.arch}` })];
 	}),
-	tool("list_displays", "List displays", "Monitors with global logical geometry and pixel size.", obj({}), RO, async () => [json(await (await getSession()).listDisplays())]),
+	tool("list_displays", "List displays", "Monitors with global logical geometry and pixel size.", obj({}), RO, async (a, ctx) => [json(await (await getProbe(ctx)).listDisplays())]),
 	tool(
 		"list_windows",
 		"List windows",
@@ -263,14 +469,14 @@ const TOOLS = [
 			wait: int("Milliseconds to keep polling for a match, 0 to 10000 (default 0: list once)."),
 		}),
 		RO,
-		async a => {
+		async (a, ctx) => {
 			if (a.wait !== undefined && !(Number.isFinite(a.wait) && a.wait >= 0 && a.wait <= MAX_WINDOW_WAIT_MS))
 				throw new Error(`InvalidArguments: wait takes milliseconds from 0 to ${MAX_WINDOW_WAIT_MS}; got ${a.wait}; nothing was done`);
 			const has = (v, q) => q === undefined || String(v ?? "").toLowerCase().includes(q.toLowerCase());
 			const list = async () => {
 				let all;
 				try {
-					all = await (await getSession()).listWindows();
+					all = await (await getProbe(ctx)).listWindows();
 				} catch (error) {
 					// Win32 addon quirk: an enumeration that finds no window reports failure with error 0.
 					if (!/window enumeration query failed.*\(0x00000000\)/.test(error?.message ?? "")) throw error;
@@ -295,7 +501,7 @@ const TOOLS = [
 		"Installed/running applications with ids usable by open_application.",
 		obj({ query: str("Name filter."), runningOnly: bool("Only running apps.") }),
 		RO,
-		async a => [json(await (await getSession()).listApplications(pick(a, ["query", "runningOnly"])))],
+		async (a, ctx) => [json(await (await getProbe(ctx)).listApplications(pick(a, ["query", "runningOnly"])))],
 	),
 	tool(
 		"screenshot",
@@ -303,8 +509,8 @@ const TOOLS = [
 		"Capture a window or display as PNG. Pointer x,y for input tools are pixels of the latest FULL screenshot of the same target. With region, returns a zoomed detail view that does not change that input frame.",
 		obj({ target: TARGET, region: obj({ x: numb("x in the full screenshot frame"), y: numb("y"), width: numb("width"), height: numb("height") }, ["x", "y", "width", "height"]), ...CAPS_PROPS }, ["target"]),
 		RO,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			const frame = a.region ? await s.captureRegion(a.target, a.region, caps(a)) : await s.capture(a.target, caps(a));
 			return imageContent(frame, a.region ? "zoom" : "screenshot");
 		},
@@ -315,7 +521,11 @@ const TOOLS = [
 		'OS accessibility tree of a window as text, one node per line: `- role "label" [ref=eN]: "value"` plus states. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
 		obj({ target: TARGET, ...AX_PROPS }, ["target"]),
 		RO,
-		async a => [treeContent(await (await getSession()).axSnapshot(a.target, axOpts(a)))],
+		async (a, ctx) => {
+			const snap = await (await getSession(ctx)).axSnapshot(a.target, axOpts(a));
+			noteTree(a.target, snap);
+			return [treeContent(snap)];
+		},
 	),
 	tool(
 		"observe",
@@ -323,18 +533,47 @@ const TOOLS = [
 		"Screenshot and AX tree of one target in one call.",
 		obj({ target: TARGET, ...CAPS_PROPS, ...AX_PROPS }, ["target"]),
 		RO,
-		async a => {
-			const o = await (await getSession()).observe(a.target, caps(a), axOpts(a));
+		async (a, ctx) => {
+			const o = await (await getSession(ctx)).observe(a.target, caps(a), axOpts(a));
+			noteTree(a.target, o.accessibility);
 			return [...imageContent(o.capture, "screenshot"), treeContent(o.accessibility)];
 		},
 	),
 	tool(
 		"ax_find",
 		"Find elements",
-		"Query a window's AX tree by role/title/value; returns element records with refs and global desktop bounds.",
-		obj({ target: TARGET, role: str("Role, e.g. button, textfield."), title: str("Label."), value: str("Value."), limit: int("Max results.") }, ["target"]),
+		"Query a window's AX tree by role/title/value; returns element records with refs and global desktop bounds. title and value match substrings (case-insensitive); exact matches come first, and exact: true returns only those.",
+		obj(
+			{
+				target: TARGET,
+				role: str("Role, e.g. button, textfield."),
+				title: str("Label (substring)."),
+				value: str("Value (substring)."),
+				exact: bool("Only elements whose whole title/value equals the given text (case-insensitive, trimmed)."),
+				limit: int("Max results."),
+			},
+			["target"],
+		),
 		RO,
-		async a => [json(await (await getSession()).axQuery(a.target, pick(a, ["role", "title", "value", "limit"])))],
+		async (a, ctx) => {
+			const s = await getSession(ctx);
+			const q = findQuery(a);
+			let found = await s.axQuery(a.target, q);
+			// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
+			if (!found.length && a.value !== undefined) {
+				await sleep(100);
+				found = await s.axQuery(a.target, q);
+			}
+			const nodes = rankFound(a, found);
+			noteRefs(a.target, nodes.map(n => n.ref));
+			const others = nodes.length || isScreen(a.target) ? [] : await siblingWindows(ctx, a.target);
+			if (!others.length) return [json(nodes)];
+			// The text stays pure JSON (clients parse it); the hint is a separate, non-text item.
+			return [
+				json(nodes),
+				hint(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`),
+			];
+		},
 	),
 	tool(
 		"ax_element",
@@ -342,8 +581,8 @@ const TOOLS = [
 		"Read one element by ref: role, title, value (full), bounds, actions; optionally its attributes, children and parent.",
 		obj({ ref: REF, attributes: bool("Include raw attributes."), children: bool("Include children."), parent: bool("Include parent.") }, ["ref"]),
 		RO,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			const out = { node: await s.axNode(a.ref) };
 			if (a.attributes) out.attributes = await s.axAttributes(a.ref);
 			if (a.children) out.children = await s.axChildren(a.ref);
@@ -357,16 +596,16 @@ const TOOLS = [
 		"Accessibility hit-test at GLOBAL logical desktop coordinates (as in ax_find bounds / list_windows, not screenshot pixels).",
 		obj({ x: numb("Global x."), y: numb("Global y."), target: str('Optional window id scope (default "desktop").') }, ["x", "y"]),
 		RO,
-		async a => [json(await (await getSession()).axElementAt(a.target ?? "desktop", a.x, a.y))],
+		async (a, ctx) => [json(await (await getSession(ctx)).axElementAt(a.target ?? "desktop", a.x, a.y))],
 	),
-	tool("ax_focused", "Focused element", "The element holding keyboard focus, or null.", obj({}), RO, async () => [json(await (await getSession()).axFocused())]),
+	tool("ax_focused", "Focused element", "The element holding keyboard focus, or null.", obj({}), RO, async (a, ctx) => [json(await (await getSession(ctx)).axFocused())]),
 	tool(
 		"menu_items",
 		"List menu items",
 		"Native menu-bar items of a window; with path, that menu's items (depth-first, full paths). Not read-only: on macOS reading a menu first makes its window key in its app (omp classifies it as exec).",
 		obj({ target: TARGET, path: strs('Menu path, e.g. ["File"].') }, ["target"]),
 		{ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-		async a => [json(await (await getSession()).menuItems(a.target, a.path))],
+		async (a, ctx) => [json(await (await getSession(ctx)).menuItems(a.target, a.path))],
 	),
 	tool(
 		"clipboard_read",
@@ -375,7 +614,7 @@ const TOOLS = [
 		obj({ image: bool("Read an image instead of text.") }),
 		RO,
 		async a => {
-			native ??= (await loadNative(log)).native;
+			const native = await getNative();
 			if (a.image) {
 				const img = await native.readImageFromClipboard();
 				return img ? [{ type: "image", data: Buffer.from(img.data).toString("base64"), mimeType: img.mimeType }] : [text("(no image on clipboard)")];
@@ -390,31 +629,33 @@ const TOOLS = [
 		"click",
 		"Click",
 		"Click at screenshot pixels in a target window (background by default, without moving the user's pointer).",
-		obj({ target: TARGET, x: X, y: Y, ...POINTER }, ["target", "x", "y"]),
+		obj({ target: TARGET, x: X, y: Y, frame: FRAME, ...POINTER }, ["target", "x", "y"]),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
 			refusePointerMenu(s, "click", o);
 			refuseMenuPress(s, o);
-			return input(s, "click", a.target, o, opts => s.click(a.target, a.x, a.y, opts));
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "click", a.target, o, opts => s.click(a.target, p.x, p.y, opts));
 		},
 	),
 	tool(
 		"move_mouse",
 		"Move pointer",
 		"Move the pointer to screenshot pixels in a target (background moves give no hover).",
-		obj({ target: TARGET, x: X, y: Y, takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
+		obj({ target: TARGET, x: X, y: Y, frame: FRAME, takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
 		ACT,
-		async a => {
-			const s = await getSession();
-			return input(s, "move_mouse", a.target, pick(a, ["takeover"]), opts => s.moveMouse(a.target, a.x, a.y, opts));
+		async (a, ctx) => {
+			const s = await getSession(ctx);
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "move_mouse", a.target, pick(a, ["takeover"]), opts => s.moveMouse(a.target, p.x, p.y, opts));
 		},
 	),
 	tool(
 		"drag",
 		"Drag",
-		"Drag along a path of screenshot pixels, optionally holding keys/modifiers.",
+		"Drag along a path of screenshot pixels, optionally holding keys/modifiers. A background drag reaches apps that read posted mouse messages; apps that read the real pointer (Excel's fill handle, many canvases) ignore it, so check the result and rerun once with takeover: true when nothing changed.",
 		obj(
 			{
 				target: TARGET,
@@ -422,39 +663,42 @@ const TOOLS = [
 				button: POINTER.button,
 				modifiers: POINTER.modifiers,
 				keys: strs("Keys held for the whole drag, e.g. [\"space\"]."),
+				frame: FRAME,
 				takeover: TAKEOVER_OPT,
 			},
 			["target", "path"],
 		),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			const o = pick(a, ["button", "modifiers", "keys", "takeover"]);
 			refusePointerMenu(s, "drag", o);
 			refuseMenuPress(s, o);
-			return input(s, "drag", a.target, o, opts => s.drag(a.target, a.path, opts));
+			const path = await framePoints(s, ctx, a, a.path);
+			return input(ctx, s, "drag", a.target, o, opts => s.drag(a.target, path, opts));
 		},
 	),
 	tool(
 		"scroll",
 		"Scroll",
 		"Scroll at screenshot pixels. Positive dy scrolls down, positive dx right (wheel detents).",
-		obj({ target: TARGET, x: X, y: Y, dx: numb("Horizontal amount (default 0)."), dy: numb("Vertical amount (default 0)."), takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
+		obj({ target: TARGET, x: X, y: Y, frame: FRAME, dx: numb("Horizontal amount (default 0)."), dy: numb("Vertical amount (default 0)."), takeover: TAKEOVER_OPT }, ["target", "x", "y"]),
 		ACT,
-		async a => {
-			const s = await getSession();
-			return input(s, "scroll", a.target, pick(a, ["takeover"]), opts => s.scroll(a.target, a.x, a.y, a.dx ?? 0, a.dy ?? 0, opts));
+		async (a, ctx) => {
+			const s = await getSession(ctx);
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "scroll", a.target, pick(a, ["takeover"]), opts => s.scroll(a.target, p.x, p.y, a.dx ?? 0, a.dy ?? 0, opts));
 		},
 	),
 	tool(
 		"type_text",
 		"Type text",
-		"Type text into the target window's focused control. To type into a known field prefer element_type or element_set_value.",
+		'Type text into the target window\'s focused control. "\\n" presses Enter and "\\t" presses Tab (e.g. "Item\\tPrice\\n" fills two cells and moves down). To type into a known field prefer element_type or element_set_value.',
 		obj({ target: TARGET, text: str("Text to type."), takeover: TAKEOVER_OPT }, ["target", "text"]),
 		ACT,
-		async a => {
-			const s = await getSession();
-			return input(s, "type_text", a.target, pick(a, ["takeover"]), opts => s.typeText(a.target, a.text, opts));
+		async (a, ctx) => {
+			const s = await getSession(ctx);
+			return input(ctx, s, "type_text", a.target, pick(a, ["takeover"]), tabbed(a.text, (t, opts) => s.typeText(a.target, t, opts), opts => s.keyChord(a.target, ["tab"], opts)));
 		},
 	),
 	tool(
@@ -463,9 +707,9 @@ const TOOLS = [
 		"Press a key chord in the target window.",
 		obj({ target: TARGET, keys: KEYS, takeover: TAKEOVER_OPT }, ["target", "keys"]),
 		ACT,
-		async a => {
-			const s = await getSession();
-			return input(s, "press_keys", a.target, pick(a, ["takeover"]), opts => s.keyChord(a.target, chord(a.keys), opts));
+		async (a, ctx) => {
+			const s = await getSession(ctx);
+			return input(ctx, s, "press_keys", a.target, pick(a, ["takeover"]), opts => s.keyChord(a.target, chord(a.keys), opts));
 		},
 	),
 	tool(
@@ -474,10 +718,10 @@ const TOOLS = [
 		"Hold keys down for a duration in seconds (0-100), then release them all before the call returns (also on error). For a single chord use press_keys; this is for gestures that need a key held while time passes.",
 		obj({ target: TARGET, keys: KEYS, duration: numb("Seconds to hold, 0 to 100."), takeover: TAKEOVER_OPT }, ["target", "keys", "duration"]),
 		ACT,
-		async a => {
+		async (a, ctx) => {
 			const duration = holdSeconds(a.duration);
-			const s = await getSession();
-			return input(s, "hold_keys", a.target, { duration, ...pick(a, ["takeover"]) }, opts => s.holdKeys(a.target, chord(a.keys), opts));
+			const s = await getSession(ctx);
+			return input(ctx, s, "hold_keys", a.target, { duration, ...pick(a, ["takeover"]) }, opts => s.holdKeys(a.target, chord(a.keys), opts));
 		},
 	),
 	tool(
@@ -492,18 +736,20 @@ const TOOLS = [
 				duration: numb("Seconds to hold, 0 to 100."),
 				button: POINTER.button,
 				keys: strs('Keys held during the hold, e.g. ["shift"].'),
+				frame: FRAME,
 				takeover: TAKEOVER_OPT,
 			},
 			["target", "x", "y", "duration"],
 		),
 		ACT,
-		async a => {
+		async (a, ctx) => {
 			const duration = holdSeconds(a.duration);
-			const s = await getSession();
+			const s = await getSession(ctx);
 			const o = { duration, ...pick(a, ["button", "keys", "takeover"]) };
 			refusePointerMenu(s, "hold_mouse", o);
 			refuseMenuPress(s, o);
-			return input(s, "hold_mouse", a.target, o, opts => s.holdMouse(a.target, a.x, a.y, opts));
+			const [p] = await framePoints(s, ctx, a, [a]);
+			return input(ctx, s, "hold_mouse", a.target, o, opts => s.holdMouse(a.target, p.x, p.y, opts));
 		},
 	),
 	tool(
@@ -512,8 +758,8 @@ const TOOLS = [
 		'Perform an accessibility action on an element: default "press"; others from ax_element actions (e.g. "showMenu", "increment"). With menu, choose that item path in the menu the action opens. If it returns BackgroundUnavailable, use element_click (coordinate input) instead.',
 		obj({ ref: REF, action: str('Action name (default "press").'), menu: strs("Menu item path to choose.") }, ["ref"]),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			checkEscape(s);
 			const action = a.action ?? "press";
 			if (!action.trim()) throw new Error("InvalidArguments: action must be non-empty; nothing was sent");
@@ -530,25 +776,59 @@ const TOOLS = [
 					if (key === "axpress") refuseControlMenu(s, call, await roleFor(s, a.ref));
 				}
 			}
-			await s.axPerform(a.ref, action, a.menu);
-			return [text(`${a.action ?? "press"} performed on ${a.ref}; verify with a fresh read`)];
+			const lines = await watchAction(ctx, `${a.action ?? "press"} performed on ${a.ref}`, refTargets.get(a.ref), () =>
+				s.axPerform(a.ref, action, a.menu),
+			);
+			return [text(`${lines.join("\n")}\nVerify with a fresh read.`)];
 		},
 	),
 	tool(
 		"element_set_value",
 		"Set element value",
-		"Set an element's value through accessibility (text fields, sliders, pickers) without keystrokes.",
+		"Set an element's value through accessibility (text fields, sliders, pickers) without keystrokes. When the accessibility write does not stick (classic Win32 edit and combo boxes), it selects the field's text and types the value instead, then reads it back.",
 		obj({ ref: REF, value: { type: ["string", "number"], description: "New value." } }, ["ref", "value"]),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			checkEscape(s);
 			const value = valueText(a.value);
 			// Native chooses a popup's option by opening its menu.
 			const role = await roleFor(s, a.ref);
 			if (role === "AXPopUpButton") refuseControlMenu(s, "element_set_value", role);
-			await s.axSetValue(a.ref, value);
-			return [text(`value set on ${a.ref}; verify with ax_element`)];
+			try {
+				await s.axSetValue(a.ref, value);
+				return [text(`value set on ${a.ref}; verify with ax_element`)];
+			} catch (error) {
+				const why = error?.message ?? String(error);
+				if (!SET_VALUE_RETRY.test(why)) throw error;
+				const all = quartz(s) ? ["cmd", "a"] : ["ctrl", "a"];
+				// Click the field, then send keystrokes to its window: AX insertion is the write that did not stick.
+				const win = refTargets.get(a.ref);
+				let [sent] = win
+					? await input(ctx, s, "element_set_value", win, {}, stepped([
+							opts => s.axClick(a.ref, opts),
+							opts => s.keyChord(win, all, opts),
+							opts => s.typeText(win, value, opts),
+						]))
+					: await input(ctx, s, "element_set_value", "element", {}, stepped([opts => s.axKeyChord(a.ref, all, opts), opts => s.axType(a.ref, value, opts)]));
+				let now = (await s.axNode(a.ref))?.value;
+				// Classic Win32 RefEdit/Edit controls (e.g. Excel Data Validation Source) ignore Ctrl+A and append; select with End -> Shift+Home -> Backspace.
+				if (!same(now, value) && win && !quartz(s)) {
+					[sent] = await input(ctx, s, "element_set_value", win, {}, stepped([
+						opts => s.keyChord(win, ["end"], opts),
+						opts => s.keyChord(win, ["shift", "home"], opts),
+						opts => s.keyChord(win, ["backspace"], opts),
+						opts => s.typeText(win, value, opts),
+					]));
+					now = (await s.axNode(a.ref))?.value;
+				}
+				if (!same(now, value))
+					throw new Error(
+						`AxFailed: the accessibility write did not stick (${why}); ${win ? "clicking it, selecting its text and typing" : "selecting its text and typing"} the value then left the field reading ${JSON.stringify(now ?? "")}. Keys were sent: inspect before retrying.`,
+					);
+				const notes = sent.text.split("\n").slice(1, -1);
+				return [text([`value set on ${a.ref} by ${win ? "clicking it, selecting its text and typing" : "selecting its text and typing"}, because the accessibility write did not stick (${why})`, ...notes].join("\n"))];
+			}
 		},
 	),
 	tool(
@@ -557,8 +837,8 @@ const TOOLS = [
 		"Give an element keyboard focus. Off macOS this can bring its window forward.",
 		obj({ ref: REF }, ["ref"]),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			checkEscape(s);
 			if (TAKEOVER === "refuse" && process.platform !== "darwin") refuse("element_focus", "bring the element's window forward");
 			await s.axFocus(a.ref);
@@ -573,26 +853,34 @@ const TOOLS = [
 	tool(
 		"element_click",
 		"Click element",
-		"Click the centre of an element by ref (no screenshot needed).",
+		"Click the centre of an element by ref (no screenshot needed). A plain left click whose point is covered by another window presses the element through accessibility instead.",
 		obj({ ref: REF, ...POINTER }, ["ref"]),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
 			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
 			refuseMenuPress(s, o);
-			return input(s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
+			try {
+				return await input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
+			} catch (error) {
+				const plain = (o.button ?? "left") === "left" && (o.count ?? 1) === 1 && !o.modifiers?.length && o.menu === undefined && o.takeover === undefined;
+				if (!plain || !/occluded or outside the exact target/.test(error?.message ?? "")) throw error;
+				const label = `element_click on ${a.ref}: its centre is covered or outside its window, so the element was pressed through accessibility instead`;
+				const lines = await watchAction(ctx, label, refTargets.get(a.ref), () => s.axPerform(a.ref, "press"));
+				return [text(`${lines.join("\n")}\nVerify with a fresh read.`)];
+			}
 		},
 	),
 	tool(
 		"element_type",
 		"Type into element",
-		"Type text into an element: native text fields take it by AX insertion, others as keystrokes once focused.",
+		'Type text into an element: native text fields take it by AX insertion, others as keystrokes once focused. "\\t" is not turned into a Tab key press here; to move to the next field use type_text or press_keys "tab".',
 		obj({ ref: REF, text: str("Text to type."), takeover: TAKEOVER_OPT }, ["ref", "text"]),
 		ACT,
-		async a => {
-			const s = await getSession();
-			return input(s, "element_type", "element", pick(a, ["takeover"]), opts => s.axType(a.ref, a.text, opts));
+		async (a, ctx) => {
+			const s = await getSession(ctx);
+			return input(ctx, s, "element_type", "element", pick(a, ["takeover"]), opts => s.axType(a.ref, a.text, opts));
 		},
 	),
 	tool(
@@ -601,9 +889,9 @@ const TOOLS = [
 		"Press a key chord in an element once it holds keyboard focus.",
 		obj({ ref: REF, keys: KEYS, takeover: TAKEOVER_OPT }, ["ref", "keys"]),
 		ACT,
-		async a => {
-			const s = await getSession();
-			return input(s, "element_press_keys", "element", pick(a, ["takeover"]), opts => s.axKeyChord(a.ref, chord(a.keys), opts));
+		async (a, ctx) => {
+			const s = await getSession(ctx);
+			return input(ctx, s, "element_press_keys", "element", pick(a, ["takeover"]), opts => s.axKeyChord(a.ref, chord(a.keys), opts));
 		},
 	),
 	tool(
@@ -612,8 +900,8 @@ const TOOLS = [
 		"Select text inside an element's value (or place a caret) without focus change or keystrokes; returns the selection read back. macOS backend.",
 		obj({ ref: REF, text: str("Text to select."), prefix: str("Text directly before."), suffix: str("Text directly after."), select: str('"text" (default), "start" or "end".') }, ["ref", "text"]),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			checkEscape(s);
 			return [json(await s.axSelectText(a.ref, a.text, pick(a, ["prefix", "suffix", "select"])))];
 		},
@@ -624,22 +912,23 @@ const TOOLS = [
 		'Select an enabled, unambiguous native menu command, e.g. ["File", "Export…"]. Missing/disabled/ambiguous paths fail.',
 		obj({ target: TARGET, path: strs("Menu path.") }, ["target", "path"]),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			checkEscape(s);
-			await s.menuSelect(a.target, a.path);
-			return [text(`selected ${a.path.join(" > ")}`)];
+			const lines = await watchAction(ctx, `selected ${a.path.join(" > ")}`, a.target, () => s.menuSelect(a.target, a.path));
+			return [text(lines.join("\n"))];
 		},
 	),
 	tool(
 		"raise_window",
 		"Raise window",
 		"Bring a window to the front. It takes the user's keyboard; never use it just to make input work (background input reaches covered windows).",
-		obj({ id: str("Window id.") }, ["id"]),
+		obj({ id: str('Window id ("window:<id>" accepted).'), target: str("Alias of id.") }),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			checkEscape(s);
+			if (a.id === undefined) throw new Error('InvalidArguments: missing required "id" (or its alias "target"); nothing was sent');
 			if (TAKEOVER === "refuse") refuse("raise_window", "bring the window forward and take the user's keyboard");
 			await s.raiseWindow(a.id);
 			return [text(`raised ${a.id}`)];
@@ -659,8 +948,8 @@ const TOOLS = [
 			["id"],
 		),
 		ACT,
-		async a => {
-			const s = await getSession();
+		async (a, ctx) => {
+			const s = await getSession(ctx);
 			checkEscape(s);
 			if (a.activate && TAKEOVER === "refuse") refuse("open_application with activate", "bring the app forward");
 			if (a.reveal && TAKEOVER === "refuse") refuse("open_application with reveal", "bring Finder forward");
@@ -674,22 +963,22 @@ const TOOLS = [
 		obj({ text: str("Text to copy.") }, ["text"]),
 		ACT,
 		async a => {
-			native ??= (await loadNative(log)).native;
-			native.copyToClipboard(a.text);
+			(await getNative()).copyToClipboard(a.text);
 			return [text(`copied ${a.text.length} characters`)];
 		},
 	),
 	tool(
 		"reset_session",
 		"Reset session",
-		"Close the native desktop session: drops screenshot frames and element refs. The next call opens a new one.",
+		"Close the native desktop session: drops screenshot frames and element refs. The next call opens a new one. It runs at once, even while another call is stuck, and cancels that call.",
 		obj({}),
 		{ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		async () => {
-			const s = session;
-			session = undefined;
-			if (s) await s.close();
-			return [text("session closed")];
+			const closing = Promise.all([dropSession("main"), dropSession("probe")]);
+			// Fail the call running on the old session now; calls still queued run on the new one.
+			for (const call of calls.values()) if (call.active && !call.unqueued) call.abort("reset_session closed the session");
+			const [main] = await closing;
+			return [text(main ? `session closed\nwarning: the old native worker was abandoned because ${main}; a call stuck inside it may still take effect. The next call opens a fresh session.` : "session closed")];
 		},
 	),
 ];
@@ -725,62 +1014,133 @@ function validate(schema, args, quiet = false) {
 
 export const toolDefs = TOOLS.map(t => t.def);
 
-export function setLogger(fn) {
-	log = fn;
+export { useNative };
+export const setLogger = setSessionLogger;
+
+const RECYCLED = "The native session was recycled: earlier element refs and screenshot frames are gone, so re-read before acting.";
+/** Native replies that mean the session's worker is still busy with the request. */
+const WORKER_STUCK = /native desktop operation did not complete|did not reply in time|^Timeout: /;
+
+/** Drop every session the call used; returns the note to add to its error. */
+function recycle(ctx) {
+	for (const kind of ctx.used) dropSession(kind);
+	return ctx.used.has("main") ? ` ${RECYCLED}` : "";
+}
+
+/** Accepted spellings: "window:<id>" for a window id, and raise_window's target as an alias of id. */
+function normalise(name, args) {
+	const out = { ...(args ?? {}) };
+	if (name === "raise_window" && out.target !== undefined) {
+		if (out.id !== undefined && out.id !== out.target) throw new Error('InvalidArguments: raise_window got both "id" and "target" with different values; nothing was sent');
+		out.id = out.target;
+		delete out.target;
+	}
+	for (const key of name === "raise_window" ? ["id"] : ["target"]) {
+		const m = typeof out[key] === "string" ? /^\s*window:\s*(\S+)\s*$/i.exec(out[key]) : null;
+		if (m) out[key] = m[1];
+	}
+	return out;
+}
+
+async function execute(entry, name, rawArgs, call) {
+	validate(entry.def.inputSchema, rawArgs ?? {});
+	const args = normalise(name, rawArgs);
+	// A first-run install has its own timeout; the call deadline starts once the addon is loaded.
+	await getNative();
+	const extraMs =
+		name === "hold_keys" || name === "hold_mouse"
+			? Math.ceil(Math.min(100, Math.max(0, Number(args.duration) || 0)) * 1000)
+			: name === "list_windows"
+				? Math.min(MAX_WINDOW_WAIT_MS, Math.max(0, Number(args.wait) || 0))
+				: 0;
+	const base = AX_BOUND.has(name) ? AX_MS : CALL_MS;
+	const budget = base + extraMs;
+	const ctx = { name, budget, used: new Set(), over: false };
+	const after = entry.def.annotations.readOnlyHint
+		? "It only reads, so nothing was sent."
+		: "Input may have been partly delivered: inspect the target before retrying.";
+	if (call.cancelled) throw new Error(`Cancelled: ${name} was cancelled before it started; nothing was sent`);
+	let timer;
+	let graceTimer;
+	call.active = true;
+	const stop = new Promise((_, reject) => {
+		timer = setTimeout(async () => {
+			const note = recycle(ctx);
+			const others =
+				peekSession("probe") && AX_BOUND.has(name) && args.target !== undefined && !isScreen(args.target)
+					? await siblingWindows(ctx, args.target).catch(() => [])
+					: [];
+			const siblingNote = others.length
+				? ` Other windows of this process are open (a modal may be blocking it): ${describeOpened(others)}. Dismiss or target those first.`
+				: "";
+			const err = new Error(
+				`Timeout: ${name} did not finish within ${budget} ms and was cancelled. ${after}${note}${siblingNote}`,
+			);
+			err.structured = {
+				code: "Timeout",
+				tool: name,
+				budgetMs: budget,
+				recycled: ctx.used.has("main"),
+				...(others.length ? { siblingWindows: others } : {}),
+			};
+			reject(err);
+		}, budget + Math.min(1000, Math.ceil(base / 10)));
+		call.abort = (why, graceMs = 0) => {
+			call.cancelled = true;
+			for (const kind of ctx.used) peekSession(kind)?.cancel();
+			const give = () => reject(new Error(`Cancelled: ${name}: ${why}. ${after}${recycle(ctx)}`));
+			if (graceMs) graceTimer ??= setTimeout(give, graceMs);
+			else give();
+		};
+	});
+	try {
+		const running = entry.run(args, ctx);
+		running.catch(() => {});
+		return { content: await Promise.race([running, stop]) };
+	} catch (error) {
+		const message = error?.message ?? String(error);
+		if (WORKER_STUCK.test(message) && !message.includes(RECYCLED) && !/^Timeout: \w+ did not finish/.test(message))
+			throw new Error(message + recycle(ctx));
+		throw error;
+	} finally {
+		ctx.over = true;
+		clearTimeout(timer);
+		clearTimeout(graceTimer);
+		call.active = false;
+		call.abort = () => {
+			call.cancelled = true;
+		};
+	}
 }
 
 export function callTool(name, args, { requestId }) {
 	const entry = TOOLS.find(t => t.def.name === name);
-	const run = async () => {
-		validate(entry.def.inputSchema, args);
-		// A first-run install has its own timeout; the call deadline starts once the addon is loaded.
-		native ??= (await loadNative(log)).native;
-		extraMs =
-			name === "hold_keys" || name === "hold_mouse"
-				? Math.ceil(Math.min(100, Math.max(0, Number(args.duration) || 0)) * 1000)
-				: name === "list_windows"
-					? Math.min(MAX_WINDOW_WAIT_MS, Math.max(0, Number(args.wait) || 0))
-					: 0;
-		const budget = CALL_MS + extraMs;
-		activeRequest = requestId;
-		let timer;
-		const deadline = new Promise((_, reject) => {
-			timer = setTimeout(() => {
-				session?.cancel();
-				reject(
-					new Error(
-						`Timeout: ${name} did not finish within ${budget} ms and was cancelled. Input may have been partly delivered: inspect the target before retrying.`,
-					),
-				);
-			}, budget + Math.min(1000, Math.ceil(CALL_MS / 10)));
-		});
-		try {
-			return { content: await Promise.race([entry.run(args), deadline]) };
-		} finally {
-			clearTimeout(timer);
-			activeRequest = undefined;
-			extraMs = 0;
-		}
+	const unqueued = UNQUEUED.has(name);
+	const key = requestId ?? Symbol(name);
+	const call = {
+		unqueued,
+		cancelled: false,
+		abort: () => {
+			call.cancelled = true;
+		},
 	};
-	// One call at a time: screenshot frames and refs are per-session state.
-	const result = queue.then(run, run);
-	queue = result.catch(() => {});
+	calls.set(key, call);
+	const run = () => execute(entry, name, args, call);
+	// One call at a time on the main session: screenshot frames and refs are per-session state.
+	const result = unqueued ? run() : queue.then(run, run);
+	if (!unqueued) queue = result.catch(() => {});
+	const done = () => {
+		if (calls.get(key) === call) calls.delete(key);
+	};
+	result.then(done, done);
 	return result;
 }
 
-/** Cancel queued native work and close the session, bounded so shutdown never hangs. */
+/** Cancel queued native work and close the sessions, bounded so shutdown never hangs. */
 export async function shutdown(ms = 2000) {
-	const s = session;
-	session = undefined;
-	if (!s) return;
-	try {
-		s.cancel();
-		await Promise.race([s.close(), new Promise(r => setTimeout(r, ms).unref())]);
-	} catch (error) {
-		log(`session close failed: ${error?.message ?? error}`);
-	}
+	await Promise.all([dropSession("main", ms), dropSession("probe", ms)]);
 }
 
 export function cancelRequest(requestId) {
-	if (session && requestId !== undefined && requestId === activeRequest) session.cancel();
+	calls.get(requestId)?.abort("the client cancelled the request", CANCEL_GRACE_MS);
 }

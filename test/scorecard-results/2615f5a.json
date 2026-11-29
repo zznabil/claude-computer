@@ -1,0 +1,294 @@
+{
+ "label": "2615f5a",
+ "server": "C:\\Users\\zznabil\\AppData\\Local\\Temp\\cc-score-v032",
+ "started": "2026-11-29T18:17:35.805Z",
+ "finished": "2026-11-29T18:32:55.780Z",
+ "runs": 5,
+ "stallRuns": 2,
+ "score": 55.4,
+ "parts": {
+  "correctness": 18.75,
+  "reliability": 23.4375,
+  "speed": 13.167897016655482
+ },
+ "per": {
+  "list_windows": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 5,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 3,
+   "p95": 80,
+   "budgetMs": 200,
+   "correctness": 1,
+   "reliability": 1,
+   "speed": 1,
+   "notes": []
+  },
+  "capabilities": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 5,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 1,
+   "p95": 2,
+   "budgetMs": 300,
+   "correctness": 1,
+   "reliability": 1,
+   "speed": 1,
+   "notes": []
+  },
+  "ax_find_substring": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 5,
+   "timeouts": 0,
+   "p50": 2580,
+   "p95": 2702,
+   "budgetMs": 5000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "top hit \"ExtraBold\""
+   ]
+  },
+  "ax_find_exact": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 0,
+   "p95": 1,
+   "budgetMs": 5000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "InvalidArguments: unknown option \"exact\"; nothing was sent"
+   ]
+  },
+  "ax_find_empty": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 5,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 2302,
+   "p95": 2465,
+   "budgetMs": 5000,
+   "correctness": 1,
+   "reliability": 1,
+   "speed": 1,
+   "notes": []
+  },
+  "type_text_tab": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 5,
+   "timeouts": 0,
+   "p50": 404,
+   "p95": 406,
+   "budgetMs": 1000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "F=\"Item41112x0Price41112x0\" G=undefined",
+    "F=\"Item41112x1Price41112x1\" G=undefined",
+    "F=\"Item41112x2Price41112x2\" G=undefined"
+   ]
+  },
+  "press_keys_dialog": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 5,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 47,
+   "p95": 51,
+   "budgetMs": 1000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "dialogs open: 1; InputFailed: foreground changed during takeover; left the newly active window untouched (press_keys fell back to takeover because window 4984344 (XLMAIN) drops background input that holds a modifier: apps read Ctrl, Alt, Sh"
+   ]
+  },
+  "element_press_modal": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 5,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 65551,
+   "p95": 65564,
+   "budgetMs": 3000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 0.04575681776584711,
+   "notes": [
+    "message box seen: true; AxFailed: UI Automation failed: "
+   ]
+  },
+  "set_value_format_type": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 4,
+   "p95": 5,
+   "budgetMs": 2000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "field reads \"General\"; AxFailed: wrote 11 characters, but the field now reads \"General\". The app may have reformatted it or not taken it; inspect the target before writing again"
+   ]
+  },
+  "set_value_dv_source": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 5,
+   "p95": 5,
+   "budgetMs": 2000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "field reads \"a,b\"; AxFailed: wrote 5 characters, but the field now reads \"a,b\". The app may have reformatted it or not taken it; inspect the target before writing again"
+   ]
+  },
+  "click_window_frame": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 0,
+   "p95": 0,
+   "budgetMs": 1000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "InvalidArguments: unknown option \"frame\"; nothing was sent"
+   ]
+  },
+  "element_click_covered": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 5,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 43,
+   "p95": 43,
+   "budgetMs": 1000,
+   "correctness": 1,
+   "reliability": 1,
+   "speed": 1,
+   "notes": []
+  },
+  "drag_background": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 5,
+   "timeouts": 0,
+   "p50": 63,
+   "p95": 64,
+   "budgetMs": 2000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "J4 reads undefined; drag: sent\nVerify the effect with a fresh screenshot or ax_tree.",
+    "K4 reads undefined; drag: sent\nVerify the effect with a fresh screenshot or ax_tree.",
+    "L4 reads undefined; drag: sent\nVerify the effect with a fresh screenshot or ax_tree."
+   ]
+  },
+  "drag_takeover": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 5,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 154,
+   "p95": 157,
+   "budgetMs": 2000,
+   "correctness": 1,
+   "reliability": 1,
+   "speed": 1,
+   "notes": []
+  },
+  "aliases": {
+   "n": 5,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 3,
+   "p95": 3,
+   "budgetMs": 5000,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "InvalidArguments: missing required \"id\"; unknown option \"target\"; nothing was sent | WindowNotFound: window 'window:4984344' was not found"
+   ]
+  },
+  "uia_stall": {
+   "n": 2,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 2,
+   "timeouts": 2,
+   "budgetMs": 40000,
+   "correctness": 0,
+   "reliability": 0,
+   "speed": 0,
+   "notes": [
+    "ax_tree 121010 ms; list_windows during 130010 ms; recovered in 2715 ms",
+    "ax_tree 121015 ms; list_windows during 130009 ms; recovered in 2754 ms"
+   ],
+   "detail": [
+    {
+     "axTreeMs": 121010,
+     "listWindowsDuringMs": 130010,
+     "recoverMs": 2715
+    },
+    {
+     "axTreeMs": 121015,
+     "listWindowsDuringMs": 130009,
+     "recoverMs": 2754
+    }
+   ]
+  }
+ },
+ "unscored": []
+}

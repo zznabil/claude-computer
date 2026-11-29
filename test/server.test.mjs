@@ -1,0 +1,495 @@
+// Server-layer behaviour against a stand-in addon: no native code, no desktop.
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+
+process.env.COMPUTER_CALL_TIMEOUT_MS = "2000";
+process.env.COMPUTER_AX_TIMEOUT_MS = "150";
+process.env.COMPUTER_TAKEOVER = "fallback";
+const { callTool, cancelRequest, shutdown, useNative } = await import("../server/tools.mjs");
+
+const never = () => new Promise(() => {});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** What the fake sessions do; each test overrides the methods it needs. */
+let impl;
+let sessions;
+let log;
+class FakeSession {
+	constructor() {
+		sessions.push(this);
+		this.closed = false;
+		return new Proxy(this, {
+			get(target, key) {
+				if (key in target) return target[key];
+				if (typeof key !== "string" || key === "then") return undefined;
+				return async (...args) => {
+					log.push([key, ...args]);
+					if (!impl[key]) throw new Error(`fake has no ${key}`);
+					return impl[key](...args);
+				};
+			},
+		});
+	}
+	capabilities = { backend: "fake", takeover: true };
+	screenState = {};
+	escapeStops = 0;
+	setRunDeadline() {}
+	cancel() {}
+	close() {
+		this.closed = true;
+		return impl.close ? impl.close() : Promise.resolve();
+	}
+}
+useNative({ DesktopSession: FakeSession });
+
+let nextId = 0;
+const start = (name, args = {}, requestId = ++nextId) => callTool(name, args, { requestId });
+const textOf = r => r.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+const run = async (name, args) => textOf(await start(name, args));
+const called = name => log.filter(c => c[0] === name);
+
+beforeEach(async () => {
+	await shutdown(10);
+	impl = { listWindows: async () => [] };
+	sessions = [];
+	log = [];
+});
+
+// ---------- #3: a stuck UI Automation call must not wedge the server ----------
+test("#3 a hung accessibility read times out at the AX deadline and the next call gets a new session", async () => {
+	impl.axSnapshot = never;
+	await assert.rejects(start("ax_tree", { target: "1" }), /^Error: Timeout: ax_tree did not finish within 150 ms.*session was recycled/s);
+	assert.equal(sessions[0].closed, true);
+	impl.axSnapshot = async () => ({ text: "- window", nodeCount: 1 });
+	assert.match(await run("ax_tree", { target: "1" }), /- window/);
+	assert.equal(sessions.length, 2);
+});
+
+test("#3 list_windows answers while another call is stuck", async () => {
+	impl.axQuery = never;
+	impl.listWindows = async () => [{ id: "7", app: "a", title: "t" }];
+	const stuck = start("ax_find", { target: "1" });
+	stuck.catch(() => {});
+	const t0 = Date.now();
+	assert.match(await run("list_windows"), /"id": "7"/);
+	assert.ok(Date.now() - t0 < 100, "did not wait for the stuck call");
+	await assert.rejects(stuck, /Timeout: ax_find/);
+});
+
+test("#3 reset_session succeeds at once when the old worker will not close, and fails the stuck call", async () => {
+	impl.axQuery = never;
+	impl.close = async () => {
+		throw new Error("Timeout: timed out closing native desktop worker");
+	};
+	const stuck = start("ax_find", { target: "1" });
+	const failed = assert.rejects(stuck, /Cancelled: ax_find: reset_session closed the session/);
+	await sleep(20);
+	const reply = await run("reset_session");
+	assert.match(reply, /^session closed\nwarning: .*abandoned.*timed out closing/);
+	await failed;
+});
+
+test("#3 a client cancel frees the queue even when the native call ignores it", async () => {
+	impl.typeText = never;
+	impl.listDisplays = async () => [];
+	impl.axFocused = async () => null;
+	const stuck = start("type_text", { target: "1", text: "x" }, "req-a");
+	const skipped = start("type_text", { target: "1", text: "y" }, "req-b");
+	const first = assert.rejects(stuck, /Cancelled: type_text: the client cancelled/);
+	const second = assert.rejects(skipped, /cancelled before it started; nothing was sent/);
+	await sleep(20);
+	cancelRequest("req-b");
+	cancelRequest("req-a");
+	await first;
+	await second;
+	assert.equal(called("typeText").length, 1, "the cancelled queued call sent nothing");
+	assert.equal(await run("ax_focused"), "null");
+});
+
+test("#3 a native reply that its worker is still busy recycles the session", async () => {
+	impl.click = async () => {
+		throw new Error("AxUnconfirmed: desktop action may already have been sent, but the operation did not reply in time; inspect before retrying");
+	};
+	await assert.rejects(start("click", { target: "1", x: 1, y: 1 }), /did not reply in time.*session was recycled/s);
+	assert.equal(sessions[0].closed, true);
+});
+
+// ---------- #4: a press that opens a modal ----------
+const main = { id: "1", pid: 10, app: "Excel", title: "Book1", focused: false };
+const dialog = { id: "2", pid: 10, app: "Excel", title: "All done", focused: true };
+
+test("#4 element_press returns once the modal it opened appears, although Invoke is still blocked", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, dialog] : [main]);
+	impl.axQuery = async () => [{ ref: "e1" }];
+	impl.axPerform = () => {
+		open = true;
+		return never();
+	};
+	await start("ax_find", { target: "1" });
+	const reply = await run("element_press", { ref: "e1" });
+	assert.match(reply, /press performed on e1: delivered.*new window opened: id 2 "All done".*Do not repeat/);
+	assert.match(reply, /session was recycled/);
+});
+
+test("#4 element_press reports success when Invoke fails after its modal opened", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, dialog] : [main]);
+	impl.axQuery = async () => [{ ref: "e1" }];
+	impl.axPerform = async () => {
+		open = true;
+		throw new Error("AxFailed: UI Automation failed");
+	};
+	await start("ax_find", { target: "1" });
+	assert.match(await run("element_press", { ref: "e1" }), /delivered\. The native call then reported "AxFailed.*id 2/);
+});
+
+test("#4 element_press still fails when nothing opened, and ignores other processes' windows", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, { ...dialog, pid: 99 }] : [main]);
+	impl.axQuery = async () => [{ ref: "e1" }];
+	impl.axPerform = async () => {
+		open = true;
+		throw new Error("AxFailed: UI Automation failed");
+	};
+	await start("ax_find", { target: "1" });
+	await assert.rejects(start("element_press", { ref: "e1" }), /^Error: AxFailed: UI Automation failed$/);
+	impl.axPerform = never;
+	await assert.rejects(start("element_press", { ref: "e1" }), /Timeout: element_press did not finish within 150 ms/);
+});
+
+// ---------- #10: window id spellings ----------
+test("#10 a window:<id> target is the bare id, and raise_window takes target as an alias of id", async () => {
+	impl.capture = async () => ({ target: "5", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, data: new Uint8Array() });
+	impl.raiseWindow = async () => {};
+	await run("screenshot", { target: "window:5" });
+	assert.equal(called("capture")[0][1], "5");
+	assert.match(await run("raise_window", { target: "window:6" }), /^raised 6$/);
+	assert.match(await run("raise_window", { id: "7" }), /^raised 7$/);
+	assert.deepEqual(called("raiseWindow").map(c => c[1]), ["6", "7"]);
+	await assert.rejects(start("raise_window", {}), /InvalidArguments: missing required "id"/);
+	await assert.rejects(start("raise_window", { id: "1", target: "2" }), /both "id" and "target"/);
+});
+
+// ---------- #6: tabs in type_text ----------
+test("#6 type_text sends each \\t as a Tab key press between the typed parts", async () => {
+	impl.typeText = async () => ({});
+	impl.keyChord = async () => ({});
+	await run("type_text", { target: "1", text: "Item\tPrice\n" });
+	assert.deepEqual(
+		log.filter(c => c[0] === "typeText" || c[0] === "keyChord").map(c => [c[0], c[2]]),
+		[["typeText", "Item"], ["keyChord", ["tab"]], ["typeText", "Price\n"]],
+	);
+});
+
+test("#6 a takeover rerun after a tab goes on from the step that sent nothing", async () => {
+	impl.typeText = async () => ({});
+	impl.keyChord = async (target, keys, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: this window ignores posted keys; nothing was sent");
+		return {};
+	};
+	const reply = await run("type_text", { target: "1", text: "a\tb" });
+	assert.match(reply, /ran in takeover/);
+	assert.deepEqual(
+		log.filter(c => c[0] === "typeText" || c[0] === "keyChord").map(c => [c[0], c[2], !!c[3].takeover]),
+		[["typeText", "a", false], ["keyChord", ["tab"], false], ["keyChord", ["tab"], true], ["typeText", "b", true]],
+	);
+});
+
+test("I type_text waits after a Tab that text follows, not after a trailing or doubled Tab", async () => {
+	const at = [];
+	impl.typeText = async (target, t) => void at.push(["text", t, Date.now()]);
+	impl.keyChord = async () => void at.push(["tab", "", Date.now()]);
+	await run("type_text", { target: "1", text: "a\t\tb\t" });
+	assert.deepEqual(at.map(([k, t]) => k + t), ["texta", "tab", "tab", "textb", "tab"]);
+	assert.ok(at[1][2] - at[0][2] < 90, "no wait before the second Tab of a doubled Tab");
+	assert.ok(at[3][2] - at[2][2] >= 90, "the Tab before text settles first");
+});
+
+// ---------- #8: exact matches in ax_find ----------
+const fonts = [
+	{ ref: "e1", role: "listitem", title: "Aptos ExtraBold" },
+	{ ref: "e2", role: "listitem", title: "Arial Rounded MT Bold" },
+	{ ref: "e3", role: "listitem", title: "Bold" },
+	{ ref: "e4", role: "listitem", title: "Bold Italic" },
+];
+
+test("#8 ax_find puts exact title matches first, past the caller's limit", async () => {
+	impl.axQuery = async (target, q) => fonts.slice(0, q.limit);
+	const found = JSON.parse(await run("ax_find", { target: "1", title: "Bold", limit: 2 }));
+	assert.deepEqual(found.map(n => n.ref), ["e3", "e1"]);
+	assert.ok(called("axQuery")[0][2].limit >= 200, "native is asked for a wider pool");
+});
+
+test("#8 ax_find exact: true returns only whole-label matches, case-insensitive", async () => {
+	impl.axQuery = async () => fonts;
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", title: " bold ", exact: true })).map(n => n.ref), ["e3"]);
+	assert.equal(await run("ax_find", { target: "1", title: "Bol", exact: true }), "[]");
+	impl.axQuery = async (target, q) => {
+		assert.equal(q.limit, undefined, "no title: the query is passed through");
+		return fonts;
+	};
+	assert.equal(JSON.parse(await run("ax_find", { target: "1", role: "listitem" })).length, 4);
+});
+
+// ---------- #2: a takeover keystroke that opens a dialog ----------
+test("#2 press_keys succeeds when its takeover rerun opened a window of the target's process", async () => {
+	impl.listWindows = async () => [main, dialog];
+	impl.keyChord = async (target, keys, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		throw new Error("InputFailed: foreground changed during takeover; left the newly active window untouched");
+	};
+	const reply = await run("press_keys", { target: "1", keys: "ctrl+h" });
+	assert.match(reply, /^press_keys: sent\npress_keys ran in takeover because modifier chords need the foreground\nit opened id 2 "All done".*do not repeat/s);
+	assert.equal(called("keyChord").length, 2, "not sent a third time");
+	impl.keyChord = async () => {
+		throw new Error("InputFailed: foreground changed during takeover; left the newly active window untouched");
+	};
+	assert.match(await run("press_keys", { target: "1", keys: "alt+e", takeover: true }), /^press_keys: sent\nit opened id 2/);
+});
+
+test("#2 press_keys still fails when another process took the foreground", async () => {
+	impl.listWindows = async () => [main, { ...dialog, pid: 99 }];
+	impl.keyChord = async () => {
+		throw new Error("InputFailed: foreground changed during takeover; left the newly active window untouched");
+	};
+	await assert.rejects(start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }), /^Error: InputFailed: foreground changed/);
+});
+
+// ---------- #5: element_set_value falls back to typed input ----------
+test("#5 element_set_value types the value when the accessibility write does not stick", async () => {
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 11 characters, but the field now reads "General"');
+	};
+	impl.axKeyChord = async () => ({});
+	impl.axType = async () => ({});
+	impl.axNode = async () => ({ value: "dd-mmm-yyyy" });
+	const reply = await run("element_set_value", { ref: "e4", value: "dd-mmm-yyyy" });
+	assert.match(reply, /^value set on e4 by selecting its text and typing, because .*now reads "General"/);
+	assert.deepEqual(
+		log.filter(c => ["axSetValue", "axKeyChord", "axType", "axNode"].includes(c[0])).map(c => c.slice(0, 3)),
+		[["axSetValue", "e4", "dd-mmm-yyyy"], ["axKeyChord", "e4", ["ctrl", "a"]], ["axType", "e4", "dd-mmm-yyyy"], ["axNode", "e4"]],
+	);
+});
+
+test("#5 element_set_value reports what the field reads when typing did not stick either, and rethrows other errors", async () => {
+	impl.axSetValue = async () => {
+		throw new Error("AxFailed: UI Automation failed");
+	};
+	impl.axKeyChord = async () => ({});
+	impl.axType = async () => ({});
+	impl.axNode = async () => ({ value: "Custom" });
+	await assert.rejects(start("element_set_value", { ref: "e4", value: "List" }), /did not stick.*field reading "Custom"\. Keys were sent/);
+	impl.axSetValue = async () => {
+		throw new Error("StaleRef: e4 is gone");
+	};
+	log.length = 0;
+	await assert.rejects(start("element_set_value", { ref: "e4", value: "List" }), /^Error: StaleRef/);
+	assert.equal(called("axKeyChord").length, 0, "no keys sent");
+});
+
+// ---------- #11: pointer input without a screenshot ----------
+const win1 = { id: "1", pid: 10, app: "Excel", title: "Book1", x: 100, y: 50, width: 1000, height: 500 };
+const halfFrame = { target: "1", width: 500, height: 250, sourceWidth: 1000, sourceHeight: 500, coordinateWidth: 500, coordinateHeight: 250, data: new Uint8Array() };
+
+test("#11 frame: window maps window pixels into a silent capture's frame", async () => {
+	impl.listWindows = async () => [win1];
+	impl.capture = async () => halfFrame;
+	impl.click = async () => ({});
+	impl.drag = async () => ({});
+	assert.match(await run("click", { target: "1", x: 100, y: 50, frame: "window" }), /^click: sent/);
+	assert.deepEqual(called("click")[0].slice(1, 4), ["1", 50, 25]);
+	await run("drag", { target: "window:1", path: [{ x: 0, y: 0 }, { x: 10, y: 400 }], frame: "window" });
+	assert.deepEqual(called("drag")[0][2], [{ x: 0, y: 0 }, { x: 5, y: 200 }]);
+	await assert.rejects(start("click", { target: "1", x: 1000, y: 1, frame: "window" }), /outside window 1 \(1000x500\); nothing was sent/);
+	await assert.rejects(start("click", { target: "desktop", x: 1, y: 1, frame: "window" }), /needs a window id target/);
+	assert.equal(called("click").length, 1);
+});
+
+test("#11 a missing frame error names the screenshot-free routes", async () => {
+	impl.click = async () => {
+		throw new Error("InvalidCoordinateFrame: no capture of '1' yet — take a screenshot of this target first");
+	};
+	await assert.rejects(start("click", { target: "1", x: 1, y: 1 }), /take a screenshot.*frame: "window".*element_click/);
+});
+
+test("#11 a covered element_click presses the element through accessibility instead", async () => {
+	impl.axClick = async () => {
+		throw new Error("InputFailed: pointer location is occluded or outside the exact target");
+	};
+	impl.axPerform = async () => {};
+	assert.match(await run("element_click", { ref: "e5" }), /covered or outside its window, so the element was pressed through accessibility/);
+	assert.deepEqual(called("axPerform")[0].slice(1, 3), ["e5", "press"]);
+	await assert.rejects(start("element_click", { ref: "e5", button: "right" }), /occluded/);
+	assert.equal(called("axPerform").length, 1);
+});
+
+// ---------- #9: an empty ax_find names the process's other windows ----------
+test("#9 an empty ax_find lists the other windows of the target's process", async () => {
+	impl.listWindows = async () => [main, dialog, { id: "3", pid: 99, app: "Other", title: "x" }];
+	impl.axQuery = async () => [];
+	const r = await start("ax_find", { target: "1", title: "Rename Sheet", role: "menuitem" });
+	// Clients join the text items and parse them as JSON: that MUST still work.
+	assert.deepEqual(JSON.parse(textOf(r)), []);
+	const note = r.content.find(c => c.type === "resource")?.resource;
+	assert.equal(note?.mimeType, "text/plain");
+	assert.match(note.text, /^No match in window 1\..*other windows of this process: id 2 "All done".*Search those ids/s);
+	assert.doesNotMatch(note.text, /id 3/);
+	impl.listWindows = async () => [main];
+	assert.equal(await run("ax_find", { target: "1", title: "Rename Sheet" }), "[]");
+});
+
+// ---------- #7: a background drag says it may have been ignored ----------
+test("#7 a background drag reply says to rerun in takeover when nothing changed; a takeover drag does not", async () => {
+	impl.drag = async () => ({});
+	const path = [{ x: 1, y: 1 }, { x: 1, y: 9 }];
+	assert.match(await run("drag", { target: "1", path }), /^drag: sent\nthe drag ran in the background;.*rerun it once with takeover: true/s);
+	assert.doesNotMatch(await run("drag", { target: "1", path, takeover: true }), /ran in the background/);
+	impl.drag = async (target, p, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: no background route; nothing was sent");
+		return {};
+	};
+	assert.doesNotMatch(await run("drag", { target: "1", path }), /ran in the background/);
+});
+
+// ---------- #3 follow-up: a read-only timeout says nothing was sent ----------
+test("#3 a read-only call's timeout says nothing was sent; an input call's says it may have been delivered", async () => {
+	impl.axSnapshot = never;
+	await assert.rejects(start("ax_tree", { target: "1" }), /cancelled\. It only reads, so nothing was sent\./);
+	impl.axSetValue = never;
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "x" }), /cancelled\. Input may have been partly delivered/);
+});
+
+test("#5 a failed takeover in the set_value fallback does not suggest element_set_value again", async () => {
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 1 characters, but the field now reads ""');
+	};
+	impl.axKeyChord = async (ref, keys, opts) => {
+		throw new Error(opts.takeover ? "InputFailed: cannot save the current foreground window" : "BackgroundUnavailable: needs focus; nothing was sent");
+	};
+	const failed = await start("element_set_value", { ref: "e4", value: "x" }).catch(e => e.message);
+	assert.match(failed, /cannot save the current foreground window.*element_click.*type_text/s);
+	assert.doesNotMatch(failed, /Use an AX route/);
+});
+
+// ---------- #2 follow-up: a dialog opened while focus was handed back ----------
+test("#2 an input reply names a window of the target's process that it opened, also after focus was handed back", async () => {
+	let open = false;
+	impl.listWindows = async () => (open ? [main, { ...dialog, focused: false }] : [main]);
+	impl.keyChord = async (target, keys, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		open = true;
+		return { focusReturn: { handedBack: true } };
+	};
+	const reply = await run("press_keys", { target: "1", keys: "ctrl+h" });
+	assert.match(reply, /focus was handed back.*\nit opened id 2 "All done" .*\(not in front now\)\. Act on that window id and do not repeat/s);
+	open = false;
+	impl.keyChord = async () => ({});
+	assert.doesNotMatch(await run("press_keys", { target: "1", keys: "a" }), /it opened/);
+});
+
+// ---------- #5 follow-up: the fallback clicks the field and types to its window ----------
+test("#5 the set_value fallback clicks the field and sends keystrokes to its window, not AX insertion", async () => {
+	impl.listWindows = async () => [main];
+	impl.axQuery = async () => [{ ref: "e4" }];
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 11 characters, but the field now reads "General"');
+	};
+	impl.axClick = async () => ({});
+	impl.keyChord = async () => ({});
+	impl.typeText = async () => ({});
+	impl.axNode = async () => ({ value: "dd-mmm-yyyy" });
+	await start("ax_find", { target: "1" });
+	const reply = await run("element_set_value", { ref: "e4", value: "dd-mmm-yyyy" });
+	assert.match(reply, /^value set on e4 by clicking it, selecting its text and typing/);
+	assert.deepEqual(
+		log.filter(c => ["axClick", "keyChord", "typeText", "axType", "axKeyChord"].includes(c[0])).map(c => c.slice(0, 3)),
+		[["axClick", "e4", {}], ["keyChord", "1", ["ctrl", "a"]], ["typeText", "1", "dd-mmm-yyyy"]],
+	);
+});
+
+// ---------- Item E: AX timeout names open sibling modals and attaches structured error ----------
+test("E an AX timeout on a window with an open sibling modal names it and attaches structured metadata", async () => {
+	impl.listWindows = async () => [main, dialog];
+	await run("list_windows");
+	impl.axQuery = never;
+	const err = await start("ax_find", { target: "1", title: "Format Cell Font" }).catch(e => e);
+	assert.match(err.message, /^Timeout: ax_find did not finish.*Other windows of this process are open.*id 2 "All done"/s);
+	assert.equal(err.structured?.code, "Timeout");
+	assert.equal(err.structured?.tool, "ax_find");
+	assert.equal(err.structured?.recycled, true);
+	assert.equal(err.structured?.siblingWindows?.length, 1);
+	assert.equal(err.structured?.siblingWindows?.[0]?.id, "2");
+});
+
+test("E worker IPC preserves Uint8Array frames in capture and observe", async () => {
+	const { createWorkerSession } = await import("../server/session.mjs");
+	const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { pathToFileURL } = await import("node:url");
+	const dir = mkdtempSync(path.join(os.tmpdir(), "comp-worker-test-"));
+	const addon = path.join(dir, "addon.mjs");
+	writeFileSync(
+		addon,
+		`export const native = { DesktopSession: class {
+			escapeStops = 0; capabilities = { capture: true }; screenState = "ok";
+			setRunDeadline() {} cancel() {} close() {}
+			capture() { return { data: new Uint8Array([137, 80, 78, 71]), width: 1, height: 1, mimeType: "image/png" }; }
+			observe() { return { capture: { data: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, mimeType: "image/png" }, accessibility: { text: "- w", nodeCount: 1 } }; }
+		} };\n`,
+	);
+	const prev = process.env.COMPUTER_TEST_ADDON;
+	process.env.COMPUTER_TEST_ADDON = pathToFileURL(addon).href;
+	const w = createWorkerSession();
+	try {
+		const cap = await w.capture("1", {});
+		assert.ok(cap.data instanceof Uint8Array);
+		assert.equal(Buffer.from(cap.data).toString("hex"), "89504e47");
+		const obs = await w.observe("1", {});
+		assert.ok(obs.capture.data instanceof Uint8Array);
+		assert.equal(Buffer.from(obs.capture.data).toString("hex"), "01020304");
+	} finally {
+		await w.close();
+		if (prev === undefined) delete process.env.COMPUTER_TEST_ADDON;
+		else process.env.COMPUTER_TEST_ADDON = prev;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------- Round 5: Item F (RefEdit End+Shift+Home+Backspace) and Item G (value query retry) ----------
+test("F element_set_value retries with End+Shift+Home+Backspace when Ctrl+A appends", async () => {
+	impl.listWindows = async () => [main];
+	impl.axQuery = async () => [{ ref: "e4" }];
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 5 characters, but the field now reads "a,b"');
+	};
+	let field = "a,b";
+	let selected = false;
+	impl.axClick = async () => ({});
+	impl.keyChord = async (target, keys) => {
+		if (keys.join("+") === "shift+home") selected = true;
+		if (keys.join("+") === "backspace" && selected) {
+			field = "";
+			selected = false;
+		}
+		return {};
+	};
+	impl.typeText = async (target, text) => {
+		field += text;
+		return {};
+	};
+	impl.axNode = async () => ({ value: field });
+	await start("ax_find", { target: "1" });
+	const reply = await run("element_set_value", { ref: "e4", value: "p0,q0" });
+	assert.match(reply, /^value set on e4 by clicking it, selecting its text and typing/);
+	assert.equal(field, "p0,q0");
+});
+
+test("G ax_find with value retries once when the first query returns empty", async () => {
+	let calls = 0;
+	impl.axQuery = async () => (++calls === 1 ? [] : [{ ref: "e1", value: "Bold" }]);
+	const found = JSON.parse(await run("ax_find", { target: "1", value: "Bold", limit: 1 }));
+	assert.equal(calls, 2);
+	assert.equal(found[0]?.value, "Bold");
+});
