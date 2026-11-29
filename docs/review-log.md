@@ -61,3 +61,21 @@ Baseline: `v0.3.2` (`2615f5a`)
 | #6 repeat (`--only 6` x4, cells read back) | PASS 4/4 | A1 "Item", B1 "Price"; 2 of 7 full runs earlier showed `ax_find(value:"Item")` empty, so the value search is intermittent, not the typing |
 
 **E verdict: YES** on `858674e`.
+
+## Round 4: MCP Scorecard (implementer: Claude, reviewer: agy)
+
+Reviewed `cb1ea30` (`test/scorecard.mjs`, `docs/scorecard.md`, `test/scorecard-results/*.json`):
+
+- **Design & real-effect checks:** Every action uses a separate observer server (`ob`, repo HEAD) to set up state and verify real desktop/AX effects (`cell()`, `obFind`, `excelWindows`, `ax_element_at`) rather than trusting `ut`'s reply text (`drag_background` checks either real fill to `"Apr"` or an honest `takeover: true` hint).
+- **Unit suite (`npm test`):** 44/44 pass on `cb1ea30`.
+- **Committed full results (`4ea9836`):**
+  - `v0.3.2` (`2615f5a`): **55.4** (correctness 18.8, reliability 23.4, speed 13.2)
+  - `HEAD` run A / run B: **95.8** / **96.5** (delta +40.4 to +41.1; noise band **±0.7**); `ax_find_value_hit` (#6) **5/5** + **5/5** (10/10)
+  - `HEAD` broken `#6` (`4ea9836-calib-tab-broken`): **91.8** (−4.0 to −4.7 below HEAD, outside noise band)
+  - Open Round 5 items surfaced: `set_value_dv_source` **0/5** (fallback appends instead of replacing) and `ax_find_substring` **2/15** top-hit misses.
+- **Reviewer live calibration (non-takeover 9-action subset, N=2; coordinator stopped before running full takeover checks in foreground):**
+  - `HEAD` (`cb1ea30`, `review-head-partial`): **98.8** (correctness 60.0, reliability 25.0, speed 13.8); `type_text_tab` `++`, `ax_find_value_hit` **2/2**.
+  - Broken `#6` (`%TEMP%\cc-score-calib`, `review-calib-partial`): **91.1** (correctness 52.5, reliability 25.0, speed 13.6); `type_text_tab` `xx`, delta **−7.7**.
+- **Minor non-blocking note:** `test/scorecard.mjs` does not remove its `%TEMP%\cc-scorecard-*` workbook directory in `finally`.
+
+**Round 4 verdict: YES** on `cb1ea30`.
