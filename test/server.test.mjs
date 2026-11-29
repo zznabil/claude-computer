@@ -324,3 +324,17 @@ test("#9 an empty ax_find lists the other windows of the target's process", asyn
 	impl.listWindows = async () => [main];
 	assert.equal(await run("ax_find", { target: "1", title: "Rename Sheet" }), "[]");
 });
+
+// ---------- #7: a background drag says it may have been ignored ----------
+test("#7 a background drag reply says to rerun in takeover when nothing changed; a takeover drag does not", async () => {
+	impl.drag = async () => ({});
+	const path = [{ x: 1, y: 1 }, { x: 1, y: 9 }];
+	assert.match(await run("drag", { target: "1", path }), /^drag: sent\nthe drag ran in the background;.*rerun it once with takeover: true/s);
+	assert.doesNotMatch(await run("drag", { target: "1", path, takeover: true }), /ran in the background/);
+	impl.drag = async (target, p, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: no background route; nothing was sent");
+		return {};
+	};
+	assert.doesNotMatch(await run("drag", { target: "1", path }), /ran in the background/);
+});
+

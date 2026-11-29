@@ -312,7 +312,14 @@ async function input(ctx, s, method, target, opts, send) {
 			: focus?.frontPid !== undefined ? `pid ${focus.frontPid} is now in front (before: pid ${focus.previousPid ?? "unknown"})`
 			: "where focus ended was not confirmed";
 		notes.push(`${method} ran in takeover because ${why}; ${where}`);
+		opts = { ...opts, takeover: true };
 	}
+	if (method === "drag" && opts.takeover !== true)
+		notes.push(
+			TAKEOVER === "refuse"
+				? "the drag ran in the background; apps that read the real pointer (Excel's fill handle, many canvases) ignore it, and this plugin's takeover setting is \"refuse\": if nothing changed, ask the user"
+				: "the drag ran in the background; apps that read the real pointer (Excel's fill handle, many canvases) ignore it: if nothing changed, rerun it once with takeover: true",
+		);
 	if (result?.unconfirmed) notes.push(`text was sent but not confirmed read: ${result.unconfirmed}`);
 	const selection = result && "text" in result && "start" in result ? result : result?.selection;
 	if (selection) notes.push(`selection: ${JSON.stringify(selection)}`);
@@ -611,7 +618,7 @@ const TOOLS = [
 	tool(
 		"drag",
 		"Drag",
-		"Drag along a path of screenshot pixels, optionally holding keys/modifiers.",
+		"Drag along a path of screenshot pixels, optionally holding keys/modifiers. A background drag reaches apps that read posted mouse messages; apps that read the real pointer (Excel's fill handle, many canvases) ignore it, so check the result and rerun once with takeover: true when nothing changed.",
 		obj(
 			{
 				target: TARGET,
