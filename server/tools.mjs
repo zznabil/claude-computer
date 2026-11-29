@@ -1037,13 +1037,26 @@ async function execute(entry, name, rawArgs, call) {
 	let graceTimer;
 	call.active = true;
 	const stop = new Promise((_, reject) => {
-		timer = setTimeout(() => {
+		timer = setTimeout(async () => {
 			const note = recycle(ctx);
-			reject(
-				new Error(
-					`Timeout: ${name} did not finish within ${budget} ms and was cancelled. ${after}${note}`,
-				),
+			const others =
+				peekSession("probe") && AX_BOUND.has(name) && args.target !== undefined && !isScreen(args.target)
+					? await siblingWindows(ctx, args.target).catch(() => [])
+					: [];
+			const siblingNote = others.length
+				? ` Other windows of this process are open (a modal may be blocking it): ${describeOpened(others)}. Dismiss or target those first.`
+				: "";
+			const err = new Error(
+				`Timeout: ${name} did not finish within ${budget} ms and was cancelled. ${after}${note}${siblingNote}`,
 			);
+			err.structured = {
+				code: "Timeout",
+				tool: name,
+				budgetMs: budget,
+				recycled: ctx.used.has("main"),
+				...(others.length ? { siblingWindows: others } : {}),
+			};
+			reject(err);
 		}, budget + Math.min(1000, Math.ceil(base / 10)));
 		call.abort = (why, graceMs = 0) => {
 			call.cancelled = true;

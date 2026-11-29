@@ -397,3 +397,17 @@ test("#5 the set_value fallback clicks the field and sends keystrokes to its win
 		[["axClick", "e4", {}], ["keyChord", "1", ["ctrl", "a"]], ["typeText", "1", "dd-mmm-yyyy"]],
 	);
 });
+
+// ---------- Item E: AX timeout names open sibling modals and attaches structured error ----------
+test("E an AX timeout on a window with an open sibling modal names it and attaches structured metadata", async () => {
+	impl.listWindows = async () => [main, dialog];
+	await run("list_windows");
+	impl.axQuery = never;
+	const err = await start("ax_find", { target: "1", title: "Format Cell Font" }).catch(e => e);
+	assert.match(err.message, /^Timeout: ax_find did not finish.*Other windows of this process are open.*id 2 "All done"/s);
+	assert.equal(err.structured?.code, "Timeout");
+	assert.equal(err.structured?.tool, "ax_find");
+	assert.equal(err.structured?.recycled, true);
+	assert.equal(err.structured?.siblingWindows?.length, 1);
+	assert.equal(err.structured?.siblingWindows?.[0]?.id, "2");
+});
