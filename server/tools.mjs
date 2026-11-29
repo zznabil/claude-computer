@@ -349,9 +349,11 @@ async function input(ctx, s, method, target, opts, send) {
  * BackgroundUnavailable step sent nothing, so the rerun goes on from it.
  */
 function tabbed(value, sendText, sendTab) {
-	const steps = value
-		.split("\t")
-		.flatMap((part, i) => [...(i ? [opts => sendTab(opts)] : []), ...(part ? [opts => sendText(part, opts)] : [])]);
+	return stepped(value.split("\t").flatMap((part, i) => [...(i ? [opts => sendTab(opts)] : []), ...(part ? [opts => sendText(part, opts)] : [])]));
+}
+
+/** A send for input() that runs steps in order; a takeover rerun resumes at the step that sent nothing. */
+function stepped(steps) {
 	let done = 0;
 	return async opts => {
 		let result;
@@ -783,17 +785,22 @@ const TOOLS = [
 				const why = error?.message ?? String(error);
 				if (!SET_VALUE_RETRY.test(why)) throw error;
 				const all = quartz(s) ? ["cmd", "a"] : ["ctrl", "a"];
-				const [sent] = await input(ctx, s, "element_set_value", "element", {}, async opts => {
-					await s.axKeyChord(a.ref, all, opts);
-					return s.axType(a.ref, value, opts);
-				});
+				// Click the field, then send keystrokes to its window: AX insertion is the write that did not stick.
+				const win = refTargets.get(a.ref);
+				const [sent] = win
+					? await input(ctx, s, "element_set_value", win, {}, stepped([
+							opts => s.axClick(a.ref, opts),
+							opts => s.keyChord(win, all, opts),
+							opts => s.typeText(win, value, opts),
+						]))
+					: await input(ctx, s, "element_set_value", "element", {}, stepped([opts => s.axKeyChord(a.ref, all, opts), opts => s.axType(a.ref, value, opts)]));
 				const now = (await s.axNode(a.ref))?.value;
 				if (!same(now, value))
 					throw new Error(
-						`AxFailed: the accessibility write did not stick (${why}); selecting the text and typing the value then left the field reading ${JSON.stringify(now ?? "")}. Keys were sent: inspect before retrying.`,
+						`AxFailed: the accessibility write did not stick (${why}); ${win ? "clicking it, selecting its text and typing" : "selecting its text and typing"} the value then left the field reading ${JSON.stringify(now ?? "")}. Keys were sent: inspect before retrying.`,
 					);
 				const notes = sent.text.split("\n").slice(1, -1);
-				return [text([`value set on ${a.ref} by selecting its text and typing, because the accessibility write did not stick (${why})`, ...notes].join("\n"))];
+				return [text([`value set on ${a.ref} by ${win ? "clicking it, selecting its text and typing" : "selecting its text and typing"}, because the accessibility write did not stick (${why})`, ...notes].join("\n"))];
 			}
 		},
 	),

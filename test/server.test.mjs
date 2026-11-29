@@ -378,3 +378,22 @@ test("#2 an input reply names a window of the target's process that it opened, a
 	assert.doesNotMatch(await run("press_keys", { target: "1", keys: "a" }), /it opened/);
 });
 
+// ---------- #5 follow-up: the fallback clicks the field and types to its window ----------
+test("#5 the set_value fallback clicks the field and sends keystrokes to its window, not AX insertion", async () => {
+	impl.listWindows = async () => [main];
+	impl.axQuery = async () => [{ ref: "e4" }];
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 11 characters, but the field now reads "General"');
+	};
+	impl.axClick = async () => ({});
+	impl.keyChord = async () => ({});
+	impl.typeText = async () => ({});
+	impl.axNode = async () => ({ value: "dd-mmm-yyyy" });
+	await start("ax_find", { target: "1" });
+	const reply = await run("element_set_value", { ref: "e4", value: "dd-mmm-yyyy" });
+	assert.match(reply, /^value set on e4 by clicking it, selecting its text and typing/);
+	assert.deepEqual(
+		log.filter(c => ["axClick", "keyChord", "typeText", "axType", "axKeyChord"].includes(c[0])).map(c => c.slice(0, 3)),
+		[["axClick", "e4", {}], ["keyChord", "1", ["ctrl", "a"]], ["typeText", "1", "dd-mmm-yyyy"]],
+	);
+});
