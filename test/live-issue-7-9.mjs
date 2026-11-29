@@ -52,7 +52,9 @@ try {
 	await s.call("list_windows", { title: "Find and Replace", wait: 4000 });
 
 	const r9empty = await s.call("ax_find", { target: excelId, title: "NonExistentControlXYZ" });
-	console.log(`[#9 - empty ax_find with sibling window] isError=${!!r9empty.isError}: ${JSON.stringify(r9empty.content.map(c => c.text))}`);
+	const parsed9 = JSON.parse(textOf(r9empty));
+	const hint9 = r9empty.content?.find(c => c.type === "resource")?.resource?.text;
+	console.log(`[#9 - empty ax_find with sibling window] isError=${!!r9empty.isError} json=${JSON.stringify(parsed9)} hint=${JSON.stringify(hint9)}`);
 } finally {
 	s.close();
 	if (excelPid) {

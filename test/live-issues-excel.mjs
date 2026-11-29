@@ -139,9 +139,9 @@ try {
 				const numTab = JSON.parse(textOf(await s.call("ax_find", { target: fcWin.id, title: "Number", limit: 1 })))[0];
 				if (numTab) await s.call("element_press", { ref: numTab.ref });
 				await sleep(250);
-				const customItem = JSON.parse(textOf(await s.call("ax_find", { target: fcWin.id, title: "Custom", limit: 1 })))[0];
+				const customItem = JSON.parse(textOf(await s.call("ax_find", { target: fcWin.id, title: "Custom", exact: true, limit: 1 })))[0];
 				if (customItem) {
-					await s.call("element_press", { ref: customItem.ref });
+					await s.call("element_click", { ref: customItem.ref });
 					await sleep(250);
 				}
 				const typeBox = JSON.parse(textOf(await s.call("ax_find", { target: fcWin.id, role: "textfield", title: "Type:", limit: 1 })))[0];
