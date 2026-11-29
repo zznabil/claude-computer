@@ -195,3 +195,29 @@ test("#6 a takeover rerun after a tab goes on from the step that sent nothing", 
 		[["typeText", "a", false], ["keyChord", ["tab"], false], ["keyChord", ["tab"], true], ["typeText", "b", true]],
 	);
 });
+
+// ---------- #8: exact matches in ax_find ----------
+const fonts = [
+	{ ref: "e1", role: "listitem", title: "Aptos ExtraBold" },
+	{ ref: "e2", role: "listitem", title: "Arial Rounded MT Bold" },
+	{ ref: "e3", role: "listitem", title: "Bold" },
+	{ ref: "e4", role: "listitem", title: "Bold Italic" },
+];
+
+test("#8 ax_find puts exact title matches first, past the caller's limit", async () => {
+	impl.axQuery = async (target, q) => fonts.slice(0, q.limit);
+	const found = JSON.parse(await run("ax_find", { target: "1", title: "Bold", limit: 2 }));
+	assert.deepEqual(found.map(n => n.ref), ["e3", "e1"]);
+	assert.ok(called("axQuery")[0][2].limit >= 200, "native is asked for a wider pool");
+});
+
+test("#8 ax_find exact: true returns only whole-label matches, case-insensitive", async () => {
+	impl.axQuery = async () => fonts;
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", title: " bold ", exact: true })).map(n => n.ref), ["e3"]);
+	assert.equal(await run("ax_find", { target: "1", title: "Bol", exact: true }), "[]");
+	impl.axQuery = async (target, q) => {
+		assert.equal(q.limit, undefined, "no title: the query is passed through");
+		return fonts;
+	};
+	assert.equal(JSON.parse(await run("ax_find", { target: "1", role: "listitem" })).length, 4);
+});

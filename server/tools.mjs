@@ -325,6 +325,24 @@ function treeContent(snap) {
 	return text(lines.join("\n"));
 }
 
+/** Results ax_find reads from native before ranking, so an exact match past the caller's limit is still found. */
+const FIND_POOL = 200;
+const same = (actual, wanted) => String(actual ?? "").trim().toLowerCase() === String(wanted).trim().toLowerCase();
+
+function findQuery(a) {
+	const q = pick(a, ["role", "title", "value", "limit"]);
+	if (a.title !== undefined || a.value !== undefined) q.limit = Math.max(FIND_POOL, a.limit ?? 0);
+	return q;
+}
+
+/** Exact title/value matches first (or only, with exact), then the caller's limit. */
+function rankFound(a, nodes) {
+	if (a.title === undefined && a.value === undefined) return nodes;
+	const exact = n => (a.title === undefined || same(n.title, a.title)) && (a.value === undefined || same(n.value, a.value));
+	const ranked = a.exact ? nodes.filter(exact) : [...nodes.filter(exact), ...nodes.filter(n => !exact(n))];
+	return a.limit === undefined ? ranked : ranked.slice(0, a.limit);
+}
+
 const noteTree = (target, snap) => noteRefs(target, Array.from(String(snap.text ?? "").matchAll(/\[ref=(e\d+)\]/g), m => m[1]));
 
 const caps = a => ({ maxWidth: a.maxWidth ?? MAX_W, maxHeight: a.maxHeight ?? MAX_H });
@@ -429,11 +447,21 @@ const TOOLS = [
 	tool(
 		"ax_find",
 		"Find elements",
-		"Query a window's AX tree by role/title/value; returns element records with refs and global desktop bounds.",
-		obj({ target: TARGET, role: str("Role, e.g. button, textfield."), title: str("Label."), value: str("Value."), limit: int("Max results.") }, ["target"]),
+		"Query a window's AX tree by role/title/value; returns element records with refs and global desktop bounds. title and value match substrings (case-insensitive); exact matches come first, and exact: true returns only those.",
+		obj(
+			{
+				target: TARGET,
+				role: str("Role, e.g. button, textfield."),
+				title: str("Label (substring)."),
+				value: str("Value (substring)."),
+				exact: bool("Only elements whose whole title/value equals the given text (case-insensitive, trimmed)."),
+				limit: int("Max results."),
+			},
+			["target"],
+		),
 		RO,
 		async (a, ctx) => {
-			const nodes = await (await getSession(ctx)).axQuery(a.target, pick(a, ["role", "title", "value", "limit"]));
+			const nodes = rankFound(a, await (await getSession(ctx)).axQuery(a.target, findQuery(a)));
 			noteRefs(a.target, nodes.map(n => n.ref));
 			return [json(nodes)];
 		},
