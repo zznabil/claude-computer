@@ -191,6 +191,7 @@ function record(name, budgetMs, { setup = true, call, effect, honest, note }) {
 		falseFailure: !!call?.isError && !!effect,
 		falseSuccess: !call?.isError && !effect,
 		timedOut,
+		reply: (call?.text ?? "").slice(0, 160),
 		note: ok ? undefined : (note ?? call?.text ?? "").slice(0, 240),
 	});
 }
@@ -342,7 +343,10 @@ const actions = {
 		}
 		const call = ref ? await ut.call("element_click", { ref }) : undefined;
 		await sleep(200);
-		record("element_click_covered", 1000, { setup: !!ref, call, effect: (await cell(name))?.focused === true });
+		// The check is only meaningful when the scratch window really covers the cell's centre.
+		const hit = cover && parse(await ob.call("ax_element_at", { x: target.x + target.width / 2, y: target.y + target.height / 2 }));
+		const covered = !!hit && hit.title !== name;
+		record("element_click_covered", 1000, { setup: !!ref && covered, call, effect: (await cell(name))?.focused === true, note: covered ? undefined : "cover did not cover the cell: " + JSON.stringify(hit?.title) });
 		if (cover) try { execFileSync("taskkill", ["/T", "/F", "/PID", String(cover.pid)], { stdio: "ignore" }); } catch {}
 	},
 	async drag_background(i) {
@@ -387,7 +391,7 @@ const actions = {
 		}
 		const recoverMs = Date.now() - t0;
 		const blocked = during.ms > 1000;
-		const call = { ms: tree.ms + recoverMs, isError: !!after?.isError, timedOut: tree.timedOut || during.timedOut, text: "ax_tree " + tree.ms + " ms; list_windows during " + during.ms + " ms; recovered in " + recoverMs + " ms" };
+		const call = { ms: tree.ms + recoverMs, isError: blocked || !!after?.isError, timedOut: tree.timedOut || during.timedOut, text: "ax_tree " + tree.ms + " ms; list_windows during " + during.ms + " ms; recovered in " + recoverMs + " ms" };
 		record("uia_stall", 40_000, { call, effect: !blocked && !after?.isError, note: call.text });
 		results.uia_stall.detail ??= [];
 		results.uia_stall.detail.push({ axTreeMs: tree.ms, listWindowsDuringMs: during.ms, recoverMs });
