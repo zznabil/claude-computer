@@ -459,6 +459,7 @@ function score() {
 			reliability: valid.length ? 1 - valid.filter(x => x.timedOut).length / valid.length : 0,
 			speed: p95 === undefined ? 0 : Math.min(1, r.budgetMs / Math.max(1, p95)),
 			notes: [...new Set(valid.filter(x => x.note).map(x => x.note))].slice(0, 3),
+			invalidNotes: [...new Set(r.runs.filter(x => x.invalid && x.note).map(x => x.note))].slice(0, 3),
 			...(r.detail ? { detail: r.detail } : {}),
 		};
 	}

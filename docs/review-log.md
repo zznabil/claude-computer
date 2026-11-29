@@ -79,3 +79,13 @@ Reviewed `cb1ea30` (`test/scorecard.mjs`, `docs/scorecard.md`, `test/scorecard-r
 - **Minor non-blocking note:** `test/scorecard.mjs` does not remove its `%TEMP%\cc-scorecard-*` workbook directory in `finally`.
 
 **Round 4 verdict: YES** on `cb1ea30`.
+
+## Round 5 (reviewer: Claude, implementer: agy)
+
+| Item | Commit | Status | Evidence |
+| :--- | :--- | :--- | :--- |
+| F set_value on Data Validation Source appends | `79f7854` | **YES** | scorecard `set_value_dv_source` 15/15 over 3 runs (was 0/5) |
+| G value ax_find flake | `79f7854` | **YES** | `ax_find_substring` 15/15, `ax_find_value_hit` 14/14, p95 ≤ 3078 ms (budget 5000) |
+| H covered click does not discriminate | scorecard (this round) | documented, report only | occlusion error not reproducible: 5 cover setups x 2 builds (docs/scorecard.md) |
+| Gate | `79f7854` | PASS | 99.9 / 99.2 / 100 vs rescored round 4 HEAD 95.5 / 96.3 |
+| New: Tab drops the next character | `79f7854` | open | `type_text_tab` 1/15: G read `"rice…"`; candidate for round 6 |
