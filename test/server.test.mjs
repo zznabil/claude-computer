@@ -446,3 +446,40 @@ test("E worker IPC preserves Uint8Array frames in capture and observe", async ()
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// ---------- Round 5: Item F (RefEdit End+Shift+Home+Backspace) and Item G (value query retry) ----------
+test("F element_set_value retries with End+Shift+Home+Backspace when Ctrl+A appends", async () => {
+	impl.listWindows = async () => [main];
+	impl.axQuery = async () => [{ ref: "e4" }];
+	impl.axSetValue = async () => {
+		throw new Error('AxFailed: wrote 5 characters, but the field now reads "a,b"');
+	};
+	let field = "a,b";
+	let selected = false;
+	impl.axClick = async () => ({});
+	impl.keyChord = async (target, keys) => {
+		if (keys.join("+") === "shift+home") selected = true;
+		if (keys.join("+") === "backspace" && selected) {
+			field = "";
+			selected = false;
+		}
+		return {};
+	};
+	impl.typeText = async (target, text) => {
+		field += text;
+		return {};
+	};
+	impl.axNode = async () => ({ value: field });
+	await start("ax_find", { target: "1" });
+	const reply = await run("element_set_value", { ref: "e4", value: "p0,q0" });
+	assert.match(reply, /^value set on e4 by clicking it, selecting its text and typing/);
+	assert.equal(field, "p0,q0");
+});
+
+test("G ax_find with value retries once when the first query returns empty", async () => {
+	let calls = 0;
+	impl.axQuery = async () => (++calls === 1 ? [] : [{ ref: "e1", value: "Bold" }]);
+	const found = JSON.parse(await run("ax_find", { target: "1", value: "Bold", limit: 1 }));
+	assert.equal(calls, 2);
+	assert.equal(found[0]?.value, "Bold");
+});

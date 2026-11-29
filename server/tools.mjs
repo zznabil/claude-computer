@@ -547,7 +547,15 @@ const TOOLS = [
 		),
 		RO,
 		async (a, ctx) => {
-			const nodes = rankFound(a, await (await getSession(ctx)).axQuery(a.target, findQuery(a)));
+			const s = await getSession(ctx);
+			const q = findQuery(a);
+			let found = await s.axQuery(a.target, q);
+			// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
+			if (!found.length && a.value !== undefined) {
+				await sleep(100);
+				found = await s.axQuery(a.target, q);
+			}
+			const nodes = rankFound(a, found);
 			noteRefs(a.target, nodes.map(n => n.ref));
 			const others = nodes.length || isScreen(a.target) ? [] : await siblingWindows(ctx, a.target);
 			if (!others.length) return [json(nodes)];
@@ -787,14 +795,24 @@ const TOOLS = [
 				const all = quartz(s) ? ["cmd", "a"] : ["ctrl", "a"];
 				// Click the field, then send keystrokes to its window: AX insertion is the write that did not stick.
 				const win = refTargets.get(a.ref);
-				const [sent] = win
+				let [sent] = win
 					? await input(ctx, s, "element_set_value", win, {}, stepped([
 							opts => s.axClick(a.ref, opts),
 							opts => s.keyChord(win, all, opts),
 							opts => s.typeText(win, value, opts),
 						]))
 					: await input(ctx, s, "element_set_value", "element", {}, stepped([opts => s.axKeyChord(a.ref, all, opts), opts => s.axType(a.ref, value, opts)]));
-				const now = (await s.axNode(a.ref))?.value;
+				let now = (await s.axNode(a.ref))?.value;
+				// Classic Win32 RefEdit/Edit controls (e.g. Excel Data Validation Source) ignore Ctrl+A and append; select with End -> Shift+Home -> Backspace.
+				if (!same(now, value) && win && !quartz(s)) {
+					[sent] = await input(ctx, s, "element_set_value", win, {}, stepped([
+						opts => s.keyChord(win, ["end"], opts),
+						opts => s.keyChord(win, ["shift", "home"], opts),
+						opts => s.keyChord(win, ["backspace"], opts),
+						opts => s.typeText(win, value, opts),
+					]));
+					now = (await s.axNode(a.ref))?.value;
+				}
 				if (!same(now, value))
 					throw new Error(
 						`AxFailed: the accessibility write did not stick (${why}); ${win ? "clicking it, selecting its text and typing" : "selecting its text and typing"} the value then left the field reading ${JSON.stringify(now ?? "")}. Keys were sent: inspect before retrying.`,
