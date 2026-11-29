@@ -7,6 +7,7 @@
 //
 // Usage: node test/scorecard.mjs [--server <repo root>] [--label <name>]
 //          [--runs 5] [--stall-runs 2] [--only a,b] [--out <file>]
+//          [--stress-tab N] (adds N unscored Tab+text runs under UIA load)
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -27,6 +28,7 @@ const opt = (name, fallback) => {
 const serverRoot = path.resolve(opt("server", here));
 const RUNS = Number(opt("runs", 5));
 const STALL_RUNS = Number(opt("stall-runs", 2));
+const STRESS_TAB = Number(opt("stress-tab", 0));
 const ONLY = opt("only") ? new Set(opt("only").split(",")) : null;
 const git = (...a) => {
 	try {
@@ -40,6 +42,9 @@ const OUT = opt("out", path.join(here, "test", "scorecard-results", LABEL + ".js
 const EXCEL = "C:\\Program Files\\Microsoft Office\\Root\\Office16\\EXCEL.EXE";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ps = cmd => execFileSync("powershell.exe", ["-NoProfile", "-Command", cmd], { encoding: "utf8" }).trim();
+/** Whether a top-level window has WS_EX_TOPMOST (a topmost window stays above a topmost cover made before it). */
+const isTopmost = hwnd =>
+	ps("Add-Type -Name T -Namespace W -MemberDefinition '[DllImport(\"user32.dll\")] public static extern int GetWindowLong(System.IntPtr h, int i);'; ([W.T]::GetWindowLong([System.IntPtr]" + Number(hwnd) + ", -20) -band 8) -ne 0") === "True";
 
 // ---------- MCP client ----------
 function startServer(root) {
@@ -176,6 +181,7 @@ async function select(name) {
  * tell a broken build from a fixed one.
  */
 const UNSCORED = {
+	type_text_tab_stress: "opt-in stress check for item I (--stress-tab N); a partial run, never part of the score",
 	element_click_covered:
 		"the #11 occlusion error does not reproduce on this machine: background, takeover, Shift (takeover fallback), activating and non-activating topmost covers and a same-process dialog all click through on v0.3.2 and HEAD",
 };
@@ -248,6 +254,29 @@ const actions = {
 			const n = parse(find);
 			record("ax_find_value_hit", 5000, { call: find, effect: Array.isArray(n) && n.some(x => x.value === "Item" + tag), note: "value search missed a cell that reads it" });
 		}
+	},
+	/**
+	 * Item I stress (opt-in, --stress-tab N, never scored): the same Tab+text as type_text_tab while the
+	 * observer queries the grid through UIA, as in a full run where the first character after a Tab was lost.
+	 */
+	async type_text_tab_stress(i) {
+		// Excel exposes only visible cells; rows 6-35 of T:V are on screen and free, so runs reuse them in turn.
+		const row = 6 + (i % 30);
+		const tag = process.pid + "s" + i + "z";
+		const setup = await select("T" + row);
+		let load = true;
+		const loader = (async () => {
+			while (load) await ob.call("ax_find", { target: xl.id, value: "Bold", limit: 1 });
+		})();
+		const call = setup ? await ut.call("type_text", { target: xl.id, text: "Item" + tag + "\tPrice" + tag + "\tQty" + tag + "\n" }) : undefined;
+		load = false;
+		await loader;
+		await sleep(300);
+		// One value search reads the three cells (cell() per cell costs a full grid query each).
+		const got = await obFind(xl.id, { value: tag, limit: 10 });
+		const [f, g, h] = await Promise.all(["T", "U", "V"].map(async c => got.find(n => n.title === c + row) ?? (await cell(c + row))));
+		const effect = f?.value === "Item" + tag && g?.value === "Price" + tag && h?.value === "Qty" + tag;
+		record("type_text_tab_stress", 1000, { setup, call, effect, note: "T=" + JSON.stringify(f?.value) + " U=" + JSON.stringify(g?.value) + " V=" + JSON.stringify(h?.value) });
 	},
 	async press_keys_dialog() {
 		const setup = await closeExtras();
@@ -340,22 +369,24 @@ const actions = {
 		const name = "D" + (7 + i);
 		const target = (await closeExtras()) && (await cell(name));
 		const ref = target && (parse(await ut.call("ax_find", { target: xl.id, title: name, limit: 5 })) ?? []).find(n => n.title === name)?.ref;
-		let cover;
+		let cover, coverWin;
 		if (ref) {
 			const title = "cc-cover-" + process.pid + "-" + i;
 			const left = Math.round(target.x + target.width / 2 - 60);
 			const top = Math.round(target.y + target.height / 2 - 30);
 			cover = spawn("powershell.exe", ["-NoProfile", "-Command",
-				"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = '" + title + "'; $f.StartPosition = 'Manual'; $f.Location = New-Object System.Drawing.Point(" + left + "," + top + "); $f.Size = New-Object System.Drawing.Size(120,60); $f.TopMost = $true; $f.FormBorderStyle = 'None'; [void]$f.ShowDialog()"], { stdio: "ignore", windowsHide: false });
+				"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = '" + title + "'; $f.StartPosition = 'Manual'; $f.Location = New-Object System.Drawing.Point(" + left + "," + top + "); $f.Size = New-Object System.Drawing.Size(120,60); $f.TopMost = $true; $f.FormBorderStyle = 'None'; $f.Add_Shown({ $f.TopMost = $false; $f.TopMost = $true }); [void]$f.ShowDialog()"], { stdio: "ignore", windowsHide: false });
 			const end = Date.now() + 5000;
-			while (Date.now() < end && !(await windows()).some(w => w.title === title)) await sleep(100);
+			while (Date.now() < end && !(coverWin = (await windows()).find(w => w.title === title))) await sleep(100);
+			// Shown re-applies TopMost: set before the form is shown, it is lost when Excel holds the foreground (round 6, J).
+			while (coverWin && Date.now() < end && !isTopmost(coverWin.id)) await sleep(100);
 		}
 		const call = ref ? await ut.call("element_click", { ref }) : undefined;
 		await sleep(200);
 		// The check is only meaningful when the scratch window really covers the cell's centre.
 		const hit = cover && parse(await ob.call("ax_element_at", { x: target.x + target.width / 2, y: target.y + target.height / 2 }));
 		const covered = !!hit && hit.title !== name;
-		record("element_click_covered", 1000, { setup: !!ref && covered, call, effect: (await cell(name))?.focused === true, note: covered ? undefined : "cover did not cover the cell: " + JSON.stringify(hit?.title) });
+		record("element_click_covered", 1000, { setup: !!ref && covered, call, effect: (await cell(name))?.focused === true, note: covered ? undefined : "cover did not cover the cell: " + JSON.stringify(hit?.title) + "; cell " + JSON.stringify(target && [target.x, target.y, target.width, target.height]) + " cover " + JSON.stringify(coverWin && [coverWin.x, coverWin.y, coverWin.width, coverWin.height]) + " windows " + JSON.stringify((await windows()).map(w => w.title.slice(0, 30))) + " excel topmost " + isTopmost(xl.id) + " cover topmost " + (coverWin ? isTopmost(coverWin.id) : "-") });
 		if (cover) try { execFileSync("taskkill", ["/T", "/F", "/PID", String(cover.pid)], { stdio: "ignore" }); } catch {}
 	},
 	async drag_background(i) {
@@ -492,12 +523,18 @@ const ORDER = [
 	["type_text_tab", RUNS], ["press_keys_dialog", RUNS], ["element_press_modal", RUNS], ["set_value_format_type", RUNS],
 	["set_value_dv_source", RUNS], ["click_window_frame", RUNS], ["element_click_covered", RUNS], ["drag_background", Math.min(RUNS, 5)],
 	["drag_takeover", Math.min(RUNS, 5)], ["aliases", RUNS], ["uia_stall", STALL_RUNS],
+	["type_text_tab_stress", STRESS_TAB],
 ];
 const started = new Date().toISOString();
 let failure;
 try {
 	await ob.init();
 	await restartUt();
+	// A run killed before its cleanup leaves its Excel open, often with a dialog that sits over later covers.
+	for (const w of (parse(await ob.call("list_windows", { title: "scorecard-" })) ?? []).filter(w => /^scorecard-\d+\.xlsx - Excel$/.test(w.title))) {
+		console.log("closing a leftover scorecard Excel, pid " + w.pid);
+		try { execFileSync("taskkill", ["/F", "/PID", String(w.pid)], { stdio: "ignore" }); } catch {}
+	}
 	makeWorkbook();
 	excelPid = Number(ps("(Start-Process '" + EXCEL + "' -ArgumentList '/x','\"" + wbPath + "\"' -PassThru).Id"));
 	const lw = parse(await ob.call("list_windows", { title: wbName, wait: 10000 }));

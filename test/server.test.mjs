@@ -196,6 +196,16 @@ test("#6 a takeover rerun after a tab goes on from the step that sent nothing", 
 	);
 });
 
+test("I type_text waits after a Tab that text follows, not after a trailing or doubled Tab", async () => {
+	const at = [];
+	impl.typeText = async (target, t) => void at.push(["text", t, Date.now()]);
+	impl.keyChord = async () => void at.push(["tab", "", Date.now()]);
+	await run("type_text", { target: "1", text: "a\t\tb\t" });
+	assert.deepEqual(at.map(([k, t]) => k + t), ["texta", "tab", "tab", "textb", "tab"]);
+	assert.ok(at[1][2] - at[0][2] < 90, "no wait before the second Tab of a doubled Tab");
+	assert.ok(at[3][2] - at[2][2] >= 90, "the Tab before text settles first");
+});
+
 // ---------- #8: exact matches in ax_find ----------
 const fonts = [
 	{ ref: "e1", role: "listitem", title: "Aptos ExtraBold" },

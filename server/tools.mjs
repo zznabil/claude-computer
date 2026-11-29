@@ -347,9 +347,18 @@ async function input(ctx, s, method, target, opts, send) {
  * A send for input() that types text with each "\t" as a Tab key press. Steps
  * already sent are not repeated when input() reruns the call in takeover: a
  * BackgroundUnavailable step sent nothing, so the rerun goes on from it.
+ * A Tab followed by text waits TAB_SETTLE_MS first: a busy grid (Excel under
+ * UIA load) can still be moving the selection and drop the next character
+ * (round 6, item I: "rice" for "Price", about 1 in 50).
  */
+const TAB_SETTLE_MS = 100;
 function tabbed(value, sendText, sendTab) {
-	return stepped(value.split("\t").flatMap((part, i) => [...(i ? [opts => sendTab(opts)] : []), ...(part ? [opts => sendText(part, opts)] : [])]));
+	const tab = before => async opts => {
+		const result = await sendTab(opts);
+		if (before) await sleep(TAB_SETTLE_MS);
+		return result;
+	};
+	return stepped(value.split("\t").flatMap((part, i) => [...(i ? [tab(!!part)] : []), ...(part ? [opts => sendText(part, opts)] : [])]));
 }
 
 /** A send for input() that runs steps in order; a takeover rerun resumes at the step that sent nothing. */
