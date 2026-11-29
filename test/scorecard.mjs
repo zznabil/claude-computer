@@ -8,7 +8,7 @@
 // Usage: node test/scorecard.mjs [--server <repo root>] [--label <name>]
 //          [--runs 5] [--stall-runs 2] [--only a,b] [--out <file>]
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -495,6 +495,8 @@ try {
 	ob.kill();
 	ut?.kill();
 	if (excelPid) try { execFileSync("taskkill", ["/F", "/PID", String(excelPid)], { stdio: "ignore" }); } catch {}
+	await sleep(500);
+	rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 const out = { label: LABEL, server: serverRoot, commit: git("rev-parse", "HEAD"), started, finished: new Date().toISOString(), runs: RUNS, stallRuns: STALL_RUNS, ...(failure ? { failure } : {}), ...score() };
 mkdirSync(path.dirname(OUT), { recursive: true });
