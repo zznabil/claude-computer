@@ -286,6 +286,23 @@ async function input(s, method, target, opts, send) {
 	return [text([`${method}: sent`, ...notes].join("\n") + "\nVerify the effect with a fresh screenshot or ax_tree.")];
 }
 
+/**
+ * A send for input() that types text with each "\t" as a Tab key press. Steps
+ * already sent are not repeated when input() reruns the call in takeover: a
+ * BackgroundUnavailable step sent nothing, so the rerun goes on from it.
+ */
+function tabbed(value, sendText, sendTab) {
+	const steps = value
+		.split("\t")
+		.flatMap((part, i) => [...(i ? [opts => sendTab(opts)] : []), ...(part ? [opts => sendText(part, opts)] : [])]);
+	let done = 0;
+	return async opts => {
+		let result;
+		for (; done < steps.length; done++) result = (await steps[done](opts)) ?? result;
+		return result;
+	};
+}
+
 function imageContent(frame, label) {
 	const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 	const lines = [
@@ -534,12 +551,12 @@ const TOOLS = [
 	tool(
 		"type_text",
 		"Type text",
-		"Type text into the target window's focused control. To type into a known field prefer element_type or element_set_value.",
+		'Type text into the target window\'s focused control. "\\n" presses Enter and "\\t" presses Tab (e.g. "Item\\tPrice\\n" fills two cells and moves down). To type into a known field prefer element_type or element_set_value.',
 		obj({ target: TARGET, text: str("Text to type."), takeover: TAKEOVER_OPT }, ["target", "text"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(s, "type_text", a.target, pick(a, ["takeover"]), opts => s.typeText(a.target, a.text, opts));
+			return input(s, "type_text", a.target, pick(a, ["takeover"]), tabbed(a.text, (t, opts) => s.typeText(a.target, t, opts), opts => s.keyChord(a.target, ["tab"], opts)));
 		},
 	),
 	tool(
@@ -674,7 +691,7 @@ const TOOLS = [
 	tool(
 		"element_type",
 		"Type into element",
-		"Type text into an element: native text fields take it by AX insertion, others as keystrokes once focused.",
+		'Type text into an element: native text fields take it by AX insertion, others as keystrokes once focused. "\\t" is not turned into a Tab key press here; to move to the next field use type_text or press_keys "tab".',
 		obj({ ref: REF, text: str("Text to type."), takeover: TAKEOVER_OPT }, ["ref", "text"]),
 		ACT,
 		async (a, ctx) => {

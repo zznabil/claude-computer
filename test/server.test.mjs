@@ -171,3 +171,27 @@ test("#10 a window:<id> target is the bare id, and raise_window takes target as 
 	await assert.rejects(start("raise_window", { id: "1", target: "2" }), /both "id" and "target"/);
 });
 
+// ---------- #6: tabs in type_text ----------
+test("#6 type_text sends each \\t as a Tab key press between the typed parts", async () => {
+	impl.typeText = async () => ({});
+	impl.keyChord = async () => ({});
+	await run("type_text", { target: "1", text: "Item\tPrice\n" });
+	assert.deepEqual(
+		log.filter(c => c[0] === "typeText" || c[0] === "keyChord").map(c => [c[0], c[2]]),
+		[["typeText", "Item"], ["keyChord", ["tab"]], ["typeText", "Price\n"]],
+	);
+});
+
+test("#6 a takeover rerun after a tab goes on from the step that sent nothing", async () => {
+	impl.typeText = async () => ({});
+	impl.keyChord = async (target, keys, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: this window ignores posted keys; nothing was sent");
+		return {};
+	};
+	const reply = await run("type_text", { target: "1", text: "a\tb" });
+	assert.match(reply, /ran in takeover/);
+	assert.deepEqual(
+		log.filter(c => c[0] === "typeText" || c[0] === "keyChord").map(c => [c[0], c[2], !!c[3].takeover]),
+		[["typeText", "a", false], ["keyChord", ["tab"], false], ["keyChord", ["tab"], true], ["typeText", "b", true]],
+	);
+});
