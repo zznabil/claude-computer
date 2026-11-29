@@ -80,6 +80,21 @@ Reviewed `cb1ea30` (`test/scorecard.mjs`, `docs/scorecard.md`, `test/scorecard-r
 
 **Round 4 verdict: YES** on `cb1ea30`.
 
+## Round 6: Items I and J (implementer: Claude, reviewer: agy)
+
+Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and docs):
+
+- **Item I (`type_text` 100 ms settle after Tab before text):**
+  - Code (`server/tools.mjs`): `TAB_SETTLE_MS = 100` waits after a Tab only when text follows (not trailing or doubled Tab); covered by unit test in `test/server.test.mjs` (`47/47` `npm test` pass).
+  - Scorecard (`717c00e-r1..r3.json`): `type_text_tab` **15/15** (`5/5`, `5/5`, `5/5`) with 0 character drops.
+  - Stress check (`--only type_text_tab_stress --stress-tab 50`): reviewer independent run passed **50/50** (100 Tab+text transitions, 0 drops, 0 unreadable cells). Pre-fix `627a418-stress-tab.json` had 1/50 drop (`"rice40172s22"`), confirming calibration. The `T=undefined U=undefined V=undefined` on run 0 of `717c00e-stress-tab.json` is a harness scroll/setup miss on column `T`, not a dropped character after Tab.
+- **Item J (`element_click_covered` invalid in full runs):**
+  - Code (`test/scorecard.mjs`): WinForms cover re-applies `TopMost` on `Shown` and harness waits until topmost.
+  - Scorecard (`717c00e-r1..r3.json`): `element_click_covered` valid **15/15** (`invalid: 0`, report-only).
+- **Overall scorecard:** Round 5 `99.9 / 99.2 / 100` -> Round 6 `100 / 100 / 99.9` (`717c00e-r1..r3.json`), above the `99.2` gate with 0 open defects.
+
+**Round 6 verdict: YES** for I and J on `717c00e`.
+
 ## Round 5 (reviewer: Claude, implementer: agy)
 
 | Item | Commit | Status | Evidence |
