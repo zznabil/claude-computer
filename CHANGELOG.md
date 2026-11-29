@@ -9,7 +9,7 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 - **#4** `element_press` and `menu_select` return once the modal dialog they opened appears, with its window id, instead of blocking for about 60 s and reporting `AxFailed`.
 - **#2** A takeover keystroke that opens a dialog of the target app (Ctrl+H, Ctrl+T) is reported as sent and names the dialog, instead of `InputFailed: foreground changed during takeover`. Any input to a window that opens a window of the same app names it, also when focus was handed back.
 - **#5** `element_set_value` falls back to clicking the field, select-all and typed keystrokes when the accessibility write does not stick (classic Win32 edit and combo boxes), then reads the value back.
-- **#6** `type_text` presses Tab for `\t`, as it presses Enter for `\n`.
+- **#6** `type_text` presses Tab for `\t`, as it presses Enter for `\n`. It waits 100 ms after a Tab before the text that follows, so a busy grid does not drop that text's first character.
 - **#7** A background `drag` reply says that apps which read the real pointer (Excel's fill handle) ignore it, and to rerun once with `takeover: true`. The native limit is in `docs/upstream-notes.md`.
 - **#9** An `ax_find` with no match lists the other windows of the target's process (popups, menus, dialogs) to search next, in an embedded text resource; the text reply stays pure JSON.
 - **#10** Every `target` accepts `window:<id>`; `raise_window` accepts `target` as an alias of `id`.

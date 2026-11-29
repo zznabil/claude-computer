@@ -1,0 +1,39 @@
+{
+ "label": "627a418-stress-tab",
+ "server": "C:\\Users\\zznabil\\orca\\workspaces\\claude-computer\\mcp-smooth",
+ "commit": "627a418b68c5aa3bb8c80aae70fe1066b8d204f0",
+ "started": "2026-11-29T21:23:28.198Z",
+ "finished": "2026-11-29T21:34:49.735Z",
+ "runs": 5,
+ "stallRuns": 2,
+ "score": 0,
+ "parts": {
+  "correctness": 0,
+  "reliability": 0,
+  "speed": 0
+ },
+ "per": {
+  "type_text_tab_stress": {
+   "n": 50,
+   "invalid": 0,
+   "ok": 49,
+   "falseFailures": 0,
+   "falseSuccesses": 1,
+   "timeouts": 0,
+   "p50": 562,
+   "p95": 577,
+   "budgetMs": 1000,
+   "correctness": 0.98,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "T=\"Item40172s22\" U=\"rice40172s22\" V=\"Qty40172s22\""
+   ],
+   "invalidNotes": []
+  }
+ },
+ "unscored": [],
+ "reportOnly": {
+  "type_text_tab_stress": "opt-in stress check for item I (--stress-tab N); a partial run, never part of the score"
+ }
+}

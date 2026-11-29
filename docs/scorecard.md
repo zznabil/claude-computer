@@ -139,3 +139,48 @@ Gate for later rounds under this rule: a score at or above 95.2, the rescored ro
 - **F:** 15/15 over three runs (was 0/5).
 - **G:** `ax_find_substring` 15/15 and `ax_find_value_hit` 14/14 (one run skipped because typing failed first); every p95 is within the 5000 ms budget.
 - **New defect:** `type_text_tab` lost the first character after a Tab once in 15 runs: G read `"rice…"` for `"Price…"`.
+
+## Round 6 (2026-11-30, server and scorecard `717c00e`)
+
+### I: first character lost after a Tab
+
+`type_text` sends `"Item\tPrice\n"` as text, a Tab key press, then text. While Excel was busy with UI Automation queries, it sometimes lost the first character of the text after the Tab: `"rice…"` for `"Price…"`. The fix: `type_text` waits 100 ms after a Tab when text follows. It does not wait after a trailing Tab or between two Tabs.
+
+`--stress-tab N` adds the opt-in, unscored check `type_text_tab_stress`. It types `"Item…\tPrice…\tQty…\n"` into T:V (two Tabs, each followed by text) while the observer runs `ax_find` value queries in a loop. One value search reads the three cells, with a per-cell read as fallback.
+
+| Result | Server | Runs ok | First character lost | p95 (ms) |
+| :--- | :--- | ---: | ---: | ---: |
+| `627a418-stress-tab` | before the fix | 49/50 | 1 (`U="rice…"`) | 577 |
+| `717c00e-stress-tab` | fix | 49/50 | 0 | 828 |
+| `717c00e-stress-tab-2` | fix | 50/50 | 0 | 864 |
+| not committed: working tree, same server code as `717c00e` | fix | 99/100 | 0 | 873 |
+
+- With the fix, 197 of 200 runs read back, 394 Tabs each followed by text, and no first character was lost.
+- In two of the three runs with the fix, run 0 read no cell at all (all three `undefined`, also through the per-cell fallback). That is a cell read that failed, not a dropped character. It did not come back in six later short runs or the third 50-run stress.
+- In full runs, `type_text_tab` p95 rises from about 376 ms to 500 ms (the 100 ms wait plus load), within the 1000 ms budget.
+
+### J: `element_click_covered` invalid in full runs
+
+The scratch cover is a WinForms form with `TopMost` set before `ShowDialog`. After any earlier action that opened an Excel dialog (`element_press_modal`, `set_value_format_type`, `set_value_dv_source`), Excel held the foreground and the new form came up without `WS_EX_TOPMOST`. It sat under the workbook window, the hit test returned the cell, and every run was invalid. Alone, the action ran first and the form stayed topmost. The checks that showed it:
+
+| Run | Cover topmost | Valid |
+| :--- | :--- | ---: |
+| `element_click_covered` alone | yes | 2/2 |
+| after `set_value_format_type`, `set_value_dv_source` or `element_press_modal` | no (`GetWindowLong` exstyle) | 0/2 each |
+| after `set_value_format_type`, cover re-applies `TopMost` on `Shown` | yes | 5/5 |
+
+- The fix is in the harness only. The cover re-applies `TopMost` on `Shown`, and the run waits until the cover reads topmost. An invalid run's note now gives the cell and cover rectangles, the window z-order and both topmost flags.
+- The action stays report only: it now runs validly, but the #11 occlusion error still does not reproduce here.
+- A scorecard run killed before its cleanup leaves its Excel open. A leftover Format Cells dialog covered later covers in the same way, so the scorecard now closes `scorecard-<pid>.xlsx` Excel windows when it starts.
+
+### Results
+
+| Run | Score | Correctness | Reliability | Speed | `type_text_tab` | `element_click_covered` (report only) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `717c00e-r1` | 100 | 60.0 | 25.0 | 15.0 | 5/5 (p95 499) | 5/5 valid |
+| `717c00e-r2` | 100 | 60.0 | 25.0 | 15.0 | 5/5 (p95 500) | 5/5 valid |
+| `717c00e-r3` | 99.9 | 60.0 | 25.0 | 14.9 | 5/5 (p95 500) | 5/5 valid |
+
+- **Gate:** at or above 98.5 (the round 5 low of 99.2, minus the ±0.7 noise band). All three runs pass.
+- **I:** `type_text_tab` 15/15 over three full runs (round 5: 14/15), plus the stress results above.
+- **J:** 15 of 15 runs valid over three full runs (round 5: 0 of 15).
