@@ -411,3 +411,38 @@ test("E an AX timeout on a window with an open sibling modal names it and attach
 	assert.equal(err.structured?.siblingWindows?.length, 1);
 	assert.equal(err.structured?.siblingWindows?.[0]?.id, "2");
 });
+
+test("E worker IPC preserves Uint8Array frames in capture and observe", async () => {
+	const { createWorkerSession } = await import("../server/session.mjs");
+	const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { pathToFileURL } = await import("node:url");
+	const dir = mkdtempSync(path.join(os.tmpdir(), "comp-worker-test-"));
+	const addon = path.join(dir, "addon.mjs");
+	writeFileSync(
+		addon,
+		`export const native = { DesktopSession: class {
+			escapeStops = 0; capabilities = { capture: true }; screenState = "ok";
+			setRunDeadline() {} cancel() {} close() {}
+			capture() { return { data: new Uint8Array([137, 80, 78, 71]), width: 1, height: 1, mimeType: "image/png" }; }
+			observe() { return { capture: { data: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, mimeType: "image/png" }, accessibility: { text: "- w", nodeCount: 1 } }; }
+		} };\n`,
+	);
+	const prev = process.env.COMPUTER_TEST_ADDON;
+	process.env.COMPUTER_TEST_ADDON = pathToFileURL(addon).href;
+	const w = createWorkerSession();
+	try {
+		const cap = await w.capture("1", {});
+		assert.ok(cap.data instanceof Uint8Array);
+		assert.equal(Buffer.from(cap.data).toString("hex"), "89504e47");
+		const obs = await w.observe("1", {});
+		assert.ok(obs.capture.data instanceof Uint8Array);
+		assert.equal(Buffer.from(obs.capture.data).toString("hex"), "01020304");
+	} finally {
+		await w.close();
+		if (prev === undefined) delete process.env.COMPUTER_TEST_ADDON;
+		else process.env.COMPUTER_TEST_ADDON = prev;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

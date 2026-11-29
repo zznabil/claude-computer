@@ -38,8 +38,12 @@ export async function getNative() {
 	return native;
 }
 
-function createWorkerSession() {
-	const child = fork(WORKER_PATH, [ESCAPE_KEY], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+export function createWorkerSession() {
+	// "advanced" serialization (V8 structured clone) preserves Uint8Array/Buffer frames from capture/observe.
+	const child = fork(WORKER_PATH, [ESCAPE_KEY], {
+		stdio: ["ignore", "ignore", "ignore", "ipc"],
+		serialization: "advanced",
+	});
 	let nextId = 1;
 	const pending = new Map();
 	const state = { escapeStops: 0, capabilities: {}, screenState: undefined, exited: false };
@@ -67,6 +71,7 @@ function createWorkerSession() {
 				if (!entry) return;
 				pending.delete(msg.id);
 				if (msg.ok) entry.resolve(msg.result);
+				// Worker errors carry only `message`; error codes (e.g. InputFailed:) live in the text prefix.
 				else entry.reject(new Error(msg.message));
 			}
 		});
