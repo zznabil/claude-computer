@@ -48,3 +48,16 @@ Baseline: `v0.3.2` (`2615f5a`)
 | `npm test` | PASS 43/43, but it does not cover this path | unit tests use the in-process stand-in (`mocked`), so the worker IPC is untested |
 
 **E verdict: NO** until screenshots work again through the worker.
+
+### E rerun on `858674e` (advanced IPC serialisation)
+
+| Case | Result | Evidence |
+| :--- | :--- | :--- |
+| `screenshot`, `observe`, zoom on a scratch WinForms window | PASS | PNG headers valid: 8415 / 8415 / 1728 bytes; `observe` tree present |
+| Regression test calibration | PASS | Removing `serialization: "advanced"` in a scratch copy fails `E worker IPC preserves Uint8Array frames in capture and observe` |
+| Full `node test/live-issues-excel.mjs` | PASS, exit 0, no Excel left | #4 box `dismissed: enter`; #5 typed fallback (158 ms); #8 "Bold" first; #9 found |
+| Hard kill of the server | PASS | worker exits, no orphan |
+| `npm test` | PASS | 44/44 |
+| #6 repeat (`--only 6` x4, cells read back) | PASS 4/4 | A1 "Item", B1 "Price"; 2 of 7 full runs earlier showed `ax_find(value:"Item")` empty, so the value search is intermittent, not the typing |
+
+**E verdict: YES** on `858674e`.

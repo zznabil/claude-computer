@@ -107,6 +107,9 @@ try {
 		console.log(`[#6] type_text("Item\\tPrice\\n") -> isError=${r6.isError} (${r6.ms}ms): ${r6.text}`);
 		const cellItem = await s.call("ax_find", { target: excelId, value: "Item", limit: 3 });
 		const cellPrice = await s.call("ax_find", { target: excelId, value: "Price", limit: 3 });
+		const cells = {};
+		for (const name of ["A1", "B1", "C1"]) cells[name] = (await find(excelId, { title: name, exact: true, limit: 1 }))[0]?.value ?? null;
+		console.log(`[#6-check] focused B1 first: ${!!b1Node}; cells after typing: ${JSON.stringify(cells)}`);
 		console.log(`[#6-check] ax_find(value:"Item"): ${!cellItem.isError ? JSON.stringify(JSON.parse(textOf(cellItem)).map(n => ({ role: n.role, title: n.title, value: n.value }))) : textOf(cellItem)}`);
 		console.log(`[#6-check] ax_find(value:"Price"): ${!cellPrice.isError ? JSON.stringify(JSON.parse(textOf(cellPrice)).map(n => ({ role: n.role, title: n.title, value: n.value }))) : textOf(cellPrice)}`);
 	}
