@@ -7,11 +7,11 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 ### Fixed
 - **#3** A UI Automation call that never returns no longer wedges the server. AX calls have their own deadline; a stuck session is abandoned and the next call opens a new one. `list_windows`, `list_displays`, `list_applications`, `capabilities`, `clipboard_read` and `reset_session` never wait behind a stuck call. `reset_session` reports success with a warning when the old worker will not close. A read-only call that times out says nothing was sent.
 - **#4** `element_press` and `menu_select` return once the modal dialog they opened appears, with its window id, instead of blocking for about 60 s and reporting `AxFailed`.
-- **#2** A takeover keystroke that opens a dialog of the target app (Ctrl+H, Ctrl+T) is reported as sent and names the dialog, instead of `InputFailed: foreground changed during takeover`.
-- **#5** `element_set_value` falls back to select-all plus typed input when the accessibility write does not stick (classic Win32 edit and combo boxes), then reads the value back.
+- **#2** A takeover keystroke that opens a dialog of the target app (Ctrl+H, Ctrl+T) is reported as sent and names the dialog, instead of `InputFailed: foreground changed during takeover`. Any input to a window that opens a window of the same app names it, also when focus was handed back.
+- **#5** `element_set_value` falls back to clicking the field, select-all and typed keystrokes when the accessibility write does not stick (classic Win32 edit and combo boxes), then reads the value back.
 - **#6** `type_text` presses Tab for `\t`, as it presses Enter for `\n`.
 - **#7** A background `drag` reply says that apps which read the real pointer (Excel's fill handle) ignore it, and to rerun once with `takeover: true`. The native limit is in `docs/upstream-notes.md`.
-- **#9** An `ax_find` with no match lists the other windows of the target's process (popups, menus, dialogs) to search next.
+- **#9** An `ax_find` with no match lists the other windows of the target's process (popups, menus, dialogs) to search next, in an embedded text resource; the text reply stays pure JSON.
 - **#10** Every `target` accepts `window:<id>`; `raise_window` accepts `target` as an alias of `id`.
 - **#11** `click`, `move_mouse`, `drag`, `scroll` and `hold_mouse` take `frame: "window"`: pixels from the window's top-left corner, no screenshot needed. A plain left `element_click` whose point is covered presses the element through accessibility instead.
 
