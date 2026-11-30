@@ -388,6 +388,12 @@ async function framePoints(s, ctx, a, points) {
 	return points.map(p => ({ x: p.x * sx, y: p.y * sy }));
 }
 
+/** What a capture of a locked session shows; the Windows causes follow oh-my-pi's computer-screen-state note. */
+const LOCKED_NOTE =
+	process.platform === "win32"
+		? "screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt. This frame does not show the app's current state; captures and input cannot confirm anything until someone unlocks or reconnects the session, or closes the secure desktop."
+		: "screenLocked: the user session is locked/unavailable; this frame may be the lock screen or stale";
+
 function imageContent(frame, label) {
 	const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 	const lines = [
@@ -395,7 +401,7 @@ function imageContent(frame, label) {
 	];
 	if (frame.region)
 		lines.push(`zoom of region ${JSON.stringify(frame.region)}; keep using the full screenshot's coordinates for input, not zoom pixels`);
-	if (frame.screenLocked) lines.push("screenLocked: the user session is locked/unavailable; this frame may be the lock screen or stale");
+	if (frame.screenLocked) lines.push(LOCKED_NOTE);
 	if (frame.covered) lines.push("covered: the window was fully covered; the frame may be stale, do not verify changes from it");
 	return [
 		text(lines.join("\n")),

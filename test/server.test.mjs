@@ -531,3 +531,12 @@ test("K the window-miss list caps apps, windows per app and title length, titled
 	assert.match(text, /- 2 more apps with 2 windows\n/);
 	assert.equal(describeWindowMiss([]), "No windows are open.");
 });
+
+test("K a screenshot of a locked session names its causes on Windows and says the frame confirms nothing", async () => {
+	impl.capture = async () => ({ target: "1", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, screenLocked: true, data: new Uint8Array() });
+	const reply = await run("screenshot", { target: "1" });
+	if (process.platform === "win32") assert.match(reply, /screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt\. This frame does not show/);
+	else assert.match(reply, /screenLocked: the user session is locked/);
+	impl.capture = async () => ({ target: "1", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, data: new Uint8Array() });
+	assert.doesNotMatch(await run("screenshot", { target: "1" }), /screenLocked/);
+});
