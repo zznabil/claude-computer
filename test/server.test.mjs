@@ -625,6 +625,23 @@ test("G ax_find with value retries once when the first query returns empty", asy
 	assert.equal(found[0]?.value, "Bold");
 });
 
+test("turn 6 a value miss outside a spreadsheet grid walks the tree once, not twice", async () => {
+	impl.listWindows = async () => [
+		{ id: "1", pid: 5, app: "Microsoft Excel", title: "Book1 - Excel" },
+		{ id: "2", pid: 6, app: "Windows PowerShell 5.1", title: "Form" },
+	];
+	let calls = 0;
+	impl.axQuery = async () => (calls++, []);
+	assert.equal(await run("ax_find", { target: "2", value: "NoSuchValue" }), "[]");
+	assert.equal(calls, 1);
+	calls = 0;
+	await run("ax_find", { target: "1", value: "NoSuchValue" });
+	assert.equal(calls, 2);
+	calls = 0;
+	await run("ax_find", { target: "2", title: "NoSuchTitle" });
+	assert.equal(calls, 1);
+});
+
 // ---------- K: an unknown window id names the open windows ----------
 test("K a WindowNotFound error lists the open windows by app, focused app first", async () => {
 	const notepad = { id: "7", pid: 20, app: "Notepad", title: "notes.txt", focused: false };

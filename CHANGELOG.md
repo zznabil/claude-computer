@@ -13,6 +13,9 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 - An unknown tool option lists the tool's valid options.
 - A `WindowNotFound` error lists the open windows by app (focused app first), so the next call needs no `list_windows`. On a locked screen it says the list may be incomplete.
 
+### Changed
+- A value search with no match (`ax_find` with `value`) walks the tree once outside spreadsheet grids: 2,910 → 1,445 ms p50 on a 250-control window. Excel and other grids keep the one retry for values that read empty right after a write.
+
 ### Fixed
 - A click, drag, scroll or hold on an unknown window id with no screenshot frame says `WindowNotFound` and lists the open windows, instead of asking for a screenshot of a window that does not exist.
 - `open_application` errors name the `list_applications` tool instead of the addon's `apps.list()`.

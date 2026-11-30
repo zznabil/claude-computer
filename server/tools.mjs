@@ -485,6 +485,17 @@ function rankFound(a, nodes) {
 	return a.limit === undefined ? ranked : ranked.slice(0, a.limit);
 }
 
+/** Apps whose spreadsheet grids can briefly report no value right after a write. */
+const GRID_APPS = /excel|xlmain|libreoffice calc|soffice|scalc|spreadsheet/i;
+/** True when the target is a spreadsheet grid window, or when that cannot be told (keep the retry then). */
+async function isGridWindow(ctx, target) {
+	if (isScreen(target)) return true;
+	const list = await snapshotWindows(await getProbe(ctx)).catch(() => undefined);
+	const w = list?.find(x => String(x.id) === String(target));
+	if (!w) return true;
+	return GRID_APPS.test(`${w.app ?? ""} ${w.title ?? ""} ${w.className ?? ""}`);
+}
+
 /** Other windows of the target's process (popups, menus, dialogs), newest first, at most five. */
 async function siblingWindows(ctx, target) {
 	const list = await snapshotWindows(await getProbe(ctx));
@@ -620,7 +631,8 @@ const TOOLS = [
 			const q = findQuery(a);
 			let found = await s.axQuery(a.target, q);
 			// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
-			if (!found.length && a.value !== undefined) {
+			// Only spreadsheet grids do this; elsewhere the retry doubles the cost of every value miss (a second full tree walk).
+			if (!found.length && a.value !== undefined && (await isGridWindow(ctx, a.target))) {
 				await sleep(100);
 				found = await s.axQuery(a.target, q);
 			}
