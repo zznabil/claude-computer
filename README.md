@@ -27,7 +27,7 @@ agy plugin install https://github.com/zznabil/claude-computer
 
 Pin a release with `agy plugin install https://github.com/zznabil/claude-computer/tree/v0.2.0`. agy also installs a local folder (a clone, or the extracted release zip): `agy plugin install ./claude-computer`. It does not install a `.zip` file directly.
 
-On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.2.1` (exact pin, `--ignore-scripts`, ~130–300 MB unpacked) into the host's plugin data folder. Then just ask:
+On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0` (exact pin, `--ignore-scripts`, ~130–300 MB unpacked) into the host's plugin data folder. Then just ask:
 
 - *"List my open windows."*
 - *"Take a screenshot of the Notepad window and tell me what it says."*
@@ -158,7 +158,7 @@ To update in `agy`, close running `agy` sessions first on Windows (so the open s
 <details>
 <summary><strong>Architecture, credits (oh-my-pi) &amp; local development</strong></summary>
 
-- **Why reuse the omp addon**: omp's desktop backend is a large Rust codebase (Win32/macOS/X11/Wayland capture, input, UIA/AX/AT-SPI) shipped prebuilt for 6 platforms under MIT (`@oh-my-pi/pi-natives` 19.2.1). `server/native.mjs` loads the `.node` binary directly in plain Node.js without Bun, while `server/mcp.mjs` answers `initialize` immediately even during first-run download.
+- **Why reuse the omp addon**: omp's desktop backend is a large Rust codebase (Win32/macOS/X11/Wayland capture, input, UIA/AX/AT-SPI) shipped prebuilt for 6 platforms under MIT (`@oh-my-pi/pi-natives` 19.3.0). `server/native.mjs` loads the `.node` binary directly in plain Node.js without Bun, while `server/mcp.mjs` answers `initialize` immediately even during first-run download.
 - **Credits**: Native backend, tool design, input policy, and safety guidance from [oh-my-pi](https://github.com/can1357/oh-my-pi) by Can Bölük, Mario Zechner and Stencil Labs, Inc. (MIT — see [NOTICE](NOTICE)). omp's computer use began in commit [`b9504f65e7`](https://github.com/can1357/oh-my-pi/commit/b9504f65e7bc471bd79ee218f7fb2d6c74ab44e2) ("feat: add native Codex computer use", 2026-07-23) and became a general tool in `681d7daf65` (2026-07-24).
 - **License**: MIT — see [LICENSE](LICENSE).
 - **Updating the addon**: the pin is exact and updated by hand. `node scripts/check-addon-drift.mjs` lists every place that names it and compares with npm; a weekly workflow opens an issue on drift. To bump: change all of those places to the new version, run `npm test` and `node test/live-hold.mjs`, then release.

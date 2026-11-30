@@ -212,7 +212,8 @@ test("npm install is killed at its timeout", async () => {
 	} finally {
 		s.close();
 		await new Promise(r => setTimeout(r, 500));
-		rmSync(data, { recursive: true, force: true });
+		// taskkill of the npm tree can release the folder late on Windows (EBUSY): retry.
+		rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 	}
 });
 
@@ -294,4 +295,8 @@ test("tidyNativeError replaces the OS text of error code 0 and leaves other erro
 	assert.match(fixed, /^AxFailed: UI Automation failed: the native layer gave no error code/);
 	const other = "AxFailed: UI Automation failed: Element not available.";
 	assert.equal(tidyNativeError(other), other);
+	// Not a UI Automation call: no claim about a refusing control. Locked: say how to recover.
+	const enumFail = tidyNativeError("CaptureFailed: Win32 window enumeration query failed: The operation completed successfully. (0x00000000) (the screen is locked)");
+	assert.doesNotMatch(enumFail, /UI Automation|refused/);
+	assert.match(enumFail, /query failed: the native layer gave no error code \(0x00000000\) \(the screen is locked\)\. The Windows session is locked or on a secure desktop; unlock or reconnect it, then retry\.$/);
 });

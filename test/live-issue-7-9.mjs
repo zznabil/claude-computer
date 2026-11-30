@@ -44,6 +44,10 @@ try {
 	console.log(`[#7 - background drag] isError=${!!d7.isError}: ${textOf(d7)}`);
 
 	// #9: Open Find & Replace (a sibling window of Excel's pid), then run an empty ax_find on excelId
+	// "Find & Select" is on the Home tab; the ribbon may be on another tab or collapsed.
+	const home = JSON.parse(textOf(await s.call("ax_find", { target: excelId, title: "Home", role: "tab", exact: true, limit: 1 })))[0];
+	if (home) await s.call("element_press", { ref: home.ref });
+	await sleep(400);
 	const fsBtn = JSON.parse(textOf(await s.call("ax_find", { target: excelId, title: "Find & Select", limit: 3 })))[0];
 	await s.call("element_press", { ref: fsBtn.ref });
 	await sleep(500);

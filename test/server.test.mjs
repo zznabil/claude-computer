@@ -1,6 +1,7 @@
 // Server-layer behaviour against a stand-in addon: no native code, no desktop.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
+import { describeWindowMiss } from "../server/windows.mjs";
 
 process.env.COMPUTER_CALL_TIMEOUT_MS = "2000";
 process.env.COMPUTER_AX_TIMEOUT_MS = "150";
@@ -492,4 +493,84 @@ test("G ax_find with value retries once when the first query returns empty", asy
 	const found = JSON.parse(await run("ax_find", { target: "1", value: "Bold", limit: 1 }));
 	assert.equal(calls, 2);
 	assert.equal(found[0]?.value, "Bold");
+});
+
+// ---------- K: an unknown window id names the open windows ----------
+test("K a WindowNotFound error lists the open windows by app, focused app first", async () => {
+	const notepad = { id: "7", pid: 20, app: "Notepad", title: "notes.txt", focused: false };
+	impl.listWindows = async () => [notepad, main, dialog];
+	impl.capture = async () => {
+		throw new Error("WindowNotFound: target window '999' was not found; refresh windows()");
+	};
+	const err = await start("screenshot", { target: "999" }).then(() => assert.fail("no error"), e => e);
+	assert.match(err.message, /^WindowNotFound: target window '999' was not found/);
+	assert.match(err.message, /Open windows \(id "title"\) by app:\n- Excel: 2 "All done", 1 "Book1"\n- Notepad: 7 "notes.txt"\nUse one of these ids/);
+	// Other errors get no list.
+	impl.capture = async () => {
+		throw new Error("CaptureFailed: boom");
+	};
+	await assert.rejects(start("screenshot", { target: "1" }), e => e.message === "CaptureFailed: boom");
+	// A list that cannot be read keeps the original error unchanged.
+	impl.listWindows = async () => {
+		throw new Error("list broke");
+	};
+	impl.capture = async () => {
+		throw new Error("WindowNotFound: window '999' was not found");
+	};
+	await assert.rejects(start("screenshot", { target: "999" }), e => e.message === "WindowNotFound: window '999' was not found");
+});
+
+test("K the window-miss list caps apps, windows per app and title length, titled windows first", () => {
+	const wins = [{ id: "u", app: "A", title: "" }];
+	for (let i = 0; i < 4; i++) wins.push({ id: `a${i}`, app: "A", title: `t${i}` });
+	wins.push({ id: "long", app: "B", title: "x".repeat(200) });
+	for (let i = 0; i < 12; i++) wins.push({ id: `z${i}`, app: `Z${String(i).padStart(2, "0")}`, title: "w" });
+	const text = describeWindowMiss(wins);
+	assert.match(text, /- A: a0 "t0", a1 "t1", a2 "t2", 2 more\n/);
+	assert.match(text, new RegExp(`- B: long "${"x".repeat(79)}…"`));
+	assert.match(text, /- 2 more apps with 2 windows\n/);
+	assert.equal(describeWindowMiss([]), "No windows are open.");
+});
+
+test("K a screenshot of a locked session names its causes on Windows and says the frame confirms nothing", async () => {
+	impl.capture = async () => ({ target: "1", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, screenLocked: true, data: new Uint8Array() });
+	const reply = await run("screenshot", { target: "1" });
+	if (process.platform === "win32") assert.match(reply, /screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt\. This frame does not show/);
+	else assert.match(reply, /screenLocked: the user session is locked/);
+	impl.capture = async () => ({ target: "1", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, data: new Uint8Array() });
+	assert.doesNotMatch(await run("screenshot", { target: "1" }), /screenLocked/);
+});
+
+test("K the window-miss list puts the focused window first, names an unknown focused app first, and says 1 window", () => {
+	const wins = [1, 2, 3, 4].map(i => ({ id: `a${i}`, app: "A", title: `t${i}`, focused: i === 4 }));
+	assert.match(describeWindowMiss(wins), /- A: a4 "t4", a1 "t1", a2 "t2", 1 more\n/);
+	const odd = [{ id: "b", app: "B", title: "b" }, { id: "n", app: "", title: "n", focused: true }];
+	assert.match(describeWindowMiss(odd), /by app:\n- unknown app: n "n"\n- B:/);
+	const many = Array.from({ length: 13 }, (_, i) => ({ id: `z${i}`, app: `Z${String(i).padStart(2, "0")}`, title: "w" }));
+	assert.match(describeWindowMiss(many), /- 1 more app with 1 window\n/);
+});
+
+test("K on a locked screen the window-miss list says it may be incomplete, never that no windows are open", async () => {
+	assert.match(describeWindowMiss([], { locked: true }), /^No windows are listed\. The screen is locked/);
+	impl.listWindows = async () => [main];
+	impl.capture = async () => {
+		throw new Error("WindowNotFound: target window '9' was not found (the screen is locked)");
+	};
+	const err = await start("screenshot", { target: "9" }).then(() => assert.fail("no error"), e => e);
+	assert.match(err.message, /\(the screen is locked\)\nThe screen is locked, so the window list may be incomplete.*\nOpen windows/s);
+});
+
+test("K a WindowNotFound near the deadline keeps the session while the window list is read", async () => {
+	impl.listWindows = async () => {
+		await sleep(400);
+		return [main];
+	};
+	impl.axSnapshot = async () => {
+		await sleep(100);
+		throw new Error("WindowNotFound: window '9' was not found");
+	};
+	const err = await start("ax_tree", { target: "9" }).then(() => assert.fail("no error"), e => e);
+	assert.match(err.message, /^WindowNotFound: window '9' was not found\nOpen windows/);
+	assert.doesNotMatch(err.message, /recycled/);
+	assert.equal(sessions.filter(x => x.closed).length, 0);
 });

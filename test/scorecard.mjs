@@ -404,7 +404,12 @@ const actions = {
 	async uia_stall() {
 		let setup = await closeExtras();
 		let dlg;
+		let why = setup ? "" : "could not close earlier dialogs";
 		if (setup) {
+			// The Home tab shows the Styles group; the ribbon may be on another tab or collapsed.
+			const home = (await obFind(xl.id, { title: "Home", role: "tab", exact: true, limit: 1 }))[0];
+			if (home) await ob.call("element_press", { ref: home.ref });
+			await sleep(400);
 			const cf = (await obFind(xl.id, { title: "Conditional Formatting", role: "menuitem", limit: 1 }))[0];
 			if (cf) await ob.call("element_press", { ref: cf.ref });
 			await sleep(400);
@@ -412,9 +417,10 @@ const actions = {
 			if (nr) await ob.call("element_press", { ref: nr.ref });
 			dlg = await waitWindow(w => /New Formatting Rule/.test(w.title), 4000);
 			setup = !!dlg;
+			if (!setup) why = !cf ? `no Conditional Formatting menu item (Home tab ${home ? "pressed" : "not found"})` : !nr ? "no New Rule... item" : "no dialog after New Rule...";
 		}
 		if (!setup) {
-			record("uia_stall", 40_000, { setup: false, note: "could not open New Formatting Rule" });
+			record("uia_stall", 40_000, { setup: false, note: "could not open New Formatting Rule: " + why });
 			return closeExtras();
 		}
 		const stalled = ut.call("ax_tree", { target: dlg.id }, 130_000);

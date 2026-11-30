@@ -184,3 +184,31 @@ The scratch cover is a WinForms form with `TopMost` set before `ShowDialog`. Aft
 - **Gate:** at or above 98.5 (the round 5 low of 99.2, minus the ±0.7 noise band). All three runs pass.
 - **I:** `type_text_tab` 15/15 over three full runs (round 5: 14/15), plus the stress results above.
 - **J:** 15 of 15 runs valid over three full runs (round 5: 0 of 15).
+
+## Round 7 (2026-11-30, addon 19.2.1 → 19.3.0)
+
+### K: harness fix, `uia_stall` setup
+
+`uia_stall` was invalid in both runs with the old harness: Excel's ribbon was not on the Home tab, so "Conditional Formatting" was not found and #3 went unmeasured. The setup now presses the Home tab first, and an invalid run names the failed step. `test/live-issue-7-9.mjs` had the same fault before its #9 check.
+
+### A/B: same harness and observer, only the server and addon change
+
+| Run | Server | Addon | Score | `uia_stall` | `uia_stall` p95 (ms) |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| `615fffc-base` (old harness) | `615fffc` | 19.2.1 | 97.6 | invalid | – |
+| `615fffc-base2` (old harness) | `615fffc` | 19.2.1 | 98.7 | invalid | – |
+| `615fffc-base3` | `615fffc` | 19.2.1 | 100 | 2/2 | 1996 |
+| `cand-r1` | branch | 19.3.0 | 100 | 2/2 | 1670 |
+| `cand-r2` | branch | 19.3.0 | 100 | 2/2 | 1767 |
+
+- **Gate:** at or above 98.5. Both 19.3.0 runs pass with all 17 actions at 5/5 (2/2 for `uia_stall`).
+- The two old-harness runs lost points to `ax_find` speed (p95 up to 14 s) and one foreground-lock refusal in `aliases`. The server code is the same as `615fffc-base3`, so this is machine noise.
+- `uia_stall` p95 is about 2 s on both versions; round 4 measured 33.8 s. The New Formatting Rule dialog no longer stalls `ax_tree` on this machine, on 19.2.1 as well, so the #3 server mitigation is not exercised by this run.
+
+### Checks outside the scorecard
+
+| Check | 19.2.1 | 19.3.0 |
+| :--- | :--- | :--- |
+| Desktop target (real pointer): click a button, drag a slider, wheel it, on a scratch WinForms window | 4/4 | 4/4, same values |
+| `test/live-hold.mjs` | – | 6/6 |
+| `test/live-issue-7-9.mjs` (#7 drag hint, #9 sibling list) | crash before the Home-tab fix | pass |

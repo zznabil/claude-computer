@@ -12,7 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { dataDir, SETTINGS } from "./config.mjs";
 
-export const NATIVE_VERSION = "19.2.1";
+export const NATIVE_VERSION = "19.3.0";
 export const LEAF = `@oh-my-pi/pi-natives-${process.platform}-${process.arch}`;
 const SUPPORTED = new Set(["win32-x64", "win32-arm64", "darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64"]);
 
