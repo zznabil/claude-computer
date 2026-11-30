@@ -104,3 +104,27 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 | H covered click does not discriminate | scorecard (this round) | documented, report only | occlusion error not reproducible: 5 cover setups x 2 builds (docs/scorecard.md) |
 | Gate | `79f7854` | PASS | 99.9 / 99.2 / 100 vs rescored round 4 HEAD 95.5 / 96.3 |
 | New: Tab drops the next character | `79f7854` | open | `type_text_tab` 1/15: G read `"rice…"`; candidate for round 6 |
+
+
+## Turn 1: PR #15 Review & Live Dogfood (reviewer/dogfooder: agy, branch: `fix/foreground-retry`)
+
+### PR #15 Verdict: **APPROVE** (`be2eec5`)
+- **Correctness & safety:** `sendActivating` only retries when `ACTIVATE_REFUSED` matches both `refused to activate the exact target window` and `no input was sent` on the same line, so any error where input may have been sent is never retried. Backoff is `[250, 750]` ms (2 retries, 3 attempts total) with `checkEscape(s)` after each sleep.
+- **Tests:** `npm test` passes **55/55** (5.6 s). New tests cover fallback takeover (2 refusals -> 4 calls), explicit `takeover: true` (1 refusal -> "once"), cap at 2 retries (4 calls -> `refused it 3 times in a row`), and non-retry on `input may have been sent` (1 call).
+- **Non-blocking nit:** `server/tools.mjs:337` checks `/refused to activate the exact target window/.test(m)` instead of `ACTIVATE_REFUSED.test(m)`, so a hypothetical refusal without `no input was sent` would still say `3 times in a row`.
+- **Scorecard:** Not run here (this session has no foreground window); coordinator should run `node test/scorecard.mjs` if a fresh run is needed.
+
+### Live Dogfood (`test/live-dogfood-turn1.mjs`)
+1. **WinForms form (PowerShell):** **PASS** — filled Full Name + Email (`element_set_value` 2–3 ms), toggled Accept Terms (`element_press` 4 ms), clicked Submit Form (`element_press` 70 ms). Independently verified `state.json` (`{"email":"ada@example.com","accepted":true,"name":"Ada Lovelace"}`) and AX read (`Saved: Ada Lovelace`).
+2. **Notepad on new temp file:** **PARTIAL (edit PASS, save blocked by headless session)** — `element_set_value` wrote 2 lines in 3 ms in background. Saving via `element_press("File")` failed with `BackgroundUnavailable` (`can take foreground during UI Automation actions; use coordinate input instead`), `element_click("File")` failed with `cannot save the pointer position`, `raise_window` failed with `foreground lock` (504 ms), and `press_keys("ctrl+s")` failed with `cannot save the current foreground window`.
+3. **Calculator:** **PASS** — launched via `open_application` (1101 ms after 775 ms `list_applications`), pressed `Clear`, `1`, `2`, `3`, `Add`, `4`, `5`, `6`, `Equals` via `element_press` (5–10 ms each), independently verified `Result 579` via `ax_find`.
+
+### Ranked Friction Findings (by agent effort saved)
+
+| Rank | Tool call | Expected | Observed | Proposed fix | Check |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `list_applications({})` | Filterable list so finding one app does not flood context | Returned **102,448 chars** (~25k tokens) in 775 ms with no filter option | Add optional `name` (case-insensitive substring) and `running` (boolean) filters to `list_applications` | Unit test: `list_applications({ name: "calc" })` returns only matches; live call returns <1 KB |
+| 2 | `open_application({ id: "calc.exe" })` | Error names MCP tool `list_applications` | 796 ms -> `InvalidTarget: application "calc.exe" was not found; use apps.list() or an existing native application path` | Rewrite `apps.list()` to `list_applications` in error tidying | Unit test: mocked `InvalidTarget` with `apps.list()` is rewritten to `list_applications` |
+| 3 | `list_windows({ title: "...", waitMs: 8000 })` | Validation error lists valid option names | `InvalidArguments: unknown option "waitMs"; nothing was sent` | Include valid parameter names in `unknown option` error (e.g. `valid options: app, title, wait`) | Unit test: unknown option on `list_windows` matches `/valid options:.*wait/` |
+| 4 | `press_keys({ target, keys: "ctrl+s" })` on Win11 Notepad (no foreground) | Actionable hint without a dead-end loop | Hint suggests `element_press`, which also fails on Notepad with `BackgroundUnavailable` | When `why` mentions `XAML`, do not suggest `element_press` as a background fallback | Unit test: XAML `press_keys` fallback failure omits `element_press` from hint |
+| 5 | `server/tools.mjs:337` (PR #15 nit) | `"3 times in a row"` only when retries ran | Regex omits `no input was sent` guard | Use `ACTIVATE_REFUSED.test(m)` on line 337 | Unit test: `refused to activate ...; input may have been sent` does not say `3 times in a row` |
