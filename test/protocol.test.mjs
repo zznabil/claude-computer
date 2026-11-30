@@ -212,7 +212,8 @@ test("npm install is killed at its timeout", async () => {
 	} finally {
 		s.close();
 		await new Promise(r => setTimeout(r, 500));
-		rmSync(data, { recursive: true, force: true });
+		// taskkill of the npm tree can release the folder late on Windows (EBUSY): retry.
+		rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 	}
 });
 
