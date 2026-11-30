@@ -47,3 +47,14 @@ Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0
 **Server mitigation**: the error names the background routes that still work (`element_click` plus `type_text`, AX actions).
 
 **Native fix**: allow takeover without a window to hand focus back to, and report that focus was not handed back.
+
+## WinForms TreeView items have no names (2026-11-30, dogfood turn 8)
+
+**Repro:** a .NET Framework WinForms `TreeView` (class `SysTreeView32`) with nodes `Workspace > src > index.mjs, tools.mjs`, all expanded.
+- `ax_tree` (also with `all: true`) lists the items as role `tree`, `nativeRole: "Tree"`, with no title; `ax_find {title: "tools.mjs"}` and `{role: "treeitem"}` return `[]`. The items do support press, expand, collapse and select.
+- The .NET UI Automation client (`UIAutomationClient`, raw view) sees only a `Pane` with no children for the same control.
+- **Effect:** an agent cannot find a tree item by name. Workarounds: `element_press` / `select` on the unnamed items in order, or keyboard navigation in the tree.
+
+## element_press on a WinForms tab takes about 4 s without a foreground window
+
+agy's session (no foreground window) measured 4010 ms for `element_press` on a `TabItem`. In a session with a foreground window, the same press takes 12 to 54 ms, and `action: "select"` 12 ms. Not reproduced outside a session without a foreground window.

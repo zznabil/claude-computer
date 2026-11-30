@@ -640,6 +640,10 @@ test("turn 6 a value miss outside a spreadsheet grid walks the tree once, not tw
 	calls = 0;
 	await run("ax_find", { target: "2", title: "NoSuchTitle" });
 	assert.equal(calls, 1);
+	impl.listWindows = async () => [{ id: "3", pid: 7, app: "Google Chrome", title: "Budget - Google Sheets - Google Chrome" }];
+	calls = 0;
+	await run("ax_find", { target: "3", value: "NoSuchValue" });
+	assert.equal(calls, 2);
 });
 
 // ---------- K: an unknown window id names the open windows ----------

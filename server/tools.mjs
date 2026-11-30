@@ -486,7 +486,7 @@ function rankFound(a, nodes) {
 }
 
 /** Apps whose spreadsheet grids can briefly report no value right after a write. */
-const GRID_APPS = /excel|xlmain|libreoffice calc|soffice|scalc|spreadsheet/i;
+const GRID_APPS = /excel|xlmain|libreoffice calc|soffice|scalc|spreadsheet|google sheets/i;
 /** True when the target is a spreadsheet grid window, or when that cannot be told (keep the retry then). */
 async function isGridWindow(ctx, target) {
 	if (isScreen(target)) return true;
