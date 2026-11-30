@@ -275,6 +275,26 @@ const openedReply = (method, front, why) => [
 	),
 ];
 
+/** Windows' foreground lock can refuse a takeover activation for a moment (recent user input, another app's focus request). Nothing was sent then. */
+const ACTIVATE_REFUSED = /refused to activate the exact target window[^\n]*no input was sent/;
+/** Pauses before each retry of a refused activation; two retries. */
+const ACTIVATE_RETRY_MS = [250, 750];
+
+/** send() in takeover, retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
+async function sendActivating(s, send, opts, notes) {
+	for (let i = 0; ; i++) {
+		try {
+			const result = await send(opts);
+			if (i) notes.push(`Windows refused to bring the window forward ${i === 1 ? "once" : `${i} times`}; the retry worked`);
+			return result;
+		} catch (error) {
+			if (i >= ACTIVATE_RETRY_MS.length || !ACTIVATE_REFUSED.test(error?.message ?? String(error))) throw error;
+			await sleep(ACTIVATE_RETRY_MS[i]);
+			checkEscape(s);
+		}
+	}
+}
+
 /**
  * Send one input call: background first; on BackgroundUnavailable (raised only
  * before anything was sent) rerun once in takeover under "fallback".
@@ -290,7 +310,7 @@ async function input(ctx, s, method, target, opts, send) {
 	const watch = target !== "element" && !screen ? await windowWatch(ctx, target) : undefined;
 	let result;
 	try {
-		result = await send(opts);
+		result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
 	} catch (error) {
 		const msg = error?.message ?? String(error);
 		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
@@ -305,7 +325,7 @@ async function input(ctx, s, method, target, opts, send) {
 		if (!s.capabilities.takeover) throw new Error(`${msg}; this backend has no takeover, so no takeover happened`);
 		const why = msg.slice(BG.length).replace(/(?:;|,? so) (?:nothing|no input) was sent$/, "");
 		try {
-			result = await send({ ...opts, takeover: true, returnFocus: true });
+			result = await sendActivating(s, send, { ...opts, takeover: true, returnFocus: true }, notes);
 		} catch (rerun) {
 			const m = rerun?.message ?? String(rerun);
 			const front = await openedByTakeover(ctx, target, m);
@@ -315,7 +335,7 @@ async function input(ctx, s, method, target, opts, send) {
 					? " No window is in the foreground to hand focus back to. Click the field with element_click and send the text with type_text to its window (both can run in the background), or ask the user."
 					: " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
 				: /refused to activate the exact target window/.test(m)
-					? " Windows' foreground lock refused this time (it is intermittent). Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once."
+					? ` Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row. Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once.`
 					: "";
 			throw new Error(`${m} (${method} fell back to takeover because ${why}, and the takeover failed.${hint})`);
 		}

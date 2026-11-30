@@ -212,3 +212,21 @@ The scratch cover is a WinForms form with `TopMost` set before `ShowDialog`. Aft
 | Desktop target (real pointer): click a button, drag a slider, wheel it, on a scratch WinForms window | 4/4 | 4/4, same values |
 | `test/live-hold.mjs` | – | 6/6 |
 | `test/live-issue-7-9.mjs` (#7 drag hint, #9 sibling list) | crash before the Home-tab fix | pass |
+
+## Round 8 (2026-11-30, server `f0800ef` and `fix/foreground-retry`)
+
+Scorecard dogfood on this machine with addon 19.3.0; the round 7 A/B ran on another PC.
+
+| Run | Label | Score | Note |
+| :--- | :--- | ---: | :--- |
+| main, run A | `f0800ef-dogfood-a` | 96.9 | `press_keys_dialog` 1/5: "Windows refused to activate the exact target window; no input was sent" |
+| main, run B | `f0800ef-dogfood-b` | 99.9 | all 5/5 |
+| main, #6 fix removed | `f0800ef-dogfood-calib-tab-broken` | 95.9 | `type_text_tab` 0/5 |
+| main, 2 actions alone | `f0800ef-dogfood-pk` | 100 | `press_keys_dialog` 10/10 |
+| retry, run A | `fg-retry-a` | 99.9 | all 5/5 |
+| retry, run B | `fg-retry-b` | 99.9 | all 5/5 |
+| retry, #6 fix removed | `fg-retry-calib-tab-broken` | 95.9 | `type_text_tab` 0/5 |
+
+- **Finding:** Windows' foreground lock refused a takeover activation 4 times in a row in one run, which spread two unchanged runs by 3.0 points, close to the 4.0-point calibration gap.
+- **Fix:** the server retries a refused activation twice (250 ms, 750 ms) when nothing was sent. The two retry runs met no refusal, so the unit tests cover the retry path; the noise band of those runs is 0.0.
+- **Calibration:** the broken build scores 4.0 below the retry build, outside the noise band.

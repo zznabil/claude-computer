@@ -12,6 +12,7 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 - A `WindowNotFound` error lists the open windows by app (focused app first), so the next call needs no `list_windows`. On a locked screen it says the list may be incomplete.
 
 ### Fixed
+- A takeover that Windows' foreground lock refuses ("refused to activate the exact target window; no input was sent") is retried twice, after 250 ms and 750 ms, and the reply says so. Before, the first refusal failed the call and the agent had to retry. Other takeover errors, and any error that may have sent input, are not retried.
 - A native error with no error code outside UI Automation (for example window enumeration on a locked screen) no longer claims that a control refused the action. On a locked session it says to unlock or reconnect, then retry.
 
 ## [0.3.3] - 2026-11-30
