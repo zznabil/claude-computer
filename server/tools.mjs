@@ -329,6 +329,12 @@ async function input(ctx, s, method, target, opts, send) {
 		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
 			const front = await openedByTakeover(ctx, target, msg);
 			if (front) return openedReply(method, front);
+			if (/^InvalidCoordinateFrame/.test(msg) && !isScreen(target) && target !== "element") {
+				// No capture of an unknown window: say the window is missing, not that a screenshot is.
+				const list = await snapshotWindows(await getProbe(ctx)).catch(() => undefined);
+				if (list?.length && !list.some(w => String(w.id) === String(target)))
+					throw new Error(`WindowNotFound: window ${target} is not in list_windows; nothing was sent`);
+			}
 			if (/^InvalidCoordinateFrame/.test(msg))
 				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
 			if (opts.takeover === true && ACTIVATE_REFUSED.test(msg)) {

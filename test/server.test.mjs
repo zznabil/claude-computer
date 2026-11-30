@@ -233,6 +233,18 @@ test("#8 ax_find exact: true returns only whole-label matches, case-insensitive"
 	assert.equal(JSON.parse(await run("ax_find", { target: "1", role: "listitem" })).length, 4);
 });
 
+// ---------- turn 4 ----------
+test("a click on an unknown window with no capture says the window is missing, not that a screenshot is", async () => {
+	impl.listWindows = async () => [{ id: "1", pid: 5, app: "App", title: "Doc", focused: true }];
+	impl.click = async () => {
+		throw new Error("InvalidCoordinateFrame: no capture of '999999' yet — take a screenshot of this target first");
+	};
+	const err = await start("click", { target: "999999", x: 1, y: 1 }).then(() => undefined, e => e.message);
+	assert.match(err, /^WindowNotFound: window 999999 is not in list_windows; nothing was sent\nOpen windows/);
+	const known = await start("click", { target: "1", x: 1, y: 1 }).then(() => undefined, e => e.message);
+	assert.match(known, /^InvalidCoordinateFrame: .*pass frame: "window"/);
+});
+
 // ---------- turn 2 dogfood findings ----------
 test("list_applications caps an unfiltered list and says how to narrow it; a small list is unchanged", async () => {
 	const apps = Array.from({ length: 120 }, (_, i) => ({ id: `app${i}`, name: `App ${i}` }));

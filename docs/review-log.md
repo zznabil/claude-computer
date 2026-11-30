@@ -149,3 +149,14 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 - **Fix 1 (unlisted foreground holder):** `foregroundHolderNote(ctx)` always reports what holds the foreground after retries fail: `Foreground is currently held by id ...` when `list_windows` has a focused window, or `The foreground window is not an app window list_windows shows (a system picker or dialog, or the secure desktop); ask the user to close it, then retry.` when none is listed (e.g. Windows `OpenWith` picker).
 - **Fix 2 (`raise_window` retry + holder):** `raise_window` now retries twice (`[250, 750]` ms) on `RAISE_REFUSED` (`/refused to raise window[^\n]*foreground lock/`), notes successful retries in the reply, and includes `foregroundHolderNote(ctx)` when all 3 attempts fail.
 - **Tests:** Added unit tests for unlisted foreground holder and `raise_window` retry (2 refusals -> pass) + 3 refusals -> holder named (`npm test` 63/63 pass). Live repro needs a foreground session (coordinator to rerun).
+
+## Turn 3 review (reviewer: Claude, implementer: agy)
+
+| Check | Result |
+| :--- | :--- |
+| `885b11f` live: refusal with a Windows OpenWith picker in front | blocked: no holder named (the picker is not in `list_windows`); `raise_window` not retried |
+| `bb17a13` repair, live: explicit takeover, fallback, `raise_window` | each says the foreground window is not an app window `list_windows` shows and to ask the user to close it; 3 attempts in about 2.6 s |
+| `npm test` | 63/63; both new tests fail on `885b11f` |
+| Scorecard `turn3-bb17a13` | 99.9, all actions 5/5 |
+
+**Turn 3 verdict: YES** on `bb17a13`.
