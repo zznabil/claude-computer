@@ -128,3 +128,19 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 | 3 | `list_windows({ title: "...", waitMs: 8000 })` | Validation error lists valid option names | `InvalidArguments: unknown option "waitMs"; nothing was sent` | Include valid parameter names in `unknown option` error (e.g. `valid options: app, title, wait`) | Unit test: unknown option on `list_windows` matches `/valid options:.*wait/` |
 | 4 | `press_keys({ target, keys: "ctrl+s" })` on Win11 Notepad (no foreground) | Actionable hint without a dead-end loop | Hint suggests `element_press`, which also fails on Notepad with `BackgroundUnavailable` | When `why` mentions `XAML`, do not suggest `element_press` as a background fallback | Unit test: XAML `press_keys` fallback failure omits `element_press` from hint |
 | 5 | `server/tools.mjs:337` (PR #15 nit) | `"3 times in a row"` only when retries ran | Regex omits `no input was sent` guard | Use `ACTIVATE_REFUSED.test(m)` on line 337 | Unit test: `refused to activate ...; input may have been sent` does not say `3 times in a row` |
+
+## Turn 2 Review & Turn 3 Implementation (reviewer/implementer: agy, branch: `fix/foreground-retry`)
+
+### Turn 2 Verdict: **APPROVE** (`5950b2f`)
+- **Unit tests:** `npm test` passes **60/60** (5 new tests for findings 1–5).
+- **Live verification against branch server:**
+  - 1a. `list_applications({})`: 2 content items, **12,343 chars** (down from 102,448), hint resource: `showing 50 of 402 applications; pass query (a name substring), runningOnly: true or a higher limit to see others`.
+  - 1b. `list_applications({ query: "Calculator" })`: **1 content item** (unchanged pure JSON text item), 599 chars, 3 entries.
+  - 2. `open_application({ id: "calc.exe" })`: `InvalidTarget: application "calc.exe" was not found; use list_applications (query filters by name) or an existing native application path`.
+  - 3. `list_windows({ title: "x", waitMs: 1000 })`: `InvalidArguments: unknown option "waitMs" (valid options: app, title, limit, wait); nothing was sent`.
+  - 4. `press_keys({ target, keys: "ctrl+s" })` on Win11 Notepad (no foreground): explains XAML window & menus need foreground, recommends `element_set_value` for text and asking the user for keys/menus (no longer suggests `element_press`).
+
+### Turn 3 Implementation (Item 6)
+- **Item 6:** When a takeover activation is refused after all retries (`ACTIVATE_REFUSED`), `input()` reads the foreground window via the probe session (`foregroundWindow(ctx)` -> `snapshotWindows`) and includes `Foreground is currently held by id <id> "<title>" (<app>, pid <pid>).` in both fallback takeover and explicit `takeover: true` errors.
+- **Unit test:** Added `a refused activation after retries names the window holding the foreground` in `test/server.test.mjs` covering both fallback and explicit `takeover: true` (`npm test` 61/61 pass).
+- **Scorecard:** Coordinator to run `node test/scorecard.mjs` in a foreground session.

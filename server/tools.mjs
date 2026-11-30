@@ -282,6 +282,13 @@ const ACTIVATE_REFUSED = /refused to activate the exact target window[^\n]*no in
 /** Pauses before each retry of a refused activation; two retries. */
 const ACTIVATE_RETRY_MS = [250, 750];
 
+/** The window currently holding foreground focus, or undefined if unreadable / none focused. */
+async function foregroundWindow(ctx) {
+	const probe = await getProbe(ctx).catch(() => undefined);
+	const list = probe && (await snapshotWindows(probe));
+	return list?.find(w => w.focused);
+}
+
 /** send() in takeover, retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
 async function sendActivating(s, send, opts, notes) {
 	for (let i = 0; ; i++) {
@@ -320,6 +327,11 @@ async function input(ctx, s, method, target, opts, send) {
 			if (front) return openedReply(method, front);
 			if (/^InvalidCoordinateFrame/.test(msg))
 				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
+			if (opts.takeover === true && ACTIVATE_REFUSED.test(msg)) {
+				const holder = await foregroundWindow(ctx);
+				const heldBy = holder ? ` Foreground is currently held by ${describeWindow(holder)}.` : "";
+				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy})`);
+			}
 			throw error;
 		}
 		if (TAKEOVER === "refuse")
@@ -332,6 +344,8 @@ async function input(ctx, s, method, target, opts, send) {
 			const m = rerun?.message ?? String(rerun);
 			const front = await openedByTakeover(ctx, target, m);
 			if (front) return openedReply(method, front, why);
+			const holder = ACTIVATE_REFUSED.test(m) ? await foregroundWindow(ctx) : undefined;
+			const heldBy = holder ? ` Foreground is currently held by ${describeWindow(holder)}.` : "";
 			const hint = /cannot save the current foreground window/.test(m)
 				? /XAML hosts/.test(why)
 					? " No window is in the foreground, and this XAML window takes keys only from the foreground; its menus need the foreground too, so element_press on them fails as well. Set text with element_set_value; for keystrokes or menu commands, ask the user."
@@ -339,7 +353,7 @@ async function input(ctx, s, method, target, opts, send) {
 					? " No window is in the foreground to hand focus back to. Click the field with element_click and send the text with type_text to its window (both can run in the background), or ask the user."
 					: " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
 				: ACTIVATE_REFUSED.test(m)
-					? ` Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row. Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once.`
+					? ` Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy} Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once.`
 					: "";
 			throw new Error(`${m} (${method} fell back to takeover because ${why}, and the takeover failed.${hint})`);
 		}

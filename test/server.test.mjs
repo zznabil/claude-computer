@@ -301,6 +301,23 @@ test("a refused activation stops after two retries, and other takeover errors ar
 	assert.equal(called("keyChord").length, 1);
 });
 
+test("a refused activation after retries names the window holding the foreground", async () => {
+	const blocker = { id: "99", title: "Open with", app: "OpenWith", pid: 4321, focused: true };
+	impl.listWindows = async () => [{ id: "1", title: "Sheet", app: "Excel", pid: 10, focused: false }, blocker];
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		throw new Error(REFUSED);
+	};
+	await assert.rejects(
+		start("press_keys", { target: "1", keys: "ctrl+h" }),
+		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+	);
+	await assert.rejects(
+		start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }),
+		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+	);
+});
+
 // ---------- #2: a takeover keystroke that opens a dialog ----------
 test("#2 press_keys succeeds when its takeover rerun opened a window of the target's process", async () => {
 	impl.listWindows = async () => [main, dialog];
