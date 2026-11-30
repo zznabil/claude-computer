@@ -19,7 +19,9 @@ export function tidyNativeError(message) {
 		: ": the native layer gave no error code";
 	const coded = message.replace(/(?:: )?The operation completed successfully\.?/g, why);
 	// The addon names its own JS API; agents call the MCP tool.
-	const tidy = coded.replace(/\buse apps\.list\(\)/g, "use list_applications (query filters by name)");
+	const tidy = coded
+		.replace(/\buse apps\.list\(\)/g, "use list_applications (query filters by name)")
+		.replace(/\bre-run ax\(\)\/find\(\)/g, "read the element again with ax_tree or ax_find");
 	return coded !== message && /\(the screen is locked\)/.test(message)
 		? `${tidy}. The Windows session is locked or on a secure desktop; unlock or reconnect it, then retry.`
 		: tidy;

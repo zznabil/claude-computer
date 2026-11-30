@@ -485,6 +485,8 @@ function rankFound(a, nodes) {
 	return a.limit === undefined ? ranked : ranked.slice(0, a.limit);
 }
 
+/** A whole-window ax_find slower than this suggests within. */
+const SLOW_FIND_MS = Number(process.env.COMPUTER_SLOW_FIND_MS ?? 1000);
 /** Most nodes subtreeQuery reads before it stops, so a huge container cannot run past the call deadline. */
 const SUBTREE_MAX = 3000;
 const has = (field, text) => text === undefined || String(field ?? "").toLowerCase().includes(String(text).toLowerCase());
@@ -655,6 +657,7 @@ const TOOLS = [
 			const s = await getSession(ctx);
 			const q = findQuery(a);
 			const query = () => (a.within === undefined ? s.axQuery(a.target, q) : subtreeQuery(s, a.within, q));
+			const t0 = Date.now();
 			let found = await query();
 			// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
 			// Only spreadsheet grids do this; elsewhere the retry doubles the cost of every value miss (a second full tree walk).
@@ -664,13 +667,14 @@ const TOOLS = [
 			}
 			const nodes = rankFound(a, found);
 			noteRefs(a.target, nodes.map(n => n.ref));
+			const ms = Date.now() - t0;
 			const others = nodes.length || isScreen(a.target) ? [] : await siblingWindows(ctx, a.target);
-			if (!others.length) return [json(nodes)];
-			// The text stays pure JSON (clients parse it); the hint is a separate, non-text item.
-			return [
-				json(nodes),
-				hint(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`),
-			];
+			// The text stays pure JSON (clients parse it); hints are separate, non-text items.
+			const hints = [];
+			if (others.length) hints.push(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`);
+			if (a.within === undefined && !isScreen(a.target) && ms > SLOW_FIND_MS)
+				hints.push(`This search read the whole window (${ms} ms). Pass within: <ref of a container from ax_tree or ax_find> to search one part of it, often 10x faster.`);
+			return [json(nodes), ...hints.map(hint)];
 		},
 	),
 	tool(

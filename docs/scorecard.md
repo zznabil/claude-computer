@@ -43,6 +43,7 @@ Score = 60 × mean correctness + 25 × mean reliability + 15 × mean speed, over
 | `drag_background` | #7 | fill-handle drag fills to "Apr", or the reply says to rerun with `takeover: true` | 2000 |
 | `drag_takeover` | #7 | the same drag with `takeover: true` fills to "Apr" | 2000 |
 | `aliases` | #10 | `raise_window({target})` and `target: "window:<id>"` are accepted | 5000 |
+| `ax_find_within` | turn 10 | `within: <group ref>` finds the checkbox "Pick i" in a 6-checkbox group of a 200-button scratch window, at the observer's bounds | 500 |
 | `uia_stall` | #3 | `ax_tree` on New Formatting Rule: `list_windows` during the stall answers within 1 s, and `ax_find` works again after the dialog closes | 40000 |
 
 ## Run it
@@ -239,3 +240,9 @@ Scorecard dogfood on this machine with addon 19.3.0; the round 7 A/B ran on anot
 | turn 2 | `turn2` | 99.9 | after the picker was closed; all actions 5/5 |
 
 - **New finding:** an activation refusal does not name the window that holds the foreground. The agent cannot tell a passing lock from a window that blocks every takeover until it closes.
+
+## Turn 11 (2026-12-01, dogfood loop, implementer: Claude; agy's review owed, its quota ran out)
+
+- **New scored action `ax_find_within`** (budget 500 ms). Results from before turn 11 have no such action; compare them only with `--only` runs of the same actions.
+- **Calibration:** the build before `within` (`b260095`) scores the action 0/3 (`calib-prewithin.json`); turn 11 scores 5/5, p50 24 ms.
+- **Full run `turn11`:** 99.9, every action 5/5.

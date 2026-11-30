@@ -293,6 +293,7 @@ test("tidyNativeError names the list_applications tool instead of the addon's ap
 	const t = tidyNativeError('InvalidTarget: application "x.exe" was not found; use apps.list() or an existing native application path');
 	assert.equal(t, 'InvalidTarget: application "x.exe" was not found; use list_applications (query filters by name) or an existing native application path');
 	assert.doesNotMatch(tidyNativeError("WindowNotFound: x (the screen is locked); use apps.list()"), /session is locked/);
+	assert.equal(tidyNativeError("StaleRef: e999 expired; re-run ax()/find()"), "StaleRef: e999 expired; read the element again with ax_tree or ax_find");
 });
 
 test("tidyNativeError replaces the OS text of error code 0 and leaves other errors alone", async () => {

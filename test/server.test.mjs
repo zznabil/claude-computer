@@ -5,6 +5,7 @@ import { describeWindowMiss } from "../server/windows.mjs";
 
 process.env.COMPUTER_CALL_TIMEOUT_MS = "2000";
 process.env.COMPUTER_AX_TIMEOUT_MS = "150";
+process.env.COMPUTER_SLOW_FIND_MS = "60";
 process.env.COMPUTER_TAKEOVER = "fallback";
 const { callTool, cancelRequest, shutdown, useNative } = await import("../server/tools.mjs");
 
@@ -664,6 +665,18 @@ test("turn 10 ax_find within a container walks only that subtree and matches lik
 	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", within: "e5", role: "edit", title: "Name", exact: true })).map(n => n.ref), ["e8"]);
 	assert.equal(await run("ax_find", { target: "1", within: "e5", title: "Missing" }), "[]");
 	assert.deepEqual(called("axChildren").map(c => c[1]).slice(0, 2), ["e5", "e7"]);
+});
+
+test("turn 11 a slow whole-window ax_find suggests within; a fast one or a within search does not", async () => {
+	impl.listWindows = async () => [{ id: "1", pid: 5, app: "App", title: "Doc" }];
+	impl.axQuery = async () => (await sleep(90), [{ ref: "e1", role: "button", title: "OK" }]);
+	const slow = await start("ax_find", { target: "1", title: "OK" });
+	assert.equal(JSON.parse(slow.content[0].text)[0].ref, "e1");
+	assert.match(slow.content[1].resource.text, /read the whole window \(\d+ ms\)\. Pass within/);
+	impl.axQuery = async () => [{ ref: "e1", role: "button", title: "OK" }];
+	assert.equal((await start("ax_find", { target: "1", title: "OK" })).content.length, 1);
+	impl.axChildren = async () => (await sleep(90), [{ ref: "e2", role: "button", title: "OK", childCount: 0 }]);
+	assert.equal((await start("ax_find", { target: "1", within: "e9", title: "OK" })).content.length, 1);
 });
 
 // ---------- K: an unknown window id names the open windows ----------
