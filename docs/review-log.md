@@ -233,3 +233,14 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
   - `Advanced` `action=(default)`: **4005 ms**
 - **Root cause:** `watchAction` in `server/tools.mjs` breaks immediately when `done` resolves; the exact 4000 ms wait is inside native `s.axPerform` (UIA `SelectionItemPattern.Select` in a session with no foreground window), not in the server layer.
 - **Server fix:** Removed the redundant `"Verify with a fresh read."` line when `element_press` already returns the `RECYCLED` notice (`"The native session was recycled: earlier element refs and screenshot frames are gone, so re-read before acting."`). Extended the `#4 element_press` modal unit test in `test/server.test.mjs` (`npm test` 65/65 pass).
+
+## Turn 9 review (reviewer: Claude, implementer: agy)
+
+| Check | Result |
+| :--- | :--- |
+| `cb90ba2` diff | `element_press` drops "Verify with a fresh read." when the reply already says the session was recycled |
+| `npm test` | 65/65; the new assertion fails on `b5b6241` |
+| Scorecard `turn9-cb90ba2` | score 99.9 |
+| Tab press finding | 4 s is inside native `axPerform` in a session without a foreground window; recorded in `docs/upstream-notes.md` |
+
+**Turn 9 verdict: YES** on `cb90ba2`.

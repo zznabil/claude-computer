@@ -57,4 +57,4 @@ Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0
 
 ## element_press on a WinForms tab takes about 4 s without a foreground window
 
-agy's session (no foreground window) measured 4010 ms for `element_press` on a `TabItem`. In a session with a foreground window, the same press takes 12 to 54 ms, and `action: "select"` 12 ms. Not reproduced outside a session without a foreground window.
+agy's session (no foreground window) measured 4010 ms for `element_press` on a `TabItem`. In a session with a foreground window, the same press takes 12 to 54 ms, and `action: "select"` 12 ms. Not reproduced outside a session without a foreground window. agy's turn 9 timing in that session: default, `select` and `press` each took 4002 to 4013 ms, all inside native `axPerform`, not in the server's action watch. The native addon appears to wait 4 s for a foreground change that cannot happen there.
