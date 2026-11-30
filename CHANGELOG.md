@@ -16,7 +16,7 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 ### Fixed
 - `open_application` errors name the `list_applications` tool instead of the addon's `apps.list()`.
 - A keystroke to a XAML window (Windows 11 Notepad) in a session with no foreground window no longer suggests `element_press`, which fails there too; it says to use `element_set_value` for text and ask the user for keys or menus.
-- A takeover that Windows' foreground lock refuses ("refused to activate the exact target window; no input was sent") is retried twice, after 250 ms and 750 ms, and the reply says so. Before, the first refusal failed the call and the agent had to retry. If all retries are refused, the error names the window currently holding the foreground (id, title, app, pid). Other takeover errors, and any error that may have sent input, are not retried.
+- A takeover or `raise_window` that Windows' foreground lock refuses ("refused to activate the exact target window; no input was sent" or "refused to raise window ... (foreground lock)") is retried twice, after 250 ms and 750 ms, and the reply says so. Before, the first refusal failed the call and the agent had to retry. If all retries are refused, the error names the window currently holding the foreground (id, title, app, pid), or notes when the foreground is an unlisted system picker/dialog or secure desktop. Other takeover errors, and any error that may have sent input, are not retried.
 - A native error with no error code outside UI Automation (for example window enumeration on a locked screen) no longer claims that a control refused the action. On a locked session it says to unlock or reconnect, then retry.
 
 ## [0.3.3] - 2026-11-30

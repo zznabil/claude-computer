@@ -279,25 +279,29 @@ const openedReply = (method, front, why) => [
 
 /** Windows' foreground lock can refuse a takeover activation for a moment (recent user input, another app's focus request). Nothing was sent then. */
 const ACTIVATE_REFUSED = /refused to activate the exact target window[^\n]*no input was sent/;
+/** Windows' foreground lock can also refuse raise_window; raise_window sends no input. */
+const RAISE_REFUSED = /refused to raise window[^\n]*foreground lock/;
 /** Pauses before each retry of a refused activation; two retries. */
 const ACTIVATE_RETRY_MS = [250, 750];
 
-/** The window currently holding foreground focus, or undefined if unreadable / none focused. */
-async function foregroundWindow(ctx) {
+/** Describes what holds the foreground when Windows' foreground lock refused activation. */
+async function foregroundHolderNote(ctx) {
 	const probe = await getProbe(ctx).catch(() => undefined);
 	const list = probe && (await snapshotWindows(probe));
-	return list?.find(w => w.focused);
+	const holder = list?.find(w => w.focused);
+	if (holder) return ` Foreground is currently held by ${describeWindow(holder)}.`;
+	return " The foreground window is not an app window list_windows shows (a system picker or dialog, or the secure desktop); ask the user to close it, then retry.";
 }
 
-/** send() in takeover, retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
-async function sendActivating(s, send, opts, notes) {
+/** send() in takeover (or raise_window), retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
+async function sendActivating(s, send, opts, notes, pattern = ACTIVATE_REFUSED) {
 	for (let i = 0; ; i++) {
 		try {
 			const result = await send(opts);
 			if (i) notes.push(`Windows refused to bring the window forward ${i === 1 ? "once" : `${i} times`}; the retry worked`);
 			return result;
 		} catch (error) {
-			if (i >= ACTIVATE_RETRY_MS.length || !ACTIVATE_REFUSED.test(error?.message ?? String(error))) throw error;
+			if (i >= ACTIVATE_RETRY_MS.length || !pattern.test(error?.message ?? String(error))) throw error;
 			await sleep(ACTIVATE_RETRY_MS[i]);
 			checkEscape(s);
 		}
@@ -328,8 +332,7 @@ async function input(ctx, s, method, target, opts, send) {
 			if (/^InvalidCoordinateFrame/.test(msg))
 				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
 			if (opts.takeover === true && ACTIVATE_REFUSED.test(msg)) {
-				const holder = await foregroundWindow(ctx);
-				const heldBy = holder ? ` Foreground is currently held by ${describeWindow(holder)}.` : "";
+				const heldBy = await foregroundHolderNote(ctx);
 				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy})`);
 			}
 			throw error;
@@ -344,8 +347,7 @@ async function input(ctx, s, method, target, opts, send) {
 			const m = rerun?.message ?? String(rerun);
 			const front = await openedByTakeover(ctx, target, m);
 			if (front) return openedReply(method, front, why);
-			const holder = ACTIVATE_REFUSED.test(m) ? await foregroundWindow(ctx) : undefined;
-			const heldBy = holder ? ` Foreground is currently held by ${describeWindow(holder)}.` : "";
+			const heldBy = ACTIVATE_REFUSED.test(m) ? await foregroundHolderNote(ctx) : "";
 			const hint = /cannot save the current foreground window/.test(m)
 				? /XAML hosts/.test(why)
 					? " No window is in the foreground, and this XAML window takes keys only from the foreground; its menus need the foreground too, so element_press on them fails as well. Set text with element_set_value; for keystrokes or menu commands, ask the user."
@@ -982,8 +984,18 @@ const TOOLS = [
 			checkEscape(s);
 			if (a.id === undefined) throw new Error('InvalidArguments: missing required "id" (or its alias "target"); nothing was sent');
 			if (TAKEOVER === "refuse") refuse("raise_window", "bring the window forward and take the user's keyboard");
-			await s.raiseWindow(a.id);
-			return [text(`raised ${a.id}`)];
+			const notes = [];
+			try {
+				await sendActivating(s, () => s.raiseWindow(a.id), undefined, notes, RAISE_REFUSED);
+			} catch (error) {
+				const msg = error?.message ?? String(error);
+				if (RAISE_REFUSED.test(msg)) {
+					const heldBy = await foregroundHolderNote(ctx);
+					throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy})`);
+				}
+				throw error;
+			}
+			return [text([`raised ${a.id}`, ...notes].join("\n"))];
 		},
 	),
 	tool(

@@ -144,3 +144,8 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 - **Item 6:** When a takeover activation is refused after all retries (`ACTIVATE_REFUSED`), `input()` reads the foreground window via the probe session (`foregroundWindow(ctx)` -> `snapshotWindows`) and includes `Foreground is currently held by id <id> "<title>" (<app>, pid <pid>).` in both fallback takeover and explicit `takeover: true` errors.
 - **Unit test:** Added `a refused activation after retries names the window holding the foreground` in `test/server.test.mjs` covering both fallback and explicit `takeover: true` (`npm test` 61/61 pass).
 - **Scorecard:** Coordinator to run `node test/scorecard.mjs` in a foreground session.
+
+### Turn 3 Repair (unlisted foreground holder + `raise_window` retry)
+- **Fix 1 (unlisted foreground holder):** `foregroundHolderNote(ctx)` always reports what holds the foreground after retries fail: `Foreground is currently held by id ...` when `list_windows` has a focused window, or `The foreground window is not an app window list_windows shows (a system picker or dialog, or the secure desktop); ask the user to close it, then retry.` when none is listed (e.g. Windows `OpenWith` picker).
+- **Fix 2 (`raise_window` retry + holder):** `raise_window` now retries twice (`[250, 750]` ms) on `RAISE_REFUSED` (`/refused to raise window[^\n]*foreground lock/`), notes successful retries in the reply, and includes `foregroundHolderNote(ctx)` when all 3 attempts fail.
+- **Tests:** Added unit tests for unlisted foreground holder and `raise_window` retry (2 refusals -> pass) + 3 refusals -> holder named (`npm test` 63/63 pass). Live repro needs a foreground session (coordinator to rerun).

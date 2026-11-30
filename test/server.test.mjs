@@ -318,6 +318,39 @@ test("a refused activation after retries names the window holding the foreground
 	);
 });
 
+test("a refused activation with no focused app window explains the unlisted foreground holder", async () => {
+	impl.listWindows = async () => [{ id: "1", title: "Sheet", app: "Excel", pid: 10, focused: false }];
+	impl.keyChord = async () => {
+		throw new Error(REFUSED);
+	};
+	await assert.rejects(
+		start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }),
+		/refused it 3 times in a row\. The foreground window is not an app window list_windows shows/,
+	);
+});
+
+test("raise_window retries a foreground-lock refusal and names the holder when all retries fail", async () => {
+	const RAISE_LOCK = "InputFailed: Windows refused to raise window 1 (foreground lock)";
+	let refusals = 2;
+	impl.raiseWindow = async () => {
+		if (refusals-- > 0) throw new Error(RAISE_LOCK);
+	};
+	const reply = await run("raise_window", { id: "1" });
+	assert.match(reply, /^raised 1\nWindows refused to bring the window forward 2 times; the retry worked$/);
+	assert.equal(called("raiseWindow").length, 3);
+
+	log = [];
+	impl.listWindows = async () => [{ id: "99", title: "Open with", app: "OpenWith", pid: 4321, focused: true }];
+	impl.raiseWindow = async () => {
+		throw new Error(RAISE_LOCK);
+	};
+	await assert.rejects(
+		start("raise_window", { id: "1" }),
+		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+	);
+	assert.equal(called("raiseWindow").length, 3);
+});
+
 // ---------- #2: a takeover keystroke that opens a dialog ----------
 test("#2 press_keys succeeds when its takeover rerun opened a window of the target's process", async () => {
 	impl.listWindows = async () => [main, dialog];
