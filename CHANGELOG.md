@@ -9,6 +9,7 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 - A screenshot of a locked session on Windows names the causes (locked or disconnected session, UAC secure desktop) and says the frame confirms nothing until the session is back.
 
 ### Added
+- `ax_find` takes `within`: the ref of a container to search instead of the whole window. In a 250-control window, a search inside a 20-control group takes 70 to 75 ms instead of 1,360 to 1,440 ms, with the same results.
 - `list_applications` takes `limit` (default 50). An unfiltered list (over 100 KB on a typical PC) is cut there, with a note naming `query`, `runningOnly` and `limit`.
 - An unknown tool option lists the tool's valid options.
 - A `WindowNotFound` error lists the open windows by app (focused app first), so the next call needs no `list_windows`. On a locked screen it says the list may be incomplete.

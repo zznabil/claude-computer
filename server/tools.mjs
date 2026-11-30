@@ -485,6 +485,30 @@ function rankFound(a, nodes) {
 	return a.limit === undefined ? ranked : ranked.slice(0, a.limit);
 }
 
+/** Most nodes subtreeQuery reads before it stops, so a huge container cannot run past the call deadline. */
+const SUBTREE_MAX = 3000;
+const has = (field, text) => text === undefined || String(field ?? "").toLowerCase().includes(String(text).toLowerCase());
+/**
+ * ax_find inside one container: a breadth-first walk of its descendants with the
+ * native query's matching (role equal, title/value case-insensitive substrings).
+ * Each node costs a few ms, so a small container answers far faster than a window walk.
+ */
+async function subtreeQuery(s, ref, q) {
+	const role = q.role?.toLowerCase();
+	const found = [];
+	const queue = [ref];
+	let seen = 0;
+	while (queue.length && found.length < (q.limit ?? Infinity) && seen < SUBTREE_MAX) {
+		const kids = (await s.axChildren(queue.shift())) ?? [];
+		for (const n of kids) {
+			seen++;
+			if ((!role || [n.role, n.nativeRole].some(r => String(r ?? "").toLowerCase() === role)) && has(n.title, q.title) && has(n.value, q.value)) found.push(n);
+			if (n.childCount > 0) queue.push(n.ref);
+		}
+	}
+	return found;
+}
+
 /** Apps whose spreadsheet grids can briefly report no value right after a write. */
 const GRID_APPS = /excel|xlmain|libreoffice calc|soffice|scalc|spreadsheet|google sheets/i;
 /** True when the target is a spreadsheet grid window, or when that cannot be told (keep the retry then). */
@@ -622,6 +646,7 @@ const TOOLS = [
 				value: str("Value (substring)."),
 				exact: bool("Only elements whose whole title/value equals the given text (case-insensitive, trimmed)."),
 				limit: int("Max results."),
+				within: str("Ref of a container (from ax_tree/ax_find) to search instead of the whole window. Much faster in big windows: cost grows with the container's size, not the window's."),
 			},
 			["target"],
 		),
@@ -629,12 +654,13 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const q = findQuery(a);
-			let found = await s.axQuery(a.target, q);
+			const query = () => (a.within === undefined ? s.axQuery(a.target, q) : subtreeQuery(s, a.within, q));
+			let found = await query();
 			// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
 			// Only spreadsheet grids do this; elsewhere the retry doubles the cost of every value miss (a second full tree walk).
 			if (!found.length && a.value !== undefined && (await isGridWindow(ctx, a.target))) {
 				await sleep(100);
-				found = await s.axQuery(a.target, q);
+				found = await query();
 			}
 			const nodes = rankFound(a, found);
 			noteRefs(a.target, nodes.map(n => n.ref));

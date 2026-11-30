@@ -647,6 +647,25 @@ test("turn 6 a value miss outside a spreadsheet grid walks the tree once, not tw
 	assert.equal(calls, 2);
 });
 
+test("turn 10 ax_find within a container walks only that subtree and matches like the window query", async () => {
+	const tree = {
+		e5: [
+			{ ref: "e6", role: "button", title: "Save", childCount: 0 },
+			{ ref: "e7", role: "group", title: "Inner", childCount: 1 },
+		],
+		e7: [{ ref: "e8", role: "textfield", nativeRole: "Edit", title: "Name", value: "Ada Lovelace", childCount: 0 }],
+	};
+	impl.axChildren = async ref => tree[ref] ?? [];
+	impl.axQuery = async () => {
+		throw new Error("window query must not run");
+	};
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", within: "e5", role: "button" })).map(n => n.ref), ["e6"]);
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", within: "e5", value: "lovelace" })).map(n => n.ref), ["e8"]);
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", within: "e5", role: "edit", title: "Name", exact: true })).map(n => n.ref), ["e8"]);
+	assert.equal(await run("ax_find", { target: "1", within: "e5", title: "Missing" }), "[]");
+	assert.deepEqual(called("axChildren").map(c => c[1]).slice(0, 2), ["e5", "e7"]);
+});
+
 // ---------- K: an unknown window id names the open windows ----------
 test("K a WindowNotFound error lists the open windows by app, focused app first", async () => {
 	const notepad = { id: "7", pid: 20, app: "Notepad", title: "notes.txt", focused: false };
