@@ -1,6 +1,7 @@
 // Server-layer behaviour against a stand-in addon: no native code, no desktop.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
+import { describeWindowMiss } from "../server/windows.mjs";
 
 process.env.COMPUTER_CALL_TIMEOUT_MS = "2000";
 process.env.COMPUTER_AX_TIMEOUT_MS = "150";
@@ -492,4 +493,41 @@ test("G ax_find with value retries once when the first query returns empty", asy
 	const found = JSON.parse(await run("ax_find", { target: "1", value: "Bold", limit: 1 }));
 	assert.equal(calls, 2);
 	assert.equal(found[0]?.value, "Bold");
+});
+
+// ---------- K: an unknown window id names the open windows ----------
+test("K a WindowNotFound error lists the open windows by app, focused app first", async () => {
+	const notepad = { id: "7", pid: 20, app: "Notepad", title: "notes.txt", focused: false };
+	impl.listWindows = async () => [notepad, main, dialog];
+	impl.capture = async () => {
+		throw new Error("WindowNotFound: target window '999' was not found; refresh windows()");
+	};
+	const err = await start("screenshot", { target: "999" }).then(() => assert.fail("no error"), e => e);
+	assert.match(err.message, /^WindowNotFound: target window '999' was not found/);
+	assert.match(err.message, /Open windows \(id "title"\) by app:\n- Excel: 1 "Book1", 2 "All done"\n- Notepad: 7 "notes.txt"\nUse one of these ids/);
+	// Other errors get no list.
+	impl.capture = async () => {
+		throw new Error("CaptureFailed: boom");
+	};
+	await assert.rejects(start("screenshot", { target: "1" }), e => e.message === "CaptureFailed: boom");
+	// A list that cannot be read keeps the original error unchanged.
+	impl.listWindows = async () => {
+		throw new Error("list broke");
+	};
+	impl.capture = async () => {
+		throw new Error("WindowNotFound: window '999' was not found");
+	};
+	await assert.rejects(start("screenshot", { target: "999" }), e => e.message === "WindowNotFound: window '999' was not found");
+});
+
+test("K the window-miss list caps apps, windows per app and title length, titled windows first", () => {
+	const wins = [{ id: "u", app: "A", title: "" }];
+	for (let i = 0; i < 4; i++) wins.push({ id: `a${i}`, app: "A", title: `t${i}` });
+	wins.push({ id: "long", app: "B", title: "x".repeat(200) });
+	for (let i = 0; i < 12; i++) wins.push({ id: `z${i}`, app: `Z${String(i).padStart(2, "0")}`, title: "w" });
+	const text = describeWindowMiss(wins);
+	assert.match(text, /- A: a0 "t0", a1 "t1", a2 "t2", 2 more\n/);
+	assert.match(text, new RegExp(`- B: long "${"x".repeat(79)}…"`));
+	assert.match(text, /- 2 more apps with 2 windows\n/);
+	assert.equal(describeWindowMiss([]), "No windows are open.");
 });

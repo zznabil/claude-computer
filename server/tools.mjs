@@ -5,7 +5,7 @@
 // (setting "refuse").
 
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
-import { describeOpened, describeWindow, openedSince, snapshotWindows } from "./windows.mjs";
+import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapshotWindows } from "./windows.mjs";
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
@@ -1101,6 +1101,15 @@ async function execute(entry, name, rawArgs, call) {
 		const message = error?.message ?? String(error);
 		if (WORKER_STUCK.test(message) && !message.includes(RECYCLED) && !/^Timeout: \w+ did not finish/.test(message))
 			throw new Error(message + recycle(ctx));
+		if (/^WindowNotFound:/.test(message) && !call.cancelled) {
+			// A window id that matched nothing: name the open windows so the next call needs no list_windows.
+			const list = await getProbe(ctx).then(snapshotWindows, () => undefined);
+			if (list) {
+				const miss = new Error(`${message}\n${describeWindowMiss(list)}`);
+				if (error.structured) miss.structured = error.structured;
+				throw miss;
+			}
+		}
 		throw error;
 	} finally {
 		ctx.over = true;
