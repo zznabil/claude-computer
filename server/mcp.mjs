@@ -17,8 +17,10 @@ export function tidyNativeError(message) {
 	const why = /UI Automation|^Ax[A-Z]/.test(message)
 		? ": the native layer gave no error code; the control refused the action or is not reachable through UI Automation"
 		: ": the native layer gave no error code";
-	const tidy = message.replace(/(?:: )?The operation completed successfully\.?/g, why);
-	return tidy !== message && /\(the screen is locked\)/.test(message)
+	const coded = message.replace(/(?:: )?The operation completed successfully\.?/g, why);
+	// The addon names its own JS API; agents call the MCP tool.
+	const tidy = coded.replace(/\buse apps\.list\(\)/g, "use list_applications (query filters by name)");
+	return coded !== message && /\(the screen is locked\)/.test(message)
 		? `${tidy}. The Windows session is locked or on a secure desktop; unlock or reconnect it, then retry.`
 		: tidy;
 }

@@ -230,3 +230,12 @@ Scorecard dogfood on this machine with addon 19.3.0; the round 7 A/B ran on anot
 - **Finding:** Windows' foreground lock refused a takeover activation 4 times in a row in one run, which spread two unchanged runs by 3.0 points, close to the 4.0-point calibration gap.
 - **Fix:** the server retries a refused activation twice (250 ms, 750 ms) when nothing was sent. The two retry runs met no refusal, so the unit tests cover the retry path; the noise band of those runs is 0.0.
 - **Calibration:** the broken build scores 4.0 below the retry build, outside the noise band.
+
+## Turn 2 (2026-11-30, dogfood loop, implementer: Claude)
+
+| Run | Label | Score | Note |
+| :--- | :--- | ---: | :--- |
+| turn 2, first try | not kept | 84.1 | a stray Windows `OpenWith` picker (opened by a coordinator probe) held the foreground; every activation and raise was refused, retries included |
+| turn 2 | `turn2` | 99.9 | after the picker was closed; all actions 5/5 |
+
+- **New finding:** an activation refusal does not name the window that holds the foreground. The agent cannot tell a passing lock from a window that blocks every takeover until it closes.

@@ -154,6 +154,8 @@ async function watchAction(ctx, label, targetId, action) {
 const text = t => ({ type: "text", text: t });
 const json = v => text(JSON.stringify(v, null, 1));
 /** A note beside a JSON reply: an embedded text resource, so text items stay parseable JSON. */
+/** Default cap of an unfiltered list_applications reply (the full list can pass 100 KB). */
+const APP_LIMIT = 50;
 const hint = t => ({ type: "resource", resource: { uri: "computer://hint", mimeType: "text/plain", text: t } });
 const isScreen = target => target === "desktop" || String(target).startsWith("display:");
 const chord = keys => {
@@ -331,10 +333,12 @@ async function input(ctx, s, method, target, opts, send) {
 			const front = await openedByTakeover(ctx, target, m);
 			if (front) return openedReply(method, front, why);
 			const hint = /cannot save the current foreground window/.test(m)
-				? method === "element_set_value"
+				? /XAML hosts/.test(why)
+					? " No window is in the foreground, and this XAML window takes keys only from the foreground; its menus need the foreground too, so element_press on them fails as well. Set text with element_set_value; for keystrokes or menu commands, ask the user."
+				: method === "element_set_value"
 					? " No window is in the foreground to hand focus back to. Click the field with element_click and send the text with type_text to its window (both can run in the background), or ask the user."
 					: " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
-				: /refused to activate the exact target window/.test(m)
+				: ACTIVATE_REFUSED.test(m)
 					? ` Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row. Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once.`
 					: "";
 			throw new Error(`${m} (${method} fell back to takeover because ${why}, and the takeover failed.${hint})`);
@@ -527,10 +531,15 @@ const TOOLS = [
 	tool(
 		"list_applications",
 		"List applications",
-		"Installed/running applications with ids usable by open_application.",
-		obj({ query: str("Name filter."), runningOnly: bool("Only running apps.") }),
+		"Installed/running applications with ids usable by open_application. Pass query (name substring) to find one app: an unfiltered list has hundreds of entries and is cut at limit.",
+		obj({ query: str("Name filter (case-insensitive substring)."), runningOnly: bool("Only running apps."), limit: int(`Max results (default ${APP_LIMIT}).`) }),
 		RO,
-		async (a, ctx) => [json(await (await getProbe(ctx)).listApplications(pick(a, ["query", "runningOnly"])))],
+		async (a, ctx) => {
+			const all = await (await getProbe(ctx)).listApplications(pick(a, ["query", "runningOnly"]));
+			const limit = a.limit ?? APP_LIMIT;
+			if (!Array.isArray(all) || all.length <= limit) return [json(all)];
+			return [json(all.slice(0, limit)), hint(`showing ${limit} of ${all.length} applications; pass query (a name substring), runningOnly: true or a higher limit to see others`)];
+		},
 	),
 	tool(
 		"screenshot",
@@ -1033,7 +1042,7 @@ function validate(schema, args, quiet = false) {
 	for (const key of schema.required ?? []) if (args[key] === undefined) problems.push(`missing required "${key}"`);
 	for (const [key, value] of Object.entries(args)) {
 		const prop = schema.properties?.[key];
-		if (!prop) problems.push(`unknown option "${key}"`);
+		if (!prop) problems.push(`unknown option "${key}" (valid options: ${Object.keys(schema.properties ?? {}).join(", ") || "none"})`);
 		else if (value !== undefined && !typeOk(prop, value)) problems.push(`"${key}" has the wrong type`);
 	}
 	if (quiet) return problems.length === 0;

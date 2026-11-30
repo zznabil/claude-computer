@@ -9,9 +9,13 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 - A screenshot of a locked session on Windows names the causes (locked or disconnected session, UAC secure desktop) and says the frame confirms nothing until the session is back.
 
 ### Added
+- `list_applications` takes `limit` (default 50). An unfiltered list (over 100 KB on a typical PC) is cut there, with a note naming `query`, `runningOnly` and `limit`.
+- An unknown tool option lists the tool's valid options.
 - A `WindowNotFound` error lists the open windows by app (focused app first), so the next call needs no `list_windows`. On a locked screen it says the list may be incomplete.
 
 ### Fixed
+- `open_application` errors name the `list_applications` tool instead of the addon's `apps.list()`.
+- A keystroke to a XAML window (Windows 11 Notepad) in a session with no foreground window no longer suggests `element_press`, which fails there too; it says to use `element_set_value` for text and ask the user for keys or menus.
 - A takeover that Windows' foreground lock refuses ("refused to activate the exact target window; no input was sent") is retried twice, after 250 ms and 750 ms, and the reply says so. Before, the first refusal failed the call and the agent had to retry. Other takeover errors, and any error that may have sent input, are not retried.
 - A native error with no error code outside UI Automation (for example window enumeration on a locked screen) no longer claims that a control refused the action. On a locked session it says to unlock or reconnect, then retry.
 

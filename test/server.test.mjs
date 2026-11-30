@@ -233,6 +233,44 @@ test("#8 ax_find exact: true returns only whole-label matches, case-insensitive"
 	assert.equal(JSON.parse(await run("ax_find", { target: "1", role: "listitem" })).length, 4);
 });
 
+// ---------- turn 2 dogfood findings ----------
+test("list_applications caps an unfiltered list and says how to narrow it; a small list is unchanged", async () => {
+	const apps = Array.from({ length: 120 }, (_, i) => ({ id: `app${i}`, name: `App ${i}` }));
+	impl.listApplications = async () => apps;
+	const r = await start("list_applications", {});
+	assert.equal(JSON.parse(r.content[0].text).length, 50);
+	assert.match(r.content[1].resource.text, /showing 50 of 120 applications; pass query/);
+	assert.equal(JSON.parse((await start("list_applications", { limit: 200 })).content[0].text).length, 120);
+	impl.listApplications = async () => apps.slice(0, 3);
+	const small = await start("list_applications", { query: "App" });
+	assert.equal(small.content.length, 1);
+	assert.equal(JSON.parse(small.content[0].text).length, 3);
+});
+
+test("an unknown option lists the tool's valid options", async () => {
+	await assert.rejects(start("list_windows", { waitMs: 1 }), /unknown option "waitMs" \(valid options: app, title, limit, wait\)/);
+});
+
+test("a XAML keystroke with no foreground window does not suggest element_press", async () => {
+	impl.listWindows = async () => [{ id: "1", pid: 5 }];
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: window 1 (Notepad) drops background key_combo events: XAML hosts read keyboard input only from the system input queue; no input was sent");
+		throw new Error("InputFailed: cannot save the current foreground window");
+	};
+	const err = await start("press_keys", { target: "1", keys: "ctrl+s" }).then(() => undefined, e => e.message);
+	assert.match(err, /this XAML window takes keys only from the foreground.*ask the user/);
+	assert.doesNotMatch(err, /element_press \//);
+});
+
+test("a refusal that may have sent input does not claim retries", async () => {
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		throw new Error("InputFailed: Windows refused to activate the exact target window 1; input may have been sent");
+	};
+	const err = await start("press_keys", { target: "1", keys: "ctrl+h" }).then(() => undefined, e => e.message);
+	assert.doesNotMatch(err, /times in a row/);
+});
+
 // ---------- a refused activation is retried ----------
 const REFUSED = "InputFailed: Windows refused to activate the exact target window 1; no input was sent";
 test("a takeover refused by the foreground lock is retried and the reply says so", async () => {
