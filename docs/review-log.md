@@ -217,3 +217,19 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 | 1 | `element_press({ ref: "e4" })` on WinForms `TabItem "Advanced"` (`actions: ["press", "select"]`) | Fast (<100 ms) tab selection | Took **4010 ms** (4 s) before returning `press performed on e4` | Investigate why `element_press` stalls 4 s on `TabItem` (likely `Invoke` timeout/fallback to `Select` or `watchAction` delay); prefer `select` action when `actions` has `select` and not `invoke` | Unit test: `element_press` on a `tab`/`TabItem` with `select` action invokes `select` directly; live `TabItem` press <100 ms |
 | 2 | `ax_tree` / `ax_find` on WinForms `TreeView` (`SysTreeView32`) | Child `TreeItem` nodes (`Workspace`, `src`, `tools.mjs`) visible and queryable | Only `- tree [ref=e2]` -> `- tree [ref=e3]` returned; `ax_find({ title: "src" })` returned `[]` | Upstream native addon: inspect UIA `TreeWalker` / `RawViewWalker` for `SysTreeView32` `TreeItem` children (document in `docs/upstream-notes.md` if upstream) | Live `test/live-dogfood-turn7.mjs` Task 1 finds `src` and `tools.mjs` and writes `{"selected":"Workspace\\src\\tools.mjs"}` |
 | 3 | `GRID_APPS` in `server/tools.mjs` | Covers common spreadsheet grids | Matches Excel/Calc/spreadsheet, misses `Google Sheets` in browser titles | Add `google sheets` to `GRID_APPS` | Unit test: Chrome window titled `Budget - Google Sheets` keeps the empty-value retry |
+
+## Turn 8 Review & Turn 9 Investigation/Fix (reviewer/implementer: agy, branch: `fix/foreground-retry`)
+
+### Turn 8 Verdict: **APPROVE** (`b5b6241`)
+- `GRID_APPS` now includes `google sheets` with unit test coverage (`npm test` 65/65 pass; scorecard `turn8.json` 99.9).
+- WinForms `TreeView` (`SysTreeView32`) UIA limit and foreground-less tab-press limit are accurately documented in `docs/upstream-notes.md`.
+
+### Turn 9 Investigation (Finding 1: 4 s `TabItem` press) & Server Fix
+- **Timing in this session (no foreground window, `node test/live-bench-tab.mjs`):**
+  - `Advanced` `action=(default)`: **4013 ms**
+  - `General` `action=select`: **4007 ms**
+  - `Advanced` `action=press`: **4007 ms**
+  - `General` `action=select`: **4002 ms**
+  - `Advanced` `action=(default)`: **4005 ms**
+- **Root cause:** `watchAction` in `server/tools.mjs` breaks immediately when `done` resolves; the exact 4000 ms wait is inside native `s.axPerform` (UIA `SelectionItemPattern.Select` in a session with no foreground window), not in the server layer.
+- **Server fix:** Removed the redundant `"Verify with a fresh read."` line when `element_press` already returns the `RECYCLED` notice (`"The native session was recycled: earlier element refs and screenshot frames are gone, so re-read before acting."`). Extended the `#4 element_press` modal unit test in `test/server.test.mjs` (`npm test` 65/65 pass).

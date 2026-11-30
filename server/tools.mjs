@@ -851,7 +851,8 @@ const TOOLS = [
 			const lines = await watchAction(ctx, `${a.action ?? "press"} performed on ${a.ref}`, refTargets.get(a.ref), () =>
 				s.axPerform(a.ref, action, a.menu),
 			);
-			return [text(`${lines.join("\n")}\nVerify with a fresh read.`)];
+			if (!lines.includes(RECYCLED)) lines.push("Verify with a fresh read.");
+			return [text(lines.join("\n"))];
 		},
 	),
 	tool(

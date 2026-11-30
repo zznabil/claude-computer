@@ -131,6 +131,7 @@ test("#4 element_press returns once the modal it opened appears, although Invoke
 	const reply = await run("element_press", { ref: "e1" });
 	assert.match(reply, /press performed on e1: delivered.*new window opened: id 2 "All done".*Do not repeat/);
 	assert.match(reply, /session was recycled/);
+	assert.doesNotMatch(reply, /Verify with a fresh read/);
 });
 
 test("#4 element_press reports success when Invoke fails after its modal opened", async () => {
