@@ -190,3 +190,30 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 | Scorecard `turn3-bb17a13` | 99.9, all actions 5/5 |
 
 **Turn 3 verdict: YES** on `bb17a13`.
+
+
+## Turn 6 Review & Turn 7 Dogfood (reviewer/dogfooder: agy, branch: `fix/foreground-retry`)
+
+### Turn 6 Verdict: **APPROVE** (`dfa956c`)
+- **Tests:** `npm test` passes **65/65**.
+- **`GRID_APPS` review:** `/excel|xlmain|libreoffice calc|soffice|scalc|spreadsheet/i` is safe (fails open to `true` when window cannot be identified or on screen targets). Non-blocking note: browser-hosted spreadsheets like `Google Sheets` (Chrome/Edge title does not contain `spreadsheet`) and WPS Spreadsheets (`et.exe`) are not matched; worth adding if browser sheets are targeted later.
+- **Bench rerun (`node test/live-bench-ax-find.mjs`, 250-control WinForms, N=5):**
+  - `ax_tree(maxDepth: 3)`: p50 **1444 ms** (p95 1635 ms)
+  - `ax_find(title: "Bold", limit: 5)`: p50 **1419 ms** (p95 1503 ms)
+  - `ax_find(title: "Bold", exact: true)`: p50 **1459 ms** (p95 1654 ms)
+  - `ax_find(title: "NoSuchControl")`: p50 **1476 ms** (p95 1506 ms)
+  - `ax_find(value: "NoSuchValue")`: p50 **1417 ms** (p95 1838 ms) — confirmed down from 3113 ms (2× faster)
+  - `ax_find(role: "button", limit: 5)`: p50 **1420 ms** (p95 1439 ms)
+
+### Turn 7 Dogfood (`test/live-dogfood-turn7.mjs`)
+1. **WinForms TreeView:** **PARTIAL/FAIL** — `ax_tree` only showed `- tree [ref=e2]` -> `- tree [ref=e3]`; none of the `TreeItem` nodes (`Workspace`, `src`, `tools.mjs`) appeared in `ax_tree` or `ax_find`.
+2. **WinForms Save As dialog (`SaveFileDialog`):** **PASS** — `element_press("Save As...")` returned in 1101 ms naming the opened dialog `id 720966 "Export Report"`; `element_set_value` (5 ms) + `element_press("Save")` (25 ms) wrote `exported.txt` (`hello from Save As`, verified on disk).
+3. **Multi-tab Settings Form (`TabControl`):** **PASS** — filled General tab (`element_set_value` 4 ms), switched to Advanced tab (`element_press` **4010 ms**), checked Enable Telemetry (3 ms), set Port `8080` (2 ms), clicked Apply (64 ms); `settings.json` verified (`{"profile":"Work","port":"8080","telemetry":true}`).
+
+### Turn 7 Ranked Findings
+
+| Rank | Tool call | Expected | Observed | Proposed fix | Check |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `element_press({ ref: "e4" })` on WinForms `TabItem "Advanced"` (`actions: ["press", "select"]`) | Fast (<100 ms) tab selection | Took **4010 ms** (4 s) before returning `press performed on e4` | Investigate why `element_press` stalls 4 s on `TabItem` (likely `Invoke` timeout/fallback to `Select` or `watchAction` delay); prefer `select` action when `actions` has `select` and not `invoke` | Unit test: `element_press` on a `tab`/`TabItem` with `select` action invokes `select` directly; live `TabItem` press <100 ms |
+| 2 | `ax_tree` / `ax_find` on WinForms `TreeView` (`SysTreeView32`) | Child `TreeItem` nodes (`Workspace`, `src`, `tools.mjs`) visible and queryable | Only `- tree [ref=e2]` -> `- tree [ref=e3]` returned; `ax_find({ title: "src" })` returned `[]` | Upstream native addon: inspect UIA `TreeWalker` / `RawViewWalker` for `SysTreeView32` `TreeItem` children (document in `docs/upstream-notes.md` if upstream) | Live `test/live-dogfood-turn7.mjs` Task 1 finds `src` and `tools.mjs` and writes `{"selected":"Workspace\\src\\tools.mjs"}` |
+| 3 | `GRID_APPS` in `server/tools.mjs` | Covers common spreadsheet grids | Matches Excel/Calc/spreadsheet, misses `Google Sheets` in browser titles | Add `google sheets` to `GRID_APPS` | Unit test: Chrome window titled `Budget - Google Sheets` keeps the empty-value retry |
