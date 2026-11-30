@@ -5,7 +5,6 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 ## [Unreleased]
 
 ### Changed
-- `ax_find` caches repeated read-only queries on the same `(target, role, title, value)` for 2 s (serving `exact` / `limit` narrowing in <1 ms instead of a second full UIA tree walk) and invalidates immediately on any mutating tool call or session recycle.
 - Desktop addon `@oh-my-pi/pi-natives` 19.2.1 → 19.3.0. Desktop-target clicks, holds, drags and wheel go through Windows `SendInput` directly; a native memory growth with new `AbortSignal` objects is fixed. The Windows limits in `docs/upstream-notes.md` (#3, #4, #5, #7) stay open upstream.
 - A screenshot of a locked session on Windows names the causes (locked or disconnected session, UAC secure desktop) and says the frame confirms nothing until the session is back.
 

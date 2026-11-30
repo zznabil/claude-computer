@@ -170,6 +170,16 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 | `ax_find(value: "NoSuchValue")` | 3113 | **1** | 3214 | 3150 |
 | `ax_find(role: "button", limit: 5)` | 1400 | **0** | 1849 | 1415 |
 
+### Turn 5 Revert & Fresh-Read Profile
+- **Reverted** the 2 s `ax_find` cache from `d27855b` after coordinator's two-server stale-read repro (external/app/user changes are invisible to a server-local cache, and polling loops could see stale `[]` for 2 s).
+- **Where the 1.4 s goes (fresh-read profile on 250-control WinForms window, `test/live-bench-ax-find.mjs`):**
+  - `ax_tree(maxDepth: 3)`: 1398 ms
+  - `ax_find(role: "button", limit: 5)` (no `FIND_POOL` bump): 1400 ms
+  - `ax_find(title: "Bold", limit: 5)` (`FIND_POOL = 200`): 1413 ms
+  - `ax_find(title: "NoSuchControl")`: 1416 ms
+  - `ax_find(value: "NoSuchValue")`: 3113 ms (2× 1416 ms + 100 ms Item G retry)
+- **Conclusion:** Every single native `axQuery` walks the entire UIA tree (~1.4 s on 250 WinForms controls, ~2.5 s on Excel) regardless of `limit` or `FIND_POOL`. No safe server-layer speedup remains that preserves 100% fresh reads and Item G's empty-value retry; further speedup requires upstream native addon work (UIA `FindFirst`/`FindAll` with `PropertyCondition` or early-stop at `limit`). `npm test` passes 64/64.
+
 ## Turn 3 review (reviewer: Claude, implementer: agy)
 
 | Check | Result |
