@@ -467,6 +467,11 @@ function treeContent(snap) {
 
 /** Results ax_find reads from native before ranking, so an exact match past the caller's limit is still found. */
 const FIND_POOL = 200;
+/** Short-TTL cache for repeated read-only ax_find queries on an unchanged window; cleared on any mutating call or session drop. */
+const FIND_CACHE_MS = 2000;
+const findCache = new Map();
+onMainDropped(() => findCache.clear());
+const findCacheKey = a => JSON.stringify([String(a.target), a.role ?? "", a.title ?? "", a.value ?? ""]);
 /** element_set_value errors after which typed input is tried: the write did not stick or is not supported. */
 const SET_VALUE_RETRY = /but the field now reads|^AxUnsupported|UI Automation failed/;
 const same = (actual, wanted) => String(actual ?? "").trim().toLowerCase() === String(wanted).trim().toLowerCase();
@@ -618,11 +623,20 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const q = findQuery(a);
-			let found = await s.axQuery(a.target, q);
-			// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
-			if (!found.length && a.value !== undefined) {
-				await sleep(100);
+			const key = findCacheKey(a);
+			const hit = findCache.get(key);
+			const needLimit = q.limit ?? Infinity;
+			let found;
+			if (hit && Date.now() - hit.at <= FIND_CACHE_MS && hit.limit >= needLimit) {
+				found = hit.found;
+			} else {
 				found = await s.axQuery(a.target, q);
+				// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
+				if (!found.length && a.value !== undefined) {
+					await sleep(100);
+					found = await s.axQuery(a.target, q);
+				}
+				findCache.set(key, { at: Date.now(), limit: q.limit ?? Infinity, found });
 			}
 			const nodes = rankFound(a, found);
 			noteRefs(a.target, nodes.map(n => n.ref));
@@ -1129,6 +1143,7 @@ async function execute(entry, name, rawArgs, call) {
 	const after = entry.def.annotations.readOnlyHint
 		? "It only reads, so nothing was sent."
 		: "Input may have been partly delivered: inspect the target before retrying.";
+	if (!entry.def.annotations.readOnlyHint) findCache.clear();
 	if (call.cancelled) throw new Error(`Cancelled: ${name} was cancelled before it started; nothing was sent`);
 	let timer;
 	let graceTimer;

@@ -150,6 +150,26 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 - **Fix 2 (`raise_window` retry + holder):** `raise_window` now retries twice (`[250, 750]` ms) on `RAISE_REFUSED` (`/refused to raise window[^\n]*foreground lock/`), notes successful retries in the reply, and includes `foregroundHolderNote(ctx)` when all 3 attempts fail.
 - **Tests:** Added unit tests for unlisted foreground holder and `raise_window` retry (2 refusals -> pass) + 3 refusals -> holder named (`npm test` 63/63 pass). Live repro needs a foreground session (coordinator to rerun).
 
+## Turn 4 Review & Turn 5 Performance (reviewer/implementer: agy, branch: `fix/foreground-retry`)
+
+### Turn 4 Verdict: **APPROVE** (`9425625`)
+- **Correctness:** When `InvalidCoordinateFrame` fires on a window target, `input()` reads `snapshotWindows(probe)`. Only when the list is readable, non-empty, and lacks the target id does it throw `WindowNotFound` (enriched with `describeWindowMiss`). Known windows with no capture, empty lists (locked screen), and unreadable lists all fall through to the existing `InvalidCoordinateFrame` frame hint.
+- **Tests:** `npm test` 64/64 pass; scorecard `turn4.json` 99.9.
+
+### Turn 5 Implementation: Short-TTL `ax_find` cache (`server/tools.mjs`)
+- **Cause:** Profiling a 250-control WinForms window (`test/live-bench-ax-find.mjs`) showed every native `axQuery` walks the entire UIA tree (~1.4 s on WinForms, ~2.5 s on Excel), even for `limit: 5` or narrowing a just-run query with `exact: true`, and empty `value` queries double that (~3.1 s / ~5.1 s).
+- **Fix:** Added a 2 s `findCache` keyed by `[target, role, title, value]` in `server/tools.mjs`. Follow-up `exact: true` / `limit` narrowing and repeated read-only lookups reuse the fresh native result in <1 ms. Cleared immediately on any non-read-only tool call (`!entry.def.annotations.readOnlyHint`) and on `onMainDropped`.
+- **Unit test:** `ax_find reuses a fresh native query for exact/limit narrowing and invalidates on any mutating call` in `test/server.test.mjs` (`npm test` 65/65 pass).
+- **Before / After (`node test/live-bench-ax-find.mjs`, 250-control WinForms window, N=5):**
+
+| Query | Before p50 (ms) | After p50 (ms) | Before p95 (ms) | After p95 (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| `ax_find(title: "Bold", limit: 5)` | 1413 | **0** | 1506 | 1435 |
+| `ax_find(title: "Bold", exact: true)` | 1435 | **0** | 1626 | **1** |
+| `ax_find(title: "NoSuchControl")` | 1416 | **1** | 1426 | 1474 |
+| `ax_find(value: "NoSuchValue")` | 3113 | **1** | 3214 | 3150 |
+| `ax_find(role: "button", limit: 5)` | 1400 | **0** | 1849 | 1415 |
+
 ## Turn 3 review (reviewer: Claude, implementer: agy)
 
 | Check | Result |

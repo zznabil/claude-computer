@@ -625,6 +625,30 @@ test("G ax_find with value retries once when the first query returns empty", asy
 	assert.equal(found[0]?.value, "Bold");
 });
 
+// ---------- Turn 5: short-TTL ax_find cache ----------
+test("ax_find reuses a fresh native query for exact/limit narrowing and invalidates on any mutating call", async () => {
+	let calls = 0;
+	impl.axQuery = async () => {
+		calls++;
+		return [
+			{ ref: "e1", role: "button", title: "ExtraBold" },
+			{ ref: "e2", role: "button", title: "Bold" },
+		];
+	};
+	const sub = JSON.parse(await run("ax_find", { target: "1", title: "Bold", limit: 5 }));
+	assert.deepEqual(sub.map(n => n.ref), ["e2", "e1"]);
+	assert.equal(calls, 1);
+	// Same (target, role, title, value) with exact: true hits the cache without a second native walk.
+	const exact = JSON.parse(await run("ax_find", { target: "1", title: "Bold", exact: true, limit: 5 }));
+	assert.deepEqual(exact.map(n => n.ref), ["e2"]);
+	assert.equal(calls, 1);
+	// Any mutating call immediately invalidates the cache.
+	impl.axPerform = async () => ({});
+	await run("element_press", { ref: "e2" });
+	await run("ax_find", { target: "1", title: "Bold", exact: true, limit: 5 });
+	assert.equal(calls, 2);
+});
+
 // ---------- K: an unknown window id names the open windows ----------
 test("K a WindowNotFound error lists the open windows by app, focused app first", async () => {
 	const notepad = { id: "7", pid: 20, app: "Notepad", title: "notes.txt", focused: false };
