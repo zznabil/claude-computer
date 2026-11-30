@@ -27,7 +27,7 @@ agy plugin install https://github.com/zznabil/claude-computer
 
 Pin a release with `agy plugin install https://github.com/zznabil/claude-computer/tree/v0.2.0`. agy also installs a local folder (a clone, or the extracted release zip): `agy plugin install ./claude-computer`. It does not install a `.zip` file directly.
 
-On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.2.1` (exact pin, `--ignore-scripts`, ~130–300 MB unpacked) into the host's plugin data folder. Then just ask:
+On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0` (exact pin, `--ignore-scripts`, ~130–300 MB unpacked) into the host's plugin data folder. Then just ask:
 
 - *"List my open windows."*
 - *"Take a screenshot of the Notepad window and tell me what it says."*
