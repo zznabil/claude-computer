@@ -9,14 +9,18 @@ const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /**
  * Windows UI Automation failures can carry the OS text of error code 0,
  * "The operation completed successfully.", which reads as success inside an
- * error. Say what it means instead: the control refused the action or is not
- * reachable through UI Automation.
+ * error. Say what it means instead. Only a UI Automation failure means the
+ * control refused the action; others (window enumeration, capture) say only
+ * that no code came. While the session is locked, say so and how to recover.
  */
 export function tidyNativeError(message) {
-	return message.replace(
-		/(?:: )?The operation completed successfully\.?/g,
-		": the native layer gave no error code; the control refused the action or is not reachable through UI Automation",
-	);
+	const why = /UI Automation|^Ax[A-Z]/.test(message)
+		? ": the native layer gave no error code; the control refused the action or is not reachable through UI Automation"
+		: ": the native layer gave no error code";
+	const tidy = message.replace(/(?:: )?The operation completed successfully\.?/g, why);
+	return tidy !== message && /\(the screen is locked\)/.test(message)
+		? `${tidy}. The Windows session is locked or on a secure desktop; unlock or reconnect it, then retry.`
+		: tidy;
 }
 
 /**

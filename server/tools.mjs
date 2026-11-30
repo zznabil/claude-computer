@@ -388,6 +388,9 @@ async function framePoints(s, ctx, a, points) {
 	return points.map(p => ({ x: p.x * sx, y: p.y * sy }));
 }
 
+/** The suffix the addon adds to an error raised while the session is locked. */
+const LOCKED_TEXT = /\(the screen is locked\)/;
+
 /** What a capture of a locked session shows; the Windows causes follow oh-my-pi's computer-screen-state note. */
 const LOCKED_NOTE =
 	process.platform === "win32"
@@ -1109,9 +1112,13 @@ async function execute(entry, name, rawArgs, call) {
 			throw new Error(message + recycle(ctx));
 		if (/^WindowNotFound:/.test(message) && !call.cancelled) {
 			// A window id that matched nothing: name the open windows so the next call needs no list_windows.
-			const list = await getProbe(ctx).then(snapshotWindows, () => undefined);
+			// The call is over: its deadline must not recycle the session while the list is read.
+			clearTimeout(timer);
+			const probe = await getProbe(ctx).catch(() => undefined);
+			const list = probe && (await snapshotWindows(probe));
 			if (list) {
-				const miss = new Error(`${message}\n${describeWindowMiss(list)}`);
+				const locked = LOCKED_TEXT.test(message) || probe.screenState?.screenLocked === true;
+				const miss = new Error(`${message}\n${describeWindowMiss(list, { locked })}`);
 				if (error.structured) miss.structured = error.structured;
 				throw miss;
 			}
