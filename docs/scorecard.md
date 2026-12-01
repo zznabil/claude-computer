@@ -43,6 +43,7 @@ Score = 60 × mean correctness + 25 × mean reliability + 15 × mean speed, over
 | `drag_background` | #7 | fill-handle drag fills to "Apr", or the reply says to rerun with `takeover: true` | 2000 |
 | `drag_takeover` | #7 | the same drag with `takeover: true` fills to "Apr" | 2000 |
 | `aliases` | #10 | `raise_window({target})` and `target: "window:<id>"` are accepted | 5000 |
+| `ax_find_within` | turn 10 | `within: <group ref>` finds the checkbox "Pick i" in a 6-checkbox group of a 200-button scratch window, at the observer's bounds | 500 |
 | `uia_stall` | #3 | `ax_tree` on New Formatting Rule: `list_windows` during the stall answers within 1 s, and `ax_find` works again after the dialog closes | 40000 |
 
 ## Run it
@@ -212,3 +213,36 @@ The scratch cover is a WinForms form with `TopMost` set before `ShowDialog`. Aft
 | Desktop target (real pointer): click a button, drag a slider, wheel it, on a scratch WinForms window | 4/4 | 4/4, same values |
 | `test/live-hold.mjs` | – | 6/6 |
 | `test/live-issue-7-9.mjs` (#7 drag hint, #9 sibling list) | crash before the Home-tab fix | pass |
+
+## Round 8 (2026-11-30, server `f0800ef` and `fix/foreground-retry`)
+
+Scorecard dogfood on this machine with addon 19.3.0; the round 7 A/B ran on another PC.
+
+| Run | Label | Score | Note |
+| :--- | :--- | ---: | :--- |
+| main, run A | `f0800ef-dogfood-a` | 96.9 | `press_keys_dialog` 1/5: "Windows refused to activate the exact target window; no input was sent" |
+| main, run B | `f0800ef-dogfood-b` | 99.9 | all 5/5 |
+| main, #6 fix removed | `f0800ef-dogfood-calib-tab-broken` | 95.9 | `type_text_tab` 0/5 |
+| main, 2 actions alone | `f0800ef-dogfood-pk` | 100 | `press_keys_dialog` 10/10 |
+| retry, run A | `fg-retry-a` | 99.9 | all 5/5 |
+| retry, run B | `fg-retry-b` | 99.9 | all 5/5 |
+| retry, #6 fix removed | `fg-retry-calib-tab-broken` | 95.9 | `type_text_tab` 0/5 |
+
+- **Finding:** Windows' foreground lock refused a takeover activation 4 times in a row in one run, which spread two unchanged runs by 3.0 points, close to the 4.0-point calibration gap.
+- **Fix:** the server retries a refused activation twice (250 ms, 750 ms) when nothing was sent. The two retry runs met no refusal, so the unit tests cover the retry path; the noise band of those runs is 0.0.
+- **Calibration:** the broken build scores 4.0 below the retry build, outside the noise band.
+
+## Turn 2 (2026-11-30, dogfood loop, implementer: Claude)
+
+| Run | Label | Score | Note |
+| :--- | :--- | ---: | :--- |
+| turn 2, first try | not kept | 84.1 | a stray Windows `OpenWith` picker (opened by a coordinator probe) held the foreground; every activation and raise was refused, retries included |
+| turn 2 | `turn2` | 99.9 | after the picker was closed; all actions 5/5 |
+
+- **New finding:** an activation refusal does not name the window that holds the foreground. The agent cannot tell a passing lock from a window that blocks every takeover until it closes.
+
+## Turn 11 (2026-12-01, dogfood loop, implementer: Claude; agy's review owed, its quota ran out)
+
+- **New scored action `ax_find_within`** (budget 500 ms). Results from before turn 11 have no such action; compare them only with `--only` runs of the same actions.
+- **Calibration:** the build before `within` (`b260095`) scores the action 0/3 (`calib-prewithin.json`); turn 11 scores 5/5, p50 24 ms.
+- **Full run `turn11`:** 99.9, every action 5/5.

@@ -9,9 +9,21 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 - A screenshot of a locked session on Windows names the causes (locked or disconnected session, UAC secure desktop) and says the frame confirms nothing until the session is back.
 
 ### Added
+- A whole-window `ax_find` slower than 1 s adds a hint to pass `within`.
+- `ax_find` takes `within`: the ref of a container to search instead of the whole window. In a 250-control window, a search inside a 20-control group takes 70 to 75 ms instead of 1,360 to 1,440 ms, with the same results.
+- `list_applications` takes `limit` (default 50). An unfiltered list (over 100 KB on a typical PC) is cut there, with a note naming `query`, `runningOnly` and `limit`.
+- An unknown tool option lists the tool's valid options.
 - A `WindowNotFound` error lists the open windows by app (focused app first), so the next call needs no `list_windows`. On a locked screen it says the list may be incomplete.
 
+### Changed
+- A value search with no match (`ax_find` with `value`) walks the tree once outside spreadsheet grids: 2,910 → 1,445 ms p50 on a 250-control window. Excel, LibreOffice Calc and Google Sheets keep the one retry for values that read empty right after a write.
+
 ### Fixed
+- A click, drag, scroll or hold on an unknown window id with no screenshot frame says `WindowNotFound` and lists the open windows, instead of asking for a screenshot of a window that does not exist.
+- A stale element ref error says to read the element again with `ax_tree` or `ax_find`, not the addon's `ax()/find()`.
+- `open_application` errors name the `list_applications` tool instead of the addon's `apps.list()`.
+- A keystroke to a XAML window (Windows 11 Notepad) in a session with no foreground window no longer suggests `element_press`, which fails there too; it says to use `element_set_value` for text and ask the user for keys or menus.
+- A takeover or `raise_window` that Windows' foreground lock refuses ("refused to activate the exact target window; no input was sent" or "refused to raise window ... (foreground lock)") is retried twice, after 250 ms and 750 ms, and the reply says so. Before, the first refusal failed the call and the agent had to retry. If all retries are refused, the error names the window currently holding the foreground (id, title, app, pid), or notes when the foreground is an unlisted system picker/dialog or secure desktop. Other takeover errors, and any error that may have sent input, are not retried.
 - A native error with no error code outside UI Automation (for example window enumeration on a locked screen) no longer claims that a control refused the action. On a locked session it says to unlock or reconnect, then retry.
 
 ## [0.3.3] - 2026-11-30

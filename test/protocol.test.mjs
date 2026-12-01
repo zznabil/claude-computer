@@ -288,6 +288,14 @@ test("agy rules carry the same safety guidance as the MCP instructions", () => {
 	for (const name of READ_ONLY) assert.ok(rules.includes(`\`${name}\``), `rules/AGENTS.md does not list read-only ${name}`);
 });
 
+test("tidyNativeError names the list_applications tool instead of the addon's apps.list()", async () => {
+	const { tidyNativeError } = await import(pathToFileURL(path.join(root, "server", "mcp.mjs")).href);
+	const t = tidyNativeError('InvalidTarget: application "x.exe" was not found; use apps.list() or an existing native application path');
+	assert.equal(t, 'InvalidTarget: application "x.exe" was not found; use list_applications (query filters by name) or an existing native application path');
+	assert.doesNotMatch(tidyNativeError("WindowNotFound: x (the screen is locked); use apps.list()"), /session is locked/);
+	assert.equal(tidyNativeError("StaleRef: e999 expired; re-run ax()/find()"), "StaleRef: e999 expired; read the element again with ax_tree or ax_find");
+});
+
 test("tidyNativeError replaces the OS text of error code 0 and leaves other errors alone", async () => {
 	const { tidyNativeError } = await import(pathToFileURL(path.join(root, "server", "mcp.mjs")).href);
 	const fixed = tidyNativeError("AxFailed: UI Automation failed: The operation completed successfully.");

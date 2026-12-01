@@ -104,3 +104,143 @@ Reviewed `717c00e` (`fix(I,J)`) and `86332df` (Round 6 scorecard results and doc
 | H covered click does not discriminate | scorecard (this round) | documented, report only | occlusion error not reproducible: 5 cover setups x 2 builds (docs/scorecard.md) |
 | Gate | `79f7854` | PASS | 99.9 / 99.2 / 100 vs rescored round 4 HEAD 95.5 / 96.3 |
 | New: Tab drops the next character | `79f7854` | open | `type_text_tab` 1/15: G read `"rice…"`; candidate for round 6 |
+
+
+## Turn 1: PR #15 Review & Live Dogfood (reviewer/dogfooder: agy, branch: `fix/foreground-retry`)
+
+### PR #15 Verdict: **APPROVE** (`be2eec5`)
+- **Correctness & safety:** `sendActivating` only retries when `ACTIVATE_REFUSED` matches both `refused to activate the exact target window` and `no input was sent` on the same line, so any error where input may have been sent is never retried. Backoff is `[250, 750]` ms (2 retries, 3 attempts total) with `checkEscape(s)` after each sleep.
+- **Tests:** `npm test` passes **55/55** (5.6 s). New tests cover fallback takeover (2 refusals -> 4 calls), explicit `takeover: true` (1 refusal -> "once"), cap at 2 retries (4 calls -> `refused it 3 times in a row`), and non-retry on `input may have been sent` (1 call).
+- **Non-blocking nit:** `server/tools.mjs:337` checks `/refused to activate the exact target window/.test(m)` instead of `ACTIVATE_REFUSED.test(m)`, so a hypothetical refusal without `no input was sent` would still say `3 times in a row`.
+- **Scorecard:** Not run here (this session has no foreground window); coordinator should run `node test/scorecard.mjs` if a fresh run is needed.
+
+### Live Dogfood (`test/live-dogfood-turn1.mjs`)
+1. **WinForms form (PowerShell):** **PASS** — filled Full Name + Email (`element_set_value` 2–3 ms), toggled Accept Terms (`element_press` 4 ms), clicked Submit Form (`element_press` 70 ms). Independently verified `state.json` (`{"email":"ada@example.com","accepted":true,"name":"Ada Lovelace"}`) and AX read (`Saved: Ada Lovelace`).
+2. **Notepad on new temp file:** **PARTIAL (edit PASS, save blocked by headless session)** — `element_set_value` wrote 2 lines in 3 ms in background. Saving via `element_press("File")` failed with `BackgroundUnavailable` (`can take foreground during UI Automation actions; use coordinate input instead`), `element_click("File")` failed with `cannot save the pointer position`, `raise_window` failed with `foreground lock` (504 ms), and `press_keys("ctrl+s")` failed with `cannot save the current foreground window`.
+3. **Calculator:** **PASS** — launched via `open_application` (1101 ms after 775 ms `list_applications`), pressed `Clear`, `1`, `2`, `3`, `Add`, `4`, `5`, `6`, `Equals` via `element_press` (5–10 ms each), independently verified `Result 579` via `ax_find`.
+
+### Ranked Friction Findings (by agent effort saved)
+
+| Rank | Tool call | Expected | Observed | Proposed fix | Check |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `list_applications({})` | Filterable list so finding one app does not flood context | Returned **102,448 chars** (~25k tokens) in 775 ms with no filter option | Add optional `name` (case-insensitive substring) and `running` (boolean) filters to `list_applications` | Unit test: `list_applications({ name: "calc" })` returns only matches; live call returns <1 KB |
+| 2 | `open_application({ id: "calc.exe" })` | Error names MCP tool `list_applications` | 796 ms -> `InvalidTarget: application "calc.exe" was not found; use apps.list() or an existing native application path` | Rewrite `apps.list()` to `list_applications` in error tidying | Unit test: mocked `InvalidTarget` with `apps.list()` is rewritten to `list_applications` |
+| 3 | `list_windows({ title: "...", waitMs: 8000 })` | Validation error lists valid option names | `InvalidArguments: unknown option "waitMs"; nothing was sent` | Include valid parameter names in `unknown option` error (e.g. `valid options: app, title, wait`) | Unit test: unknown option on `list_windows` matches `/valid options:.*wait/` |
+| 4 | `press_keys({ target, keys: "ctrl+s" })` on Win11 Notepad (no foreground) | Actionable hint without a dead-end loop | Hint suggests `element_press`, which also fails on Notepad with `BackgroundUnavailable` | When `why` mentions `XAML`, do not suggest `element_press` as a background fallback | Unit test: XAML `press_keys` fallback failure omits `element_press` from hint |
+| 5 | `server/tools.mjs:337` (PR #15 nit) | `"3 times in a row"` only when retries ran | Regex omits `no input was sent` guard | Use `ACTIVATE_REFUSED.test(m)` on line 337 | Unit test: `refused to activate ...; input may have been sent` does not say `3 times in a row` |
+
+## Turn 2 Review & Turn 3 Implementation (reviewer/implementer: agy, branch: `fix/foreground-retry`)
+
+### Turn 2 Verdict: **APPROVE** (`5950b2f`)
+- **Unit tests:** `npm test` passes **60/60** (5 new tests for findings 1–5).
+- **Live verification against branch server:**
+  - 1a. `list_applications({})`: 2 content items, **12,343 chars** (down from 102,448), hint resource: `showing 50 of 402 applications; pass query (a name substring), runningOnly: true or a higher limit to see others`.
+  - 1b. `list_applications({ query: "Calculator" })`: **1 content item** (unchanged pure JSON text item), 599 chars, 3 entries.
+  - 2. `open_application({ id: "calc.exe" })`: `InvalidTarget: application "calc.exe" was not found; use list_applications (query filters by name) or an existing native application path`.
+  - 3. `list_windows({ title: "x", waitMs: 1000 })`: `InvalidArguments: unknown option "waitMs" (valid options: app, title, limit, wait); nothing was sent`.
+  - 4. `press_keys({ target, keys: "ctrl+s" })` on Win11 Notepad (no foreground): explains XAML window & menus need foreground, recommends `element_set_value` for text and asking the user for keys/menus (no longer suggests `element_press`).
+
+### Turn 3 Implementation (Item 6)
+- **Item 6:** When a takeover activation is refused after all retries (`ACTIVATE_REFUSED`), `input()` reads the foreground window via the probe session (`foregroundWindow(ctx)` -> `snapshotWindows`) and includes `Foreground is currently held by id <id> "<title>" (<app>, pid <pid>).` in both fallback takeover and explicit `takeover: true` errors.
+- **Unit test:** Added `a refused activation after retries names the window holding the foreground` in `test/server.test.mjs` covering both fallback and explicit `takeover: true` (`npm test` 61/61 pass).
+- **Scorecard:** Coordinator to run `node test/scorecard.mjs` in a foreground session.
+
+### Turn 3 Repair (unlisted foreground holder + `raise_window` retry)
+- **Fix 1 (unlisted foreground holder):** `foregroundHolderNote(ctx)` always reports what holds the foreground after retries fail: `Foreground is currently held by id ...` when `list_windows` has a focused window, or `The foreground window is not an app window list_windows shows (a system picker or dialog, or the secure desktop); ask the user to close it, then retry.` when none is listed (e.g. Windows `OpenWith` picker).
+- **Fix 2 (`raise_window` retry + holder):** `raise_window` now retries twice (`[250, 750]` ms) on `RAISE_REFUSED` (`/refused to raise window[^\n]*foreground lock/`), notes successful retries in the reply, and includes `foregroundHolderNote(ctx)` when all 3 attempts fail.
+- **Tests:** Added unit tests for unlisted foreground holder and `raise_window` retry (2 refusals -> pass) + 3 refusals -> holder named (`npm test` 63/63 pass). Live repro needs a foreground session (coordinator to rerun).
+
+## Turn 4 Review & Turn 5 Performance (reviewer/implementer: agy, branch: `fix/foreground-retry`)
+
+### Turn 4 Verdict: **APPROVE** (`9425625`)
+- **Correctness:** When `InvalidCoordinateFrame` fires on a window target, `input()` reads `snapshotWindows(probe)`. Only when the list is readable, non-empty, and lacks the target id does it throw `WindowNotFound` (enriched with `describeWindowMiss`). Known windows with no capture, empty lists (locked screen), and unreadable lists all fall through to the existing `InvalidCoordinateFrame` frame hint.
+- **Tests:** `npm test` 64/64 pass; scorecard `turn4.json` 99.9.
+
+### Turn 5 Implementation: Short-TTL `ax_find` cache (`server/tools.mjs`)
+- **Cause:** Profiling a 250-control WinForms window (`test/live-bench-ax-find.mjs`) showed every native `axQuery` walks the entire UIA tree (~1.4 s on WinForms, ~2.5 s on Excel), even for `limit: 5` or narrowing a just-run query with `exact: true`, and empty `value` queries double that (~3.1 s / ~5.1 s).
+- **Fix:** Added a 2 s `findCache` keyed by `[target, role, title, value]` in `server/tools.mjs`. Follow-up `exact: true` / `limit` narrowing and repeated read-only lookups reuse the fresh native result in <1 ms. Cleared immediately on any non-read-only tool call (`!entry.def.annotations.readOnlyHint`) and on `onMainDropped`.
+- **Unit test:** `ax_find reuses a fresh native query for exact/limit narrowing and invalidates on any mutating call` in `test/server.test.mjs` (`npm test` 65/65 pass).
+- **Before / After (`node test/live-bench-ax-find.mjs`, 250-control WinForms window, N=5):**
+
+| Query | Before p50 (ms) | After p50 (ms) | Before p95 (ms) | After p95 (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| `ax_find(title: "Bold", limit: 5)` | 1413 | **0** | 1506 | 1435 |
+| `ax_find(title: "Bold", exact: true)` | 1435 | **0** | 1626 | **1** |
+| `ax_find(title: "NoSuchControl")` | 1416 | **1** | 1426 | 1474 |
+| `ax_find(value: "NoSuchValue")` | 3113 | **1** | 3214 | 3150 |
+| `ax_find(role: "button", limit: 5)` | 1400 | **0** | 1849 | 1415 |
+
+### Turn 5 Revert & Fresh-Read Profile
+- **Reverted** the 2 s `ax_find` cache from `d27855b` after coordinator's two-server stale-read repro (external/app/user changes are invisible to a server-local cache, and polling loops could see stale `[]` for 2 s).
+- **Where the 1.4 s goes (fresh-read profile on 250-control WinForms window, `test/live-bench-ax-find.mjs`):**
+  - `ax_tree(maxDepth: 3)`: 1398 ms
+  - `ax_find(role: "button", limit: 5)` (no `FIND_POOL` bump): 1400 ms
+  - `ax_find(title: "Bold", limit: 5)` (`FIND_POOL = 200`): 1413 ms
+  - `ax_find(title: "NoSuchControl")`: 1416 ms
+  - `ax_find(value: "NoSuchValue")`: 3113 ms (2× 1416 ms + 100 ms Item G retry)
+- **Conclusion:** Every single native `axQuery` walks the entire UIA tree (~1.4 s on 250 WinForms controls, ~2.5 s on Excel) regardless of `limit` or `FIND_POOL`. No safe server-layer speedup remains that preserves 100% fresh reads and Item G's empty-value retry; further speedup requires upstream native addon work (UIA `FindFirst`/`FindAll` with `PropertyCondition` or early-stop at `limit`). `npm test` passes 64/64.
+
+## Turn 3 review (reviewer: Claude, implementer: agy)
+
+| Check | Result |
+| :--- | :--- |
+| `885b11f` live: refusal with a Windows OpenWith picker in front | blocked: no holder named (the picker is not in `list_windows`); `raise_window` not retried |
+| `bb17a13` repair, live: explicit takeover, fallback, `raise_window` | each says the foreground window is not an app window `list_windows` shows and to ask the user to close it; 3 attempts in about 2.6 s |
+| `npm test` | 63/63; both new tests fail on `885b11f` |
+| Scorecard `turn3-bb17a13` | 99.9, all actions 5/5 |
+
+**Turn 3 verdict: YES** on `bb17a13`.
+
+
+## Turn 6 Review & Turn 7 Dogfood (reviewer/dogfooder: agy, branch: `fix/foreground-retry`)
+
+### Turn 6 Verdict: **APPROVE** (`dfa956c`)
+- **Tests:** `npm test` passes **65/65**.
+- **`GRID_APPS` review:** `/excel|xlmain|libreoffice calc|soffice|scalc|spreadsheet/i` is safe (fails open to `true` when window cannot be identified or on screen targets). Non-blocking note: browser-hosted spreadsheets like `Google Sheets` (Chrome/Edge title does not contain `spreadsheet`) and WPS Spreadsheets (`et.exe`) are not matched; worth adding if browser sheets are targeted later.
+- **Bench rerun (`node test/live-bench-ax-find.mjs`, 250-control WinForms, N=5):**
+  - `ax_tree(maxDepth: 3)`: p50 **1444 ms** (p95 1635 ms)
+  - `ax_find(title: "Bold", limit: 5)`: p50 **1419 ms** (p95 1503 ms)
+  - `ax_find(title: "Bold", exact: true)`: p50 **1459 ms** (p95 1654 ms)
+  - `ax_find(title: "NoSuchControl")`: p50 **1476 ms** (p95 1506 ms)
+  - `ax_find(value: "NoSuchValue")`: p50 **1417 ms** (p95 1838 ms) — confirmed down from 3113 ms (2× faster)
+  - `ax_find(role: "button", limit: 5)`: p50 **1420 ms** (p95 1439 ms)
+
+### Turn 7 Dogfood (`test/live-dogfood-turn7.mjs`)
+1. **WinForms TreeView:** **PARTIAL/FAIL** — `ax_tree` only showed `- tree [ref=e2]` -> `- tree [ref=e3]`; none of the `TreeItem` nodes (`Workspace`, `src`, `tools.mjs`) appeared in `ax_tree` or `ax_find`.
+2. **WinForms Save As dialog (`SaveFileDialog`):** **PASS** — `element_press("Save As...")` returned in 1101 ms naming the opened dialog `id 720966 "Export Report"`; `element_set_value` (5 ms) + `element_press("Save")` (25 ms) wrote `exported.txt` (`hello from Save As`, verified on disk).
+3. **Multi-tab Settings Form (`TabControl`):** **PASS** — filled General tab (`element_set_value` 4 ms), switched to Advanced tab (`element_press` **4010 ms**), checked Enable Telemetry (3 ms), set Port `8080` (2 ms), clicked Apply (64 ms); `settings.json` verified (`{"profile":"Work","port":"8080","telemetry":true}`).
+
+### Turn 7 Ranked Findings
+
+| Rank | Tool call | Expected | Observed | Proposed fix | Check |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `element_press({ ref: "e4" })` on WinForms `TabItem "Advanced"` (`actions: ["press", "select"]`) | Fast (<100 ms) tab selection | Took **4010 ms** (4 s) before returning `press performed on e4` | Investigate why `element_press` stalls 4 s on `TabItem` (likely `Invoke` timeout/fallback to `Select` or `watchAction` delay); prefer `select` action when `actions` has `select` and not `invoke` | Unit test: `element_press` on a `tab`/`TabItem` with `select` action invokes `select` directly; live `TabItem` press <100 ms |
+| 2 | `ax_tree` / `ax_find` on WinForms `TreeView` (`SysTreeView32`) | Child `TreeItem` nodes (`Workspace`, `src`, `tools.mjs`) visible and queryable | Only `- tree [ref=e2]` -> `- tree [ref=e3]` returned; `ax_find({ title: "src" })` returned `[]` | Upstream native addon: inspect UIA `TreeWalker` / `RawViewWalker` for `SysTreeView32` `TreeItem` children (document in `docs/upstream-notes.md` if upstream) | Live `test/live-dogfood-turn7.mjs` Task 1 finds `src` and `tools.mjs` and writes `{"selected":"Workspace\\src\\tools.mjs"}` |
+| 3 | `GRID_APPS` in `server/tools.mjs` | Covers common spreadsheet grids | Matches Excel/Calc/spreadsheet, misses `Google Sheets` in browser titles | Add `google sheets` to `GRID_APPS` | Unit test: Chrome window titled `Budget - Google Sheets` keeps the empty-value retry |
+
+## Turn 8 Review & Turn 9 Investigation/Fix (reviewer/implementer: agy, branch: `fix/foreground-retry`)
+
+### Turn 8 Verdict: **APPROVE** (`b5b6241`)
+- `GRID_APPS` now includes `google sheets` with unit test coverage (`npm test` 65/65 pass; scorecard `turn8.json` 99.9).
+- WinForms `TreeView` (`SysTreeView32`) UIA limit and foreground-less tab-press limit are accurately documented in `docs/upstream-notes.md`.
+
+### Turn 9 Investigation (Finding 1: 4 s `TabItem` press) & Server Fix
+- **Timing in this session (no foreground window, `node test/live-bench-tab.mjs`):**
+  - `Advanced` `action=(default)`: **4013 ms**
+  - `General` `action=select`: **4007 ms**
+  - `Advanced` `action=press`: **4007 ms**
+  - `General` `action=select`: **4002 ms**
+  - `Advanced` `action=(default)`: **4005 ms**
+- **Root cause:** `watchAction` in `server/tools.mjs` breaks immediately when `done` resolves; the exact 4000 ms wait is inside native `s.axPerform` (UIA `SelectionItemPattern.Select` in a session with no foreground window), not in the server layer.
+- **Server fix:** Removed the redundant `"Verify with a fresh read."` line when `element_press` already returns the `RECYCLED` notice (`"The native session was recycled: earlier element refs and screenshot frames are gone, so re-read before acting."`). Extended the `#4 element_press` modal unit test in `test/server.test.mjs` (`npm test` 65/65 pass).
+
+## Turn 9 review (reviewer: Claude, implementer: agy)
+
+| Check | Result |
+| :--- | :--- |
+| `cb90ba2` diff | `element_press` drops "Verify with a fresh read." when the reply already says the session was recycled |
+| `npm test` | 65/65; the new assertion fails on `b5b6241` |
+| Scorecard `turn9-cb90ba2` | score 99.9 |
+| Tab press finding | 4 s is inside native `axPerform` in a session without a foreground window; recorded in `docs/upstream-notes.md` |
+
+**Turn 9 verdict: YES** on `cb90ba2`.

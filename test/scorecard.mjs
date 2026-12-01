@@ -136,6 +136,7 @@ function makeWorkbook() {
 			"; $wb.SaveAs('" + wbPath.replace(/'/g, "''") + "'); $wb.Close($false); $xl.Quit(); [Runtime.InteropServices.Marshal]::ReleaseComObject($xl) | Out-Null",
 	);
 }
+let panel, panelWin;
 let excelPid;
 let xl; // {id, pid, x, y, width, height}
 
@@ -389,6 +390,26 @@ const actions = {
 		record("element_click_covered", 1000, { setup: !!ref && covered, call, effect: (await cell(name))?.focused === true, note: covered ? undefined : "cover did not cover the cell: " + JSON.stringify(hit?.title) + "; cell " + JSON.stringify(target && [target.x, target.y, target.width, target.height]) + " cover " + JSON.stringify(coverWin && [coverWin.x, coverWin.y, coverWin.width, coverWin.height]) + " windows " + JSON.stringify((await windows()).map(w => w.title.slice(0, 30))) + " excel topmost " + isTopmost(xl.id) + " cover topmost " + (coverWin ? isTopmost(coverWin.id) : "-") });
 		if (cover) try { execFileSync("taskkill", ["/T", "/F", "/PID", String(cover.pid)], { stdio: "ignore" }); } catch {}
 	},
+	async ax_find_within(i) {
+		// A scratch form: 200 buttons plus a 6-checkbox group; the timed search reads only the group.
+		if (!panel) {
+			const title = "cc-within-" + process.pid;
+			panel = spawn("powershell.exe", ["-NoProfile", "-STA", "-Command",
+				"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = '" + title + "'; $f.Width = 900; $f.Height = 700; " +
+				"for ($i = 0; $i -lt 200; $i++) { $b = New-Object System.Windows.Forms.Button; $b.Text = 'Item ' + $i; $b.Left = ($i % 10) * 55; $b.Top = [math]::Floor($i / 10) * 22; $b.Width = 50; $b.Height = 20; $f.Controls.Add($b) }; " +
+				"$g = New-Object System.Windows.Forms.GroupBox; $g.Text = 'cc-score-panel'; $g.AccessibleName = 'cc-score-panel'; $g.Left = 580; $g.Top = 10; $g.Width = 280; $g.Height = 300; " +
+				"for ($i = 0; $i -lt 6; $i++) { $c = New-Object System.Windows.Forms.CheckBox; $c.Text = 'Pick ' + $i; $c.Left = 10; $c.Top = 20 + $i * 25; $g.Controls.Add($c) }; " +
+				"$f.Controls.Add($g); [void]$f.ShowDialog()"], { stdio: "ignore" });
+			panelWin = parse(await ob.call("list_windows", { title, wait: 10000 }))?.[0];
+		}
+		const group = panelWin && (parse(await ut.call("ax_find", { target: panelWin.id, title: "cc-score-panel", exact: true })) ?? [])[0];
+		if (!group) return record("ax_find_within", 500, { setup: false, note: "scratch panel not found" });
+		const want = "Pick " + (i % 6);
+		const call = await ut.call("ax_find", { target: panelWin.id, within: group.ref, title: want, exact: true });
+		const got = (parse(call) ?? [])[0];
+		const truth = (parse(await ob.call("ax_find", { target: panelWin.id, title: want, exact: true })) ?? [])[0];
+		record("ax_find_within", 500, { call, effect: !!got && !!truth && got.title === want && got.x === truth.x && got.y === truth.y, note: "found " + JSON.stringify(got?.title) + " at " + JSON.stringify(got && [got.x, got.y]) + "; observer " + JSON.stringify(truth && [truth.x, truth.y]) });
+	},
 	async drag_background(i) {
 		await dragRun("drag_background", DRAG_COLS[i], false);
 	},
@@ -528,7 +549,7 @@ const ORDER = [
 	["list_windows", RUNS], ["capabilities", RUNS], ["ax_find_substring", RUNS], ["ax_find_exact", RUNS], ["ax_find_empty", RUNS],
 	["type_text_tab", RUNS], ["press_keys_dialog", RUNS], ["element_press_modal", RUNS], ["set_value_format_type", RUNS],
 	["set_value_dv_source", RUNS], ["click_window_frame", RUNS], ["element_click_covered", RUNS], ["drag_background", Math.min(RUNS, 5)],
-	["drag_takeover", Math.min(RUNS, 5)], ["aliases", RUNS], ["uia_stall", STALL_RUNS],
+	["drag_takeover", Math.min(RUNS, 5)], ["aliases", RUNS], ["ax_find_within", RUNS], ["uia_stall", STALL_RUNS],
 	["type_text_tab_stress", STRESS_TAB],
 ];
 const started = new Date().toISOString();
@@ -562,6 +583,7 @@ try {
 } catch (error) {
 	failure = String(error?.stack ?? error);
 } finally {
+	if (panel) try { execFileSync("taskkill", ["/T", "/F", "/PID", String(panel.pid)], { stdio: "ignore" }); } catch {}
 	ob.kill();
 	ut?.kill();
 	if (excelPid) try { execFileSync("taskkill", ["/F", "/PID", String(excelPid)], { stdio: "ignore" }); } catch {}

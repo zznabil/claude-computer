@@ -154,6 +154,8 @@ async function watchAction(ctx, label, targetId, action) {
 const text = t => ({ type: "text", text: t });
 const json = v => text(JSON.stringify(v, null, 1));
 /** A note beside a JSON reply: an embedded text resource, so text items stay parseable JSON. */
+/** Default cap of an unfiltered list_applications reply (the full list can pass 100 KB). */
+const APP_LIMIT = 50;
 const hint = t => ({ type: "resource", resource: { uri: "computer://hint", mimeType: "text/plain", text: t } });
 const isScreen = target => target === "desktop" || String(target).startsWith("display:");
 const chord = keys => {
@@ -275,6 +277,37 @@ const openedReply = (method, front, why) => [
 	),
 ];
 
+/** Windows' foreground lock can refuse a takeover activation for a moment (recent user input, another app's focus request). Nothing was sent then. */
+const ACTIVATE_REFUSED = /refused to activate the exact target window[^\n]*no input was sent/;
+/** Windows' foreground lock can also refuse raise_window; raise_window sends no input. */
+const RAISE_REFUSED = /refused to raise window[^\n]*foreground lock/;
+/** Pauses before each retry of a refused activation; two retries. */
+const ACTIVATE_RETRY_MS = [250, 750];
+
+/** Describes what holds the foreground when Windows' foreground lock refused activation. */
+async function foregroundHolderNote(ctx) {
+	const probe = await getProbe(ctx).catch(() => undefined);
+	const list = probe && (await snapshotWindows(probe));
+	const holder = list?.find(w => w.focused);
+	if (holder) return ` Foreground is currently held by ${describeWindow(holder)}.`;
+	return " The foreground window is not an app window list_windows shows (a system picker or dialog, or the secure desktop); ask the user to close it, then retry.";
+}
+
+/** send() in takeover (or raise_window), retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
+async function sendActivating(s, send, opts, notes, pattern = ACTIVATE_REFUSED) {
+	for (let i = 0; ; i++) {
+		try {
+			const result = await send(opts);
+			if (i) notes.push(`Windows refused to bring the window forward ${i === 1 ? "once" : `${i} times`}; the retry worked`);
+			return result;
+		} catch (error) {
+			if (i >= ACTIVATE_RETRY_MS.length || !pattern.test(error?.message ?? String(error))) throw error;
+			await sleep(ACTIVATE_RETRY_MS[i]);
+			checkEscape(s);
+		}
+	}
+}
+
 /**
  * Send one input call: background first; on BackgroundUnavailable (raised only
  * before anything was sent) rerun once in takeover under "fallback".
@@ -290,14 +323,24 @@ async function input(ctx, s, method, target, opts, send) {
 	const watch = target !== "element" && !screen ? await windowWatch(ctx, target) : undefined;
 	let result;
 	try {
-		result = await send(opts);
+		result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
 	} catch (error) {
 		const msg = error?.message ?? String(error);
 		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
 			const front = await openedByTakeover(ctx, target, msg);
 			if (front) return openedReply(method, front);
+			if (/^InvalidCoordinateFrame/.test(msg) && !isScreen(target) && target !== "element") {
+				// No capture of an unknown window: say the window is missing, not that a screenshot is.
+				const list = await snapshotWindows(await getProbe(ctx)).catch(() => undefined);
+				if (list?.length && !list.some(w => String(w.id) === String(target)))
+					throw new Error(`WindowNotFound: window ${target} is not in list_windows; nothing was sent`);
+			}
 			if (/^InvalidCoordinateFrame/.test(msg))
 				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
+			if (opts.takeover === true && ACTIVATE_REFUSED.test(msg)) {
+				const heldBy = await foregroundHolderNote(ctx);
+				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy})`);
+			}
 			throw error;
 		}
 		if (TAKEOVER === "refuse")
@@ -305,17 +348,20 @@ async function input(ctx, s, method, target, opts, send) {
 		if (!s.capabilities.takeover) throw new Error(`${msg}; this backend has no takeover, so no takeover happened`);
 		const why = msg.slice(BG.length).replace(/(?:;|,? so) (?:nothing|no input) was sent$/, "");
 		try {
-			result = await send({ ...opts, takeover: true, returnFocus: true });
+			result = await sendActivating(s, send, { ...opts, takeover: true, returnFocus: true }, notes);
 		} catch (rerun) {
 			const m = rerun?.message ?? String(rerun);
 			const front = await openedByTakeover(ctx, target, m);
 			if (front) return openedReply(method, front, why);
+			const heldBy = ACTIVATE_REFUSED.test(m) ? await foregroundHolderNote(ctx) : "";
 			const hint = /cannot save the current foreground window/.test(m)
-				? method === "element_set_value"
+				? /XAML hosts/.test(why)
+					? " No window is in the foreground, and this XAML window takes keys only from the foreground; its menus need the foreground too, so element_press on them fails as well. Set text with element_set_value; for keystrokes or menu commands, ask the user."
+				: method === "element_set_value"
 					? " No window is in the foreground to hand focus back to. Click the field with element_click and send the text with type_text to its window (both can run in the background), or ask the user."
 					: " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
-				: /refused to activate the exact target window/.test(m)
-					? " Windows' foreground lock refused this time (it is intermittent). Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once."
+				: ACTIVATE_REFUSED.test(m)
+					? ` Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy} Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once.`
 					: "";
 			throw new Error(`${m} (${method} fell back to takeover because ${why}, and the takeover failed.${hint})`);
 		}
@@ -439,6 +485,43 @@ function rankFound(a, nodes) {
 	return a.limit === undefined ? ranked : ranked.slice(0, a.limit);
 }
 
+/** A whole-window ax_find slower than this suggests within. */
+const SLOW_FIND_MS = Number(process.env.COMPUTER_SLOW_FIND_MS ?? 1000);
+/** Most nodes subtreeQuery reads before it stops, so a huge container cannot run past the call deadline. */
+const SUBTREE_MAX = 3000;
+const has = (field, text) => text === undefined || String(field ?? "").toLowerCase().includes(String(text).toLowerCase());
+/**
+ * ax_find inside one container: a breadth-first walk of its descendants with the
+ * native query's matching (role equal, title/value case-insensitive substrings).
+ * Each node costs a few ms, so a small container answers far faster than a window walk.
+ */
+async function subtreeQuery(s, ref, q) {
+	const role = q.role?.toLowerCase();
+	const found = [];
+	const queue = [ref];
+	let seen = 0;
+	while (queue.length && found.length < (q.limit ?? Infinity) && seen < SUBTREE_MAX) {
+		const kids = (await s.axChildren(queue.shift())) ?? [];
+		for (const n of kids) {
+			seen++;
+			if ((!role || [n.role, n.nativeRole].some(r => String(r ?? "").toLowerCase() === role)) && has(n.title, q.title) && has(n.value, q.value)) found.push(n);
+			if (n.childCount > 0) queue.push(n.ref);
+		}
+	}
+	return found;
+}
+
+/** Apps whose spreadsheet grids can briefly report no value right after a write. */
+const GRID_APPS = /excel|xlmain|libreoffice calc|soffice|scalc|spreadsheet|google sheets/i;
+/** True when the target is a spreadsheet grid window, or when that cannot be told (keep the retry then). */
+async function isGridWindow(ctx, target) {
+	if (isScreen(target)) return true;
+	const list = await snapshotWindows(await getProbe(ctx)).catch(() => undefined);
+	const w = list?.find(x => String(x.id) === String(target));
+	if (!w) return true;
+	return GRID_APPS.test(`${w.app ?? ""} ${w.title ?? ""} ${w.className ?? ""}`);
+}
+
 /** Other windows of the target's process (popups, menus, dialogs), newest first, at most five. */
 async function siblingWindows(ctx, target) {
 	const list = await snapshotWindows(await getProbe(ctx));
@@ -507,10 +590,15 @@ const TOOLS = [
 	tool(
 		"list_applications",
 		"List applications",
-		"Installed/running applications with ids usable by open_application.",
-		obj({ query: str("Name filter."), runningOnly: bool("Only running apps.") }),
+		"Installed/running applications with ids usable by open_application. Pass query (name substring) to find one app: an unfiltered list has hundreds of entries and is cut at limit.",
+		obj({ query: str("Name filter (case-insensitive substring)."), runningOnly: bool("Only running apps."), limit: int(`Max results (default ${APP_LIMIT}).`) }),
 		RO,
-		async (a, ctx) => [json(await (await getProbe(ctx)).listApplications(pick(a, ["query", "runningOnly"])))],
+		async (a, ctx) => {
+			const all = await (await getProbe(ctx)).listApplications(pick(a, ["query", "runningOnly"]));
+			const limit = a.limit ?? APP_LIMIT;
+			if (!Array.isArray(all) || all.length <= limit) return [json(all)];
+			return [json(all.slice(0, limit)), hint(`showing ${limit} of ${all.length} applications; pass query (a name substring), runningOnly: true or a higher limit to see others`)];
+		},
 	),
 	tool(
 		"screenshot",
@@ -560,6 +648,7 @@ const TOOLS = [
 				value: str("Value (substring)."),
 				exact: bool("Only elements whose whole title/value equals the given text (case-insensitive, trimmed)."),
 				limit: int("Max results."),
+				within: str("Ref of a container (from ax_tree/ax_find) to search instead of the whole window. Much faster in big windows: cost grows with the container's size, not the window's."),
 			},
 			["target"],
 		),
@@ -567,21 +656,25 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const q = findQuery(a);
-			let found = await s.axQuery(a.target, q);
+			const query = () => (a.within === undefined ? s.axQuery(a.target, q) : subtreeQuery(s, a.within, q));
+			const t0 = Date.now();
+			let found = await query();
 			// UIA value queries on live grids (e.g. Excel) can transiently return [] right after a write; retry once.
-			if (!found.length && a.value !== undefined) {
+			// Only spreadsheet grids do this; elsewhere the retry doubles the cost of every value miss (a second full tree walk).
+			if (!found.length && a.value !== undefined && (await isGridWindow(ctx, a.target))) {
 				await sleep(100);
-				found = await s.axQuery(a.target, q);
+				found = await query();
 			}
 			const nodes = rankFound(a, found);
 			noteRefs(a.target, nodes.map(n => n.ref));
+			const ms = Date.now() - t0;
 			const others = nodes.length || isScreen(a.target) ? [] : await siblingWindows(ctx, a.target);
-			if (!others.length) return [json(nodes)];
-			// The text stays pure JSON (clients parse it); the hint is a separate, non-text item.
-			return [
-				json(nodes),
-				hint(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`),
-			];
+			// The text stays pure JSON (clients parse it); hints are separate, non-text items.
+			const hints = [];
+			if (others.length) hints.push(`No match in window ${a.target}. Popups, menus and dialogs are separate windows; other windows of this process: ${describeOpened(others)}. Search those ids.`);
+			if (a.within === undefined && !isScreen(a.target) && ms > SLOW_FIND_MS)
+				hints.push(`This search read the whole window (${ms} ms). Pass within: <ref of a container from ax_tree or ax_find> to search one part of it, often 10x faster.`);
+			return [json(nodes), ...hints.map(hint)];
 		},
 	),
 	tool(
@@ -788,7 +881,8 @@ const TOOLS = [
 			const lines = await watchAction(ctx, `${a.action ?? "press"} performed on ${a.ref}`, refTargets.get(a.ref), () =>
 				s.axPerform(a.ref, action, a.menu),
 			);
-			return [text(`${lines.join("\n")}\nVerify with a fresh read.`)];
+			if (!lines.includes(RECYCLED)) lines.push("Verify with a fresh read.");
+			return [text(lines.join("\n"))];
 		},
 	),
 	tool(
@@ -939,8 +1033,18 @@ const TOOLS = [
 			checkEscape(s);
 			if (a.id === undefined) throw new Error('InvalidArguments: missing required "id" (or its alias "target"); nothing was sent');
 			if (TAKEOVER === "refuse") refuse("raise_window", "bring the window forward and take the user's keyboard");
-			await s.raiseWindow(a.id);
-			return [text(`raised ${a.id}`)];
+			const notes = [];
+			try {
+				await sendActivating(s, () => s.raiseWindow(a.id), undefined, notes, RAISE_REFUSED);
+			} catch (error) {
+				const msg = error?.message ?? String(error);
+				if (RAISE_REFUSED.test(msg)) {
+					const heldBy = await foregroundHolderNote(ctx);
+					throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy})`);
+				}
+				throw error;
+			}
+			return [text([`raised ${a.id}`, ...notes].join("\n"))];
 		},
 	),
 	tool(
@@ -1013,7 +1117,7 @@ function validate(schema, args, quiet = false) {
 	for (const key of schema.required ?? []) if (args[key] === undefined) problems.push(`missing required "${key}"`);
 	for (const [key, value] of Object.entries(args)) {
 		const prop = schema.properties?.[key];
-		if (!prop) problems.push(`unknown option "${key}"`);
+		if (!prop) problems.push(`unknown option "${key}" (valid options: ${Object.keys(schema.properties ?? {}).join(", ") || "none"})`);
 		else if (value !== undefined && !typeOk(prop, value)) problems.push(`"${key}" has the wrong type`);
 	}
 	if (quiet) return problems.length === 0;

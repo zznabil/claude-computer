@@ -1,0 +1,51 @@
+{
+ "label": "f0800ef-dogfood-pk",
+ "server": "C:\\Users\\zznabil\\Documents\\claude-computer",
+ "commit": "f0800efb9cabef6371b5a514d251ca09f514288c",
+ "started": "2026-11-30T13:30:36.026Z",
+ "finished": "2026-11-30T13:31:44.873Z",
+ "runs": 10,
+ "stallRuns": 2,
+ "score": 100,
+ "parts": {
+  "correctness": 60,
+  "reliability": 25,
+  "speed": 15
+ },
+ "per": {
+  "press_keys_dialog": {
+   "n": 10,
+   "invalid": 0,
+   "ok": 10,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 47,
+   "p95": 122,
+   "budgetMs": 1000,
+   "correctness": 1,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [],
+   "invalidNotes": []
+  },
+  "click_window_frame": {
+   "n": 10,
+   "invalid": 0,
+   "ok": 10,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 242,
+   "p95": 254,
+   "budgetMs": 1000,
+   "correctness": 1,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [],
+   "invalidNotes": []
+  }
+ },
+ "unscored": [],
+ "reportOnly": {}
+}

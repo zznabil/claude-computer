@@ -5,6 +5,7 @@ import { describeWindowMiss } from "../server/windows.mjs";
 
 process.env.COMPUTER_CALL_TIMEOUT_MS = "2000";
 process.env.COMPUTER_AX_TIMEOUT_MS = "150";
+process.env.COMPUTER_SLOW_FIND_MS = "60";
 process.env.COMPUTER_TAKEOVER = "fallback";
 const { callTool, cancelRequest, shutdown, useNative } = await import("../server/tools.mjs");
 
@@ -131,6 +132,7 @@ test("#4 element_press returns once the modal it opened appears, although Invoke
 	const reply = await run("element_press", { ref: "e1" });
 	assert.match(reply, /press performed on e1: delivered.*new window opened: id 2 "All done".*Do not repeat/);
 	assert.match(reply, /session was recycled/);
+	assert.doesNotMatch(reply, /Verify with a fresh read/);
 });
 
 test("#4 element_press reports success when Invoke fails after its modal opened", async () => {
@@ -231,6 +233,136 @@ test("#8 ax_find exact: true returns only whole-label matches, case-insensitive"
 		return fonts;
 	};
 	assert.equal(JSON.parse(await run("ax_find", { target: "1", role: "listitem" })).length, 4);
+});
+
+// ---------- turn 4 ----------
+test("a click on an unknown window with no capture says the window is missing, not that a screenshot is", async () => {
+	impl.listWindows = async () => [{ id: "1", pid: 5, app: "App", title: "Doc", focused: true }];
+	impl.click = async () => {
+		throw new Error("InvalidCoordinateFrame: no capture of '999999' yet — take a screenshot of this target first");
+	};
+	const err = await start("click", { target: "999999", x: 1, y: 1 }).then(() => undefined, e => e.message);
+	assert.match(err, /^WindowNotFound: window 999999 is not in list_windows; nothing was sent\nOpen windows/);
+	const known = await start("click", { target: "1", x: 1, y: 1 }).then(() => undefined, e => e.message);
+	assert.match(known, /^InvalidCoordinateFrame: .*pass frame: "window"/);
+});
+
+// ---------- turn 2 dogfood findings ----------
+test("list_applications caps an unfiltered list and says how to narrow it; a small list is unchanged", async () => {
+	const apps = Array.from({ length: 120 }, (_, i) => ({ id: `app${i}`, name: `App ${i}` }));
+	impl.listApplications = async () => apps;
+	const r = await start("list_applications", {});
+	assert.equal(JSON.parse(r.content[0].text).length, 50);
+	assert.match(r.content[1].resource.text, /showing 50 of 120 applications; pass query/);
+	assert.equal(JSON.parse((await start("list_applications", { limit: 200 })).content[0].text).length, 120);
+	impl.listApplications = async () => apps.slice(0, 3);
+	const small = await start("list_applications", { query: "App" });
+	assert.equal(small.content.length, 1);
+	assert.equal(JSON.parse(small.content[0].text).length, 3);
+});
+
+test("an unknown option lists the tool's valid options", async () => {
+	await assert.rejects(start("list_windows", { waitMs: 1 }), /unknown option "waitMs" \(valid options: app, title, limit, wait\)/);
+});
+
+test("a XAML keystroke with no foreground window does not suggest element_press", async () => {
+	impl.listWindows = async () => [{ id: "1", pid: 5 }];
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: window 1 (Notepad) drops background key_combo events: XAML hosts read keyboard input only from the system input queue; no input was sent");
+		throw new Error("InputFailed: cannot save the current foreground window");
+	};
+	const err = await start("press_keys", { target: "1", keys: "ctrl+s" }).then(() => undefined, e => e.message);
+	assert.match(err, /this XAML window takes keys only from the foreground.*ask the user/);
+	assert.doesNotMatch(err, /element_press \//);
+});
+
+test("a refusal that may have sent input does not claim retries", async () => {
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		throw new Error("InputFailed: Windows refused to activate the exact target window 1; input may have been sent");
+	};
+	const err = await start("press_keys", { target: "1", keys: "ctrl+h" }).then(() => undefined, e => e.message);
+	assert.doesNotMatch(err, /times in a row/);
+});
+
+// ---------- a refused activation is retried ----------
+const REFUSED = "InputFailed: Windows refused to activate the exact target window 1; no input was sent";
+test("a takeover refused by the foreground lock is retried and the reply says so", async () => {
+	let refusals = 2;
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		if (refusals-- > 0) throw new Error(REFUSED);
+	};
+	const reply = await run("press_keys", { target: "1", keys: "ctrl+h" });
+	assert.match(reply, /^press_keys: sent\nWindows refused to bring the window forward 2 times; the retry worked\npress_keys ran in takeover/);
+	assert.equal(called("keyChord").length, 4);
+	refusals = 1;
+	assert.match(await run("press_keys", { target: "1", keys: "ctrl+h", takeover: true }), /refused to bring the window forward once; the retry worked/);
+});
+
+test("a refused activation stops after two retries, and other takeover errors are not retried", async () => {
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		throw new Error(REFUSED);
+	};
+	await assert.rejects(start("press_keys", { target: "1", keys: "ctrl+h" }), /refused it 3 times in a row/);
+	assert.equal(called("keyChord").length, 4);
+	log = [];
+	impl.keyChord = async () => {
+		throw new Error("InputFailed: Windows refused to activate the exact target window 1; input may have been sent");
+	};
+	await assert.rejects(start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }), /may have been sent/);
+	assert.equal(called("keyChord").length, 1);
+});
+
+test("a refused activation after retries names the window holding the foreground", async () => {
+	const blocker = { id: "99", title: "Open with", app: "OpenWith", pid: 4321, focused: true };
+	impl.listWindows = async () => [{ id: "1", title: "Sheet", app: "Excel", pid: 10, focused: false }, blocker];
+	impl.keyChord = async (_t, _k, opts) => {
+		if (!opts.takeover) throw new Error("BackgroundUnavailable: modifier chords need the foreground; nothing was sent");
+		throw new Error(REFUSED);
+	};
+	await assert.rejects(
+		start("press_keys", { target: "1", keys: "ctrl+h" }),
+		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+	);
+	await assert.rejects(
+		start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }),
+		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+	);
+});
+
+test("a refused activation with no focused app window explains the unlisted foreground holder", async () => {
+	impl.listWindows = async () => [{ id: "1", title: "Sheet", app: "Excel", pid: 10, focused: false }];
+	impl.keyChord = async () => {
+		throw new Error(REFUSED);
+	};
+	await assert.rejects(
+		start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }),
+		/refused it 3 times in a row\. The foreground window is not an app window list_windows shows/,
+	);
+});
+
+test("raise_window retries a foreground-lock refusal and names the holder when all retries fail", async () => {
+	const RAISE_LOCK = "InputFailed: Windows refused to raise window 1 (foreground lock)";
+	let refusals = 2;
+	impl.raiseWindow = async () => {
+		if (refusals-- > 0) throw new Error(RAISE_LOCK);
+	};
+	const reply = await run("raise_window", { id: "1" });
+	assert.match(reply, /^raised 1\nWindows refused to bring the window forward 2 times; the retry worked$/);
+	assert.equal(called("raiseWindow").length, 3);
+
+	log = [];
+	impl.listWindows = async () => [{ id: "99", title: "Open with", app: "OpenWith", pid: 4321, focused: true }];
+	impl.raiseWindow = async () => {
+		throw new Error(RAISE_LOCK);
+	};
+	await assert.rejects(
+		start("raise_window", { id: "1" }),
+		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+	);
+	assert.equal(called("raiseWindow").length, 3);
 });
 
 // ---------- #2: a takeover keystroke that opens a dialog ----------
@@ -493,6 +625,58 @@ test("G ax_find with value retries once when the first query returns empty", asy
 	const found = JSON.parse(await run("ax_find", { target: "1", value: "Bold", limit: 1 }));
 	assert.equal(calls, 2);
 	assert.equal(found[0]?.value, "Bold");
+});
+
+test("turn 6 a value miss outside a spreadsheet grid walks the tree once, not twice", async () => {
+	impl.listWindows = async () => [
+		{ id: "1", pid: 5, app: "Microsoft Excel", title: "Book1 - Excel" },
+		{ id: "2", pid: 6, app: "Windows PowerShell 5.1", title: "Form" },
+	];
+	let calls = 0;
+	impl.axQuery = async () => (calls++, []);
+	assert.equal(await run("ax_find", { target: "2", value: "NoSuchValue" }), "[]");
+	assert.equal(calls, 1);
+	calls = 0;
+	await run("ax_find", { target: "1", value: "NoSuchValue" });
+	assert.equal(calls, 2);
+	calls = 0;
+	await run("ax_find", { target: "2", title: "NoSuchTitle" });
+	assert.equal(calls, 1);
+	impl.listWindows = async () => [{ id: "3", pid: 7, app: "Google Chrome", title: "Budget - Google Sheets - Google Chrome" }];
+	calls = 0;
+	await run("ax_find", { target: "3", value: "NoSuchValue" });
+	assert.equal(calls, 2);
+});
+
+test("turn 10 ax_find within a container walks only that subtree and matches like the window query", async () => {
+	const tree = {
+		e5: [
+			{ ref: "e6", role: "button", title: "Save", childCount: 0 },
+			{ ref: "e7", role: "group", title: "Inner", childCount: 1 },
+		],
+		e7: [{ ref: "e8", role: "textfield", nativeRole: "Edit", title: "Name", value: "Ada Lovelace", childCount: 0 }],
+	};
+	impl.axChildren = async ref => tree[ref] ?? [];
+	impl.axQuery = async () => {
+		throw new Error("window query must not run");
+	};
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", within: "e5", role: "button" })).map(n => n.ref), ["e6"]);
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", within: "e5", value: "lovelace" })).map(n => n.ref), ["e8"]);
+	assert.deepEqual(JSON.parse(await run("ax_find", { target: "1", within: "e5", role: "edit", title: "Name", exact: true })).map(n => n.ref), ["e8"]);
+	assert.equal(await run("ax_find", { target: "1", within: "e5", title: "Missing" }), "[]");
+	assert.deepEqual(called("axChildren").map(c => c[1]).slice(0, 2), ["e5", "e7"]);
+});
+
+test("turn 11 a slow whole-window ax_find suggests within; a fast one or a within search does not", async () => {
+	impl.listWindows = async () => [{ id: "1", pid: 5, app: "App", title: "Doc" }];
+	impl.axQuery = async () => (await sleep(90), [{ ref: "e1", role: "button", title: "OK" }]);
+	const slow = await start("ax_find", { target: "1", title: "OK" });
+	assert.equal(JSON.parse(slow.content[0].text)[0].ref, "e1");
+	assert.match(slow.content[1].resource.text, /read the whole window \(\d+ ms\)\. Pass within/);
+	impl.axQuery = async () => [{ ref: "e1", role: "button", title: "OK" }];
+	assert.equal((await start("ax_find", { target: "1", title: "OK" })).content.length, 1);
+	impl.axChildren = async () => (await sleep(90), [{ ref: "e2", role: "button", title: "OK", childCount: 0 }]);
+	assert.equal((await start("ax_find", { target: "1", within: "e9", title: "OK" })).content.length, 1);
 });
 
 // ---------- K: an unknown window id names the open windows ----------

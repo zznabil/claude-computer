@@ -1,0 +1,38 @@
+{
+ "label": "calib-prewithin",
+ "server": "C:\\Users\\zznabil\\AppData\\Local\\Temp\\cc-score-prewithin",
+ "started": "2026-11-30T16:25:23.067Z",
+ "finished": "2026-11-30T16:25:35.959Z",
+ "runs": 3,
+ "stallRuns": 2,
+ "score": 40,
+ "parts": {
+  "correctness": 0,
+  "reliability": 25,
+  "speed": 15
+ },
+ "per": {
+  "ax_find_within": {
+   "n": 3,
+   "invalid": 0,
+   "ok": 0,
+   "falseFailures": 0,
+   "falseSuccesses": 0,
+   "timeouts": 0,
+   "p50": 1,
+   "p95": 1,
+   "budgetMs": 500,
+   "correctness": 0,
+   "reliability": 1,
+   "speed": 1,
+   "notes": [
+    "found undefined at undefined; observer [832,295]",
+    "found undefined at undefined; observer [832,320]",
+    "found undefined at undefined; observer [832,345]"
+   ],
+   "invalidNotes": []
+  }
+ },
+ "unscored": [],
+ "reportOnly": {}
+}
