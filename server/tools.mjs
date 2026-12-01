@@ -730,7 +730,7 @@ const TOOLS = [
 	tool(
 		"click",
 		"Click",
-		"Click at screenshot pixels in a target window (background by default, without moving the user's pointer).",
+		"Click at screenshot pixels in a target window (background first; a takeover brings the window to the front and sends real input).",
 		obj({ target: TARGET, x: X, y: Y, frame: FRAME, ...POINTER }, ["target", "x", "y"]),
 		ACT,
 		async (a, ctx) => {

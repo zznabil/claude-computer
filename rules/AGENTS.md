@@ -14,7 +14,7 @@ The `paotui` MCP server controls the host desktop: windows, screenshots, OS acce
 - `list_windows` → pick a window `id` → `ax_tree` (semantic controls, refs like `e12`) and/or `screenshot` (pixels).
 - Prefer accessibility for exposed controls: `element_press`, `element_set_value`, `element_type` by ref. Use screenshot pixels for canvases and custom-drawn UI.
 - Pointer `x,y` are pixels of the latest FULL screenshot of the SAME target. A zoom (`screenshot` with `region`) never changes that frame. AX and `list_windows` coordinates are global desktop coordinates; never mix them. Without a screenshot, pass `frame: "window"` and `x,y` in pixels from the window's top-left corner (an `ax_find` bound minus the window's `x,y`).
-- Window input runs in the background without moving the user's pointer. Do not pass `takeover` unless a screenshot proves a background call did nothing and AX cannot do it. Never `raise_window` just to make input work.
+- Window input tries the background first; it does not move the user's pointer unless a call runs in takeover, which brings the window to the front and can interrupt the user. Do not pass `takeover` unless a screenshot proves a background call did nothing and AX cannot do it. Never `raise_window` just to make input work.
 - `desktop` and `display:*` targets drive the user's real pointer and keyboard; act through window ids instead.
 - After any input, verify with a fresh `ax_tree` or `screenshot`. OS acceptance does not prove the app acted. After a partial-delivery error, inspect before retrying; never blindly repeat.
 - `StaleRef`: re-read the tree; never guess refs. `covered`: the frame or tree may be stale.

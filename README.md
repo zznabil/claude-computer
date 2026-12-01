@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-C98A2B?labelColor=23140D" alt="License: MIT"></a>
 </p>
 
-**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time, in the background, while your own pointer and keyboard stay yours. One dependency-free Node.js MCP server backed by [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Rust desktop addon — lists windows, takes screenshots, reads OS accessibility trees, sends background-first input, and accesses the clipboard on Windows, macOS and Linux.
+**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time and tries the background first. It does not promise an uninterrupted desktop: see [When paotui interrupts](#when-paotui-interrupts). One dependency-free Node.js MCP server backed by [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Rust desktop addon — lists windows, takes screenshots, reads OS accessibility trees, sends background-first input, and accesses the clipboard on Windows, macOS and Linux.
 
 ## Quick start
 
@@ -34,6 +34,22 @@ On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0
 - *"In the Settings window, turn on Dark mode."*
 
 **Coming from `computer@claude-computer`** (0.3.x): this is the same plugin under its new name. Install `paotui@paotui` as above, then `claude plugin uninstall computer@claude-computer` and `claude plugin marketplace remove claude-computer` (agy: `agy plugin uninstall computer`). Old `COMPUTER_*` variables and an old `settings.json` still apply until you set new ones. Tool names change from `mcp__plugin_computer_computer__*` to `mcp__plugin_paotui_paotui__*` (agy: `computer_computer` to `paotui_paotui`): update allow-lists.
+
+## When paotui interrupts
+
+> [!IMPORTANT]
+> Background-first is not interruption-free. paotui interrupts you, and the agent using it, in the cases below.
+
+**You** (your screen, pointer and keyboard):
+- **Takeover**: under the default `takeover: fallback`, a call the app rejects in the background is rerun in the foreground. The target window comes to the front and gets real keyboard and pointer input, then focus goes back. Keys you type meanwhile can land in the wrong window. Windows' foreground lock can refuse this; paotui then tries twice more (after 250 ms and 750 ms).
+- **Front-window calls**: `desktop` and `display:*` targets drive your real pointer and keyboard. `raise_window`, `open_application` with `activate` or `reveal`, raise actions and `element_focus` (off macOS) bring windows forward. On macOS, reading a menu makes its window key.
+- **What the app does**: a press or keystroke can open dialogs, menus or new windows on your screen, as it would for you. `hold_keys` and `hold_mouse` hold input for up to 100 s.
+- **Requests to you**: the agent may ask you to unlock the screen, close a system picker that holds the foreground, approve OS permissions (macOS Screen Recording and Accessibility, Wayland RemoteDesktop) or approve tool calls.
+
+**The agent** (its calls fail, stop or wait):
+- **Escape**: a physical Escape during a takeover stops it, even one you press for your own reasons. The next input call returns `UserStopped`, and the agent must stop and report.
+- **Refusals**: with `takeover: refuse` (fewer interruptions for you), calls that need the foreground fail instead. A takeover refused three times by the foreground lock fails too. Locked sessions, UAC prompts and elevated windows block input.
+- **Waits and resets**: calls run one at a time. The first call waits for the one-time addon download (130–300 MB). A UI Automation call that hangs times out (`ax_timeout_ms`, 30 s), and the new session drops element refs and screenshot frames, so the agent must read them again.
 
 ## How it works
 
