@@ -156,7 +156,7 @@ const json = v => text(JSON.stringify(v, null, 1));
 /** A note beside a JSON reply: an embedded text resource, so text items stay parseable JSON. */
 /** Default cap of an unfiltered list_applications reply (the full list can pass 100 KB). */
 const APP_LIMIT = 50;
-const hint = t => ({ type: "resource", resource: { uri: "computer://hint", mimeType: "text/plain", text: t } });
+const hint = t => ({ type: "resource", resource: { uri: "paotui://hint", mimeType: "text/plain", text: t } });
 const isScreen = target => target === "desktop" || String(target).startsWith("display:");
 const chord = keys => {
 	const list = typeof keys === "string" ? keys.split("+").map(k => k.trim()).filter(Boolean) : keys;
@@ -486,7 +486,7 @@ function rankFound(a, nodes) {
 }
 
 /** A whole-window ax_find slower than this suggests within. */
-const SLOW_FIND_MS = Number(process.env.COMPUTER_SLOW_FIND_MS ?? 1000);
+const SLOW_FIND_MS = Number(process.env.PAOTUI_SLOW_FIND_MS ?? 1000);
 /** Most nodes subtreeQuery reads before it stops, so a huge container cannot run past the call deadline. */
 const SUBTREE_MAX = 3000;
 const has = (field, text) => text === undefined || String(field ?? "").toLowerCase().includes(String(text).toLowerCase());

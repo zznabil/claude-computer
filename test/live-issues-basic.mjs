@@ -12,7 +12,7 @@ if (process.platform !== "win32") {
 	process.exit(0);
 }
 
-const dir = mkdtempSync(path.join(os.tmpdir(), "computer-basic-"));
+const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-basic-"));
 const name1 = `live-basic-1-${process.pid}.txt`;
 const name2 = `live-basic-2-${process.pid}.txt`;
 const file1 = path.join(dir, name1);

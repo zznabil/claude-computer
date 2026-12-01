@@ -30,30 +30,30 @@ if (tagAt > 0) {
 }
 
 // Claude Code plugin + marketplace.
-if (claude.name !== "computer") fail(`.claude-plugin/plugin.json name ${claude.name} != computer`);
-const cServer = claude.mcpServers?.computer;
+if (claude.name !== "paotui") fail(`.claude-plugin/plugin.json name ${claude.name} != paotui`);
+const cServer = claude.mcpServers?.paotui;
 if (cServer?.command !== "node" || cServer?.args?.[0] !== "${CLAUDE_PLUGIN_ROOT}/server/index.mjs")
-	fail(".claude-plugin/plugin.json mcpServers.computer must run node ${CLAUDE_PLUGIN_ROOT}/server/index.mjs");
+	fail(".claude-plugin/plugin.json mcpServers.paotui must run node ${CLAUDE_PLUGIN_ROOT}/server/index.mjs");
 for (const ref of Object.values(cServer?.env ?? {})) {
 	const key = /^\$\{user_config\.(\w+)\}$/.exec(ref)?.[1];
 	if (key && !claude.userConfig?.[key]) fail(`.claude-plugin/plugin.json env references undeclared user_config.${key}`);
 }
 if (claude.icon && !exists(claude.icon)) fail(`.claude-plugin/plugin.json icon ${claude.icon} missing`);
-const entry = market.plugins?.find(p => p.name === "computer");
-if (!entry || entry.source !== "./") fail(".claude-plugin/marketplace.json must list computer with source ./");
+const entry = market.plugins?.find(p => p.name === "paotui");
+if (!entry || entry.source !== "./") fail(".claude-plugin/marketplace.json must list paotui with source ./");
 
 // Antigravity native plugin (docs: plugins.md, mcp_servers.md, rules.md of the agy-customizations skill).
 const AGY_KEYS = new Set(["name", "version", "description", "author", "homepage", "repository", "logo", "disabled"]);
 for (const k of Object.keys(agy)) if (!AGY_KEYS.has(k)) fail(`.antigravity-plugin/plugin.json has unknown key ${k}`);
-if (agy.name !== "computer") fail(`.antigravity-plugin/plugin.json name ${agy.name} != computer`);
+if (agy.name !== "paotui") fail(`.antigravity-plugin/plugin.json name ${agy.name} != paotui`);
 for (const k of ["homepage"]) if (agy[k] !== undefined && !/^https:\/\//.test(agy[k])) fail(`.antigravity-plugin/plugin.json ${k} must be https://`);
 if (agy.logo) {
 	if (!exists(agy.logo)) fail(`agy logo ${agy.logo} missing`);
 	if (agy.logo.split("/").some(part => part.startsWith("."))) fail(`agy logo ${agy.logo} is under a dot-directory, which the Marketplace bundle drops`);
 }
-const aServer = agyMcp.mcpServers?.computer;
+const aServer = agyMcp.mcpServers?.paotui;
 if (aServer?.command !== "node" || aServer?.args?.[0] !== "${PLUGIN_ROOT}/server/index.mjs")
-	fail("mcp_config.json mcpServers.computer must run node ${PLUGIN_ROOT}/server/index.mjs");
+	fail("mcp_config.json mcpServers.paotui must run node ${PLUGIN_ROOT}/server/index.mjs");
 if (!exists("rules/AGENTS.md")) fail("rules/AGENTS.md missing");
 else if (statSync(path.join(root, "rules/AGENTS.md")).size > 24000) fail("rules/AGENTS.md exceeds agy's 24,000-byte rule limit");
 
@@ -67,4 +67,4 @@ if (problems.length) {
 	for (const p of problems) console.error(`✘ ${p}`);
 	process.exit(1);
 }
-console.log(`✔ manifests consistent: computer ${pkg.version} (Claude Code plugin + marketplace, Antigravity plugin + mcp_config + rules)`);
+console.log(`✔ manifests consistent: paotui ${pkg.version} (Claude Code plugin + marketplace, Antigravity plugin + mcp_config + rules)`);

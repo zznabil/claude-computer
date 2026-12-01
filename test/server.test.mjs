@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import { describeWindowMiss } from "../server/windows.mjs";
 
-process.env.COMPUTER_CALL_TIMEOUT_MS = "2000";
-process.env.COMPUTER_AX_TIMEOUT_MS = "150";
-process.env.COMPUTER_SLOW_FIND_MS = "60";
-process.env.COMPUTER_TAKEOVER = "fallback";
+process.env.PAOTUI_CALL_TIMEOUT_MS = "2000";
+process.env.PAOTUI_AX_TIMEOUT_MS = "150";
+process.env.PAOTUI_SLOW_FIND_MS = "60";
+process.env.PAOTUI_TAKEOVER = "fallback";
 const { callTool, cancelRequest, shutdown, useNative } = await import("../server/tools.mjs");
 
 const never = () => new Promise(() => {});
@@ -572,8 +572,8 @@ test("E worker IPC preserves Uint8Array frames in capture and observe", async ()
 			observe() { return { capture: { data: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, mimeType: "image/png" }, accessibility: { text: "- w", nodeCount: 1 } }; }
 		} };\n`,
 	);
-	const prev = process.env.COMPUTER_TEST_ADDON;
-	process.env.COMPUTER_TEST_ADDON = pathToFileURL(addon).href;
+	const prev = process.env.PAOTUI_TEST_ADDON;
+	process.env.PAOTUI_TEST_ADDON = pathToFileURL(addon).href;
 	const w = createWorkerSession();
 	try {
 		const cap = await w.capture("1", {});
@@ -584,8 +584,8 @@ test("E worker IPC preserves Uint8Array frames in capture and observe", async ()
 		assert.equal(Buffer.from(obs.capture.data).toString("hex"), "01020304");
 	} finally {
 		await w.close();
-		if (prev === undefined) delete process.env.COMPUTER_TEST_ADDON;
-		else process.env.COMPUTER_TEST_ADDON = prev;
+		if (prev === undefined) delete process.env.PAOTUI_TEST_ADDON;
+		else process.env.PAOTUI_TEST_ADDON = prev;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

@@ -18,8 +18,8 @@ if (process.platform !== "win32") {
 const AGY = process.argv[2] ?? path.join(process.env.LOCALAPPDATA ?? "", "agy", "bin", "agy.exe");
 const MODEL = process.env.AGY_MODEL ?? "gemini-4-neon-medium";
 const TOOLS = ["capabilities", "list_windows", "screenshot", "ax_tree", "ax_find", "type_text", "element_set_value", "element_focus", "menu_select", "element_press", "element_click"];
-const dir = mkdtempSync(path.join(os.tmpdir(), "computer-agy-"));
-const name = `computer-agy-${process.pid}.txt`;
+const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-agy-"));
+const name = `paotui-agy-${process.pid}.txt`;
 const file = path.join(dir, name);
 writeFileSync(file, "");
 const typed = "hello from antigravity";
@@ -47,7 +47,7 @@ try {
 	console.log(`scratch window ${win.id} ${JSON.stringify(win.title)} focused=${win.focused}`);
 
 	const prompt = [
-		`Use only the tools of the "computer" MCP server, and act only on the window whose title contains "${name}". Do not touch any other window or app.`,
+		`Use only the tools of the "paotui" MCP server, and act only on the window whose title contains "${name}". Do not touch any other window or app.`,
 		`1. Call capabilities. 2. Call list_windows with title "${name}" and take its id.`,
 		`3. Call screenshot on that id. 4. Call ax_tree on that id.`,
 		mode === "keys"
@@ -57,7 +57,7 @@ try {
 		`7. Close the window without saving: menu_select with path ["File","Exit"], then ax_find the button titled "Don't Save" on the same id and element_press it (if element_press fails, element_click it).`,
 		`Finally reply with one line: READBACK=<the value from step 6>.`,
 	].join("\n");
-	const settings = JSON.stringify({ permissions: { allow: TOOLS.map(t => `mcp(computer_computer/${t})`) } });
+	const settings = JSON.stringify({ permissions: { allow: TOOLS.map(t => `mcp(paotui_paotui/${t})`) } });
 	const run = spawnSync(AGY, ["-p", prompt, "--model", MODEL, "--settings", settings, "--output-format", "stream-json", "--print-timeout", "400s"], {
 		cwd: dir,
 		encoding: "utf8",
@@ -75,12 +75,12 @@ try {
 	for (const e of events) {
 		const u = e.step_update;
 		const p = u?.tool_info?.parameters;
-		if (u?.tool_name !== "call_mcp_tool" || p?.ServerName !== "computer_computer") continue;
+		if (u?.tool_name !== "call_mcp_tool" || p?.ServerName !== "paotui_paotui") continue;
 		if (u.state === "ACTIVE") continue;
 		calls.set(u.step_index, { tool: p.ToolName, state: u.state, error: u.tool_info?.error?.message });
 	}
 	const list = [...calls.values()];
-	console.log("agy tool calls (server computer_computer):");
+	console.log("agy tool calls (server paotui_paotui):");
 	for (const c of list) console.log(`  ${c.tool}: ${c.state}${c.error ? ` (${c.error.slice(0, 160)})` : ""}`);
 	const result = events.find(e => e.event === "result")?.result;
 	const done = t => list.some(c => c.tool === t && c.state !== "ERROR");

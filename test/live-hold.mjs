@@ -9,7 +9,7 @@ if (process.platform !== "win32") {
 	console.log("skipped: Windows only");
 	process.exit(0);
 }
-const title = `computer-hold-${process.pid}`;
+const title = `paotui-hold-${process.pid}`;
 const ps =
 	"Add-Type -AssemblyName System.Windows.Forms; " +
 	`$f=New-Object Windows.Forms.Form; $f.Text='${title}'; $f.Width=420; $f.Height=220; ` +

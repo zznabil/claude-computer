@@ -5,7 +5,7 @@
 import { loadNative } from "./native.mjs";
 
 const escapeStopKey = process.argv[2];
-const testAddon = process.env.COMPUTER_TEST_ADDON;
+const testAddon = process.env.PAOTUI_TEST_ADDON;
 const { native } = testAddon
 	? await import(testAddon)
 	: await loadNative(msg => process.send?.({ type: "log", message: msg }));

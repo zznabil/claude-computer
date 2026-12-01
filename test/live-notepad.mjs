@@ -12,8 +12,8 @@ if (process.platform !== "win32") {
 	console.log("skipped: Windows only");
 	process.exit(0);
 }
-const dir = mkdtempSync(path.join(os.tmpdir(), "computer-live-"));
-const name = `computer-live-${process.pid}.txt`;
+const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-live-"));
+const name = `paotui-live-${process.pid}.txt`;
 const file = path.join(dir, name);
 writeFileSync(file, "");
 const s = startServer();
@@ -84,7 +84,7 @@ try {
 	const tree = textOf(await call("ax_tree", { target: win.id }));
 	ok("ax_tree", /textfield .*\[ref=e\d+\]/.test(tree), tree.split("\n")[0]);
 
-	const typed = "typed by the computer plugin";
+	const typed = "typed by the paotui plugin";
 	const findEdit = async () => JSON.parse(textOf(await call("ax_find", { target: win.id, role: "textfield", limit: 1 })))[0];
 	let t = await s.call("type_text", { target: win.id, text: typed });
 	if (t.isError && /refused to activate the exact target window.*no input was sent/.test(textOf(t))) {

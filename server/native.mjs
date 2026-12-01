@@ -54,7 +54,7 @@ function npmInstall(dir, log) {
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(
 		path.join(dir, "package.json"),
-		JSON.stringify({ name: "computer-plugin-deps", private: true, dependencies: { [LEAF]: NATIVE_VERSION } }, null, 2),
+		JSON.stringify({ name: "paotui-deps", private: true, dependencies: { [LEAF]: NATIVE_VERSION } }, null, 2),
 	);
 	log(`installing ${LEAF}@${NATIVE_VERSION} into ${dir} (one-time; about 130-300 MB unpacked)`);
 	// npm is npm.cmd on Windows, which needs cmd.exe; a fixed command string avoids
