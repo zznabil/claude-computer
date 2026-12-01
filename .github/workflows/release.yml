@@ -35,7 +35,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir pkg && unzip -q "dist/paotui-$VERSION.zip" -d pkg
           node pkg/paotui/scripts/check-manifests.mjs --tag "$GITHUB_REF_NAME"
-          npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate pkg/computer
+          npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate pkg/paotui
       - name: Release notes from CHANGELOG.md
         run: node scripts/release-notes.mjs "${GITHUB_REF_NAME#v}" > notes.md
       - name: Create GitHub release
