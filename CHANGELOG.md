@@ -4,6 +4,11 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
+### Changed
+- The README, agent rules, server instructions and `click` description no longer promise that input leaves the user's screen alone. A new README section, "When paotui interrupts", lists the cases that interrupt the user (takeover, front-window calls, dialogs, holds, requests to the user) and the agent (Escape, refusals, waits and session resets).
+
 ## [0.4.0] - 2026-12-01
 
 ### Changed (breaking: new name)
