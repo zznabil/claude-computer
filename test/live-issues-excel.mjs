@@ -18,7 +18,7 @@ const onlyIdx = args.indexOf("--only");
 const only = onlyIdx >= 0 ? args[onlyIdx + 1] : null;
 const shouldRun = id => !only || only === id;
 
-const dir = mkdtempSync(path.join(os.tmpdir(), "computer-excel-"));
+const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-excel-"));
 const wbName = `live-excel-${process.pid}.xlsx`;
 const wbPath = path.join(dir, wbName);
 

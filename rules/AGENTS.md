@@ -1,6 +1,6 @@
-# computer plugin: desktop computer use
+# paotui plugin: desktop computer use
 
-The `computer` MCP server controls the host desktop: windows, screenshots, OS accessibility (AX) trees, native input and the clipboard. These rules apply whenever you use its tools.
+The `paotui` MCP server controls the host desktop: windows, screenshots, OS accessibility (AX) trees, native input and the clipboard. These rules apply whenever you use its tools.
 
 ## Safety (critical)
 

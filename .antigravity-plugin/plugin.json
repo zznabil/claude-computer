@@ -1,11 +1,11 @@
 {
-  "name": "computer",
-  "version": "0.3.3",
+  "name": "paotui",
+  "version": "0.4.0",
   "description": "Desktop computer use: list displays/windows, screenshot windows, read OS accessibility trees with element refs, act on elements, native background input, clipboard. Backed by the oh-my-pi desktop addon.",
   "author": {
     "name": "zznabil"
   },
-  "homepage": "https://github.com/zznabil/claude-computer",
-  "repository": "https://github.com/zznabil/claude-computer",
+  "homepage": "https://github.com/zznabil/paotui",
+  "repository": "https://github.com/zznabil/paotui",
   "logo": "assets/icon.png"
 }

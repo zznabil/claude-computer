@@ -3,7 +3,7 @@
 // guard fails with a native error instead of acting.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -31,7 +31,7 @@ test("initialize, tools/list, annotations, validation", async () => {
 	const s = startServer();
 	try {
 		const init = await s.init();
-		assert.equal(init.result.serverInfo.name, "computer");
+		assert.equal(init.result.serverInfo.name, "paotui");
 		const versions = ["package.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json"].map(
 			f => JSON.parse(readFileSync(path.join(root, f), "utf8")).version,
 		);
@@ -63,7 +63,7 @@ test("initialize, tools/list, annotations, validation", async () => {
 });
 
 test("refuse setting blocks takeover, desktop input, raises and reveal before sending", async () => {
-	await withServer({ COMPUTER_TAKEOVER: "refuse" }, async (s, caps) => {
+	await withServer({ PAOTUI_TAKEOVER: "refuse" }, async (s, caps) => {
 		if (!caps) return; // no native backend on this host
 		assert.equal(caps.takeoverSetting, "refuse");
 		for (const [name, args] of [
@@ -97,7 +97,7 @@ test("refuse setting blocks takeover, desktop input, raises and reveal before se
 });
 
 test("fallback setting does not refuse a raise action before native", async () => {
-	await withServer({ COMPUTER_TAKEOVER: "fallback" }, async (s, caps) => {
+	await withServer({ PAOTUI_TAKEOVER: "fallback" }, async (s, caps) => {
 		if (!caps) return;
 		const r = await s.call("element_press", { ref: "e999999", action: "raise" });
 		assert.doesNotMatch(textOf(r), /^BackgroundUnavailable/);
@@ -135,7 +135,7 @@ test("hold_keys and hold_mouse validate duration and honour refuse before sendin
 		assert.equal(missing.isError, true);
 		assert.doesNotMatch(textOf(missing), /^InvalidArguments/);
 	});
-	await withServer({ COMPUTER_TAKEOVER: "refuse" }, async (s, caps) => {
+	await withServer({ PAOTUI_TAKEOVER: "refuse" }, async (s, caps) => {
 		if (!caps) return;
 		for (const [name, args] of [
 			["hold_keys", { target: "no-such-window", keys: "shift", duration: 1, takeover: true }],
@@ -151,7 +151,7 @@ test("hold_keys and hold_mouse validate duration and honour refuse before sendin
 });
 
 test("list_windows wait polls, returns early on a match and extends the call deadline", async () => {
-	await withServer({ COMPUTER_CALL_TIMEOUT_MS: "300" }, async (s, caps) => {
+	await withServer({ PAOTUI_CALL_TIMEOUT_MS: "300" }, async (s, caps) => {
 		if (!caps) return;
 		const bad = await s.call("list_windows", { wait: 10001 });
 		assert.match(textOf(bad), /^InvalidArguments: wait takes milliseconds from 0 to 10000/);
@@ -189,7 +189,7 @@ test("list_windows wait polls, returns early on a match and extends the call dea
 });
 
 test("call deadline cancels a slow call and the queue recovers", async () => {
-	await withServer({ COMPUTER_CALL_TIMEOUT_MS: "20" }, async (s, caps) => {
+	await withServer({ PAOTUI_CALL_TIMEOUT_MS: "20" }, async (s, caps) => {
 		if (!caps) return;
 		const r = await s.call("list_applications", {});
 		assert.match(textOf(r), /^Timeout: list_applications did not finish within 20 ms and was cancelled/);
@@ -200,11 +200,11 @@ test("call deadline cancels a slow call and the queue recovers", async () => {
 });
 
 test("npm install is killed at its timeout", async () => {
-	const data = mkdtempSync(path.join(os.tmpdir(), "computer-install-"));
+	const data = mkdtempSync(path.join(os.tmpdir(), "paotui-install-"));
 	// An empty plugin data dir forces the download path, unless a local ./node_modules install exists.
 	const local = await import("node:fs").then(fs => fs.existsSync(path.join(root, "node_modules", "@oh-my-pi")));
 	if (local) return; // a local addon install short-circuits the download path
-	const s = startServer({ CLAUDE_PLUGIN_DATA: data, COMPUTER_INSTALL_TIMEOUT_MS: "1" });
+	const s = startServer({ CLAUDE_PLUGIN_DATA: data, PAOTUI_INSTALL_TIMEOUT_MS: "1" });
 	try {
 		await s.init();
 		const r = await s.call("capabilities");
@@ -243,38 +243,65 @@ test("stdin close closes the session and exits promptly", async () => {
 // ---------- host detection, data dir and settings (server/config.mjs) ----------
 function loadConfig(env) {
 	const base = { ...process.env };
-	for (const k of Object.keys(base)) if (/^(CLAUDE_PLUGIN_|PLUGIN_|COMPUTER_)/.test(k)) delete base[k];
+	for (const k of Object.keys(base)) if (/^(CLAUDE_PLUGIN_|PLUGIN_|COMPUTER_|PAOTUI_)/.test(k)) delete base[k];
 	const r = spawnSync(process.execPath, ["--input-type=module", "-e",
-		`const m = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "config.mjs")).href)}); console.log(JSON.stringify({ host: m.HOST, dataDir: m.dataDir(), settings: m.SETTINGS, sources: m.SETTING_SOURCES }));`,
+		`const m = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "config.mjs")).href)}); console.log(JSON.stringify({ host: m.HOST, dataDir: m.dataDir(), settings: m.SETTINGS, sources: m.SETTING_SOURCES, settingsFile: m.SETTINGS_FILE }));`,
 	], { env: { ...base, ...env }, encoding: "utf8" });
 	assert.equal(r.status, 0, r.stderr);
 	return JSON.parse(r.stdout);
 }
 
 test("config: host, data dir and settings precedence", () => {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "computer-cfg-"));
+	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-cfg-"));
 	try {
 		writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ takeover: "refuse", max_width: 800 }));
 		// Claude Code: CLAUDE_PLUGIN_DATA; an unexpanded ${user_config.*} counts as unset.
-		const claude = loadConfig({ CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: dir, COMPUTER_TAKEOVER: "${user_config.takeover}", COMPUTER_MAX_HEIGHT: "600" });
+		const claude = loadConfig({ CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: dir, PAOTUI_TAKEOVER: "${user_config.takeover}", PAOTUI_MAX_HEIGHT: "600" });
 		assert.equal(claude.host, "claude-code");
 		assert.equal(claude.dataDir, dir);
 		assert.deepEqual([claude.settings.takeover, claude.settings.max_width, claude.settings.max_height], ["refuse", 800, 600]);
-		assert.equal(claude.sources.max_height, "env COMPUTER_MAX_HEIGHT");
+		assert.equal(claude.sources.max_height, "env PAOTUI_MAX_HEIGHT");
 		// Antigravity: PLUGIN_DATA; env beats settings.json.
-		const agy = loadConfig({ PLUGIN_ROOT: root, PLUGIN_DATA: dir, COMPUTER_TAKEOVER: "fallback" });
+		const agy = loadConfig({ PLUGIN_ROOT: root, PLUGIN_DATA: dir, PAOTUI_TAKEOVER: "fallback" });
 		assert.equal(agy.host, "antigravity");
 		assert.equal(agy.dataDir, dir);
 		assert.equal(agy.settings.takeover, "fallback");
-		assert.equal(agy.sources.takeover, "env COMPUTER_TAKEOVER");
+		assert.equal(agy.sources.takeover, "env PAOTUI_TAKEOVER");
 		assert.equal(agy.settings.max_width, 800);
-		// Standalone: ~/.cache/claude-computer and defaults.
+		// Standalone: ~/.cache/paotui and defaults.
 		const alone = loadConfig({});
 		assert.equal(alone.host, "standalone");
-		assert.equal(alone.dataDir, path.join(os.homedir(), ".cache", "claude-computer"));
+		assert.equal(alone.dataDir, path.join(os.homedir(), ".cache", "paotui"));
 		assert.deepEqual([alone.settings.takeover, alone.settings.max_width], ["fallback", 1366]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("config: settings and env names from before the rename to paotui still apply", () => {
+	const parent = mkdtempSync(path.join(os.tmpdir(), "paotui-legacy-"));
+	try {
+		// Claude Code keeps plugin data per plugin id: the old id was computer@claude-computer.
+		const now = path.join(parent, "paotui-paotui");
+		const old = path.join(parent, "computer-claude-computer");
+		mkdirSync(now);
+		mkdirSync(old);
+		writeFileSync(path.join(old, "settings.json"), JSON.stringify({ max_width: 900 }));
+		const legacy = loadConfig({ CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: now, COMPUTER_TAKEOVER: "refuse", COMPUTER_MAX_HEIGHT: "500", PAOTUI_MAX_HEIGHT: "700" });
+		assert.equal(legacy.dataDir, now);
+		assert.equal(legacy.settingsFile, path.join(old, "settings.json"));
+		assert.equal(legacy.settings.max_width, 900);
+		assert.equal(legacy.settings.takeover, "refuse");
+		assert.equal(legacy.sources.takeover, "env COMPUTER_TAKEOVER");
+		// The new name wins over the old one.
+		assert.equal(legacy.settings.max_height, 700);
+		// Once the new folder has its own settings.json, the old one is ignored.
+		writeFileSync(path.join(now, "settings.json"), JSON.stringify({ max_width: 1000 }));
+		const fresh = loadConfig({ CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: now });
+		assert.equal(fresh.settingsFile, path.join(now, "settings.json"));
+		assert.equal(fresh.settings.max_width, 1000);
+	} finally {
+		rmSync(parent, { recursive: true, force: true });
 	}
 });
 

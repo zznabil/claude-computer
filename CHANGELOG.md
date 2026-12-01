@@ -4,6 +4,14 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+### Changed (breaking: new name)
+- The plugin is now **paotui** (跑腿, an errand runner in Taiwan): plugin and marketplace `paotui@paotui` (was `computer@claude-computer`), MCP server `paotui`, repository `zznabil/paotui` (GitHub redirects the old URL). Tool names change from `mcp__plugin_computer_computer__*` to `mcp__plugin_paotui_paotui__*`, and in agy from `computer_computer` to `paotui_paotui`: update allow-lists. The tools and their behaviour are unchanged.
+- Environment variables are `PAOTUI_*`. The old `COMPUTER_*` names still apply when the new one is unset, and `capabilities` names the one in use.
+- The standalone data folder is `~/.cache/paotui`. Until the new data folder has a `settings.json`, the server reads the one under the old plugin id (`~/.cache/claude-computer`, Claude Code's `computer-claude-computer`, agy's `plugin_data/computer`). The addon downloads again once into the new folder.
+- New icon and banner, rendered by `scripts/make-art.mjs` (was `make-icon.mjs`); the diagrams use the same earth colours. Release archives are `paotui-<version>.zip` and `.tar.gz`.
+
 ### Changed
 - Desktop addon `@oh-my-pi/pi-natives` 19.2.1 → 19.3.0. Desktop-target clicks, holds, drags and wheel go through Windows `SendInput` directly; a native memory growth with new `AbortSignal` objects is fixed. The Windows limits in `docs/upstream-notes.md` (#3, #4, #5, #7) stay open upstream.
 - A screenshot of a locked session on Windows names the causes (locked or disconnected session, UAC secure desktop) and says the frame confirms nothing until the session is back.

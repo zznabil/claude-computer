@@ -1,12 +1,12 @@
 {
-  "name": "claude-computer",
+  "name": "paotui",
   "owner": {
     "name": "zznabil"
   },
-  "description": "Local marketplace for the computer plugin",
+  "description": "Marketplace for the paotui plugin",
   "plugins": [
     {
-      "name": "computer",
+      "name": "paotui",
       "source": "./",
       "description": "Desktop computer use: windows, screenshots, accessibility trees, native input, clipboard"
     }

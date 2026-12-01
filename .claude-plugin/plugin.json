@@ -1,13 +1,13 @@
 {
-  "name": "computer",
-  "displayName": "Computer",
-  "version": "0.3.3",
+  "name": "paotui",
+  "displayName": "Paotui",
+  "version": "0.4.0",
   "description": "Desktop computer use: list displays/windows, screenshot windows, read OS accessibility trees with element refs, act on elements, native background input, clipboard. Backed by the oh-my-pi desktop addon.",
   "author": {
     "name": "zznabil"
   },
-  "homepage": "https://github.com/zznabil/claude-computer",
-  "repository": "https://github.com/zznabil/claude-computer",
+  "homepage": "https://github.com/zznabil/paotui",
+  "repository": "https://github.com/zznabil/paotui",
   "license": "MIT",
   "icon": "./assets/icon.png",
   "keywords": [
@@ -26,15 +26,15 @@
     ]
   },
   "mcpServers": {
-    "computer": {
+    "paotui": {
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/server/index.mjs"
       ],
       "env": {
-        "COMPUTER_TAKEOVER": "${user_config.takeover}",
-        "COMPUTER_MAX_WIDTH": "${user_config.max_width}",
-        "COMPUTER_MAX_HEIGHT": "${user_config.max_height}"
+        "PAOTUI_TAKEOVER": "${user_config.takeover}",
+        "PAOTUI_MAX_WIDTH": "${user_config.max_width}",
+        "PAOTUI_MAX_HEIGHT": "${user_config.max_height}"
       }
     }
   },

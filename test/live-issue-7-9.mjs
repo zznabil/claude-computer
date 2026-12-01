@@ -11,7 +11,7 @@ if (process.platform !== "win32") {
 	process.exit(0);
 }
 
-const dir = mkdtempSync(path.join(os.tmpdir(), "computer-i79-"));
+const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-i79-"));
 const wbName = `live-i79-${process.pid}.xlsx`;
 const wbPath = path.join(dir, wbName);
 

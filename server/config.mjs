@@ -1,11 +1,12 @@
 // Host detection, data directory and settings, shared by Claude Code and
 // Antigravity (agy).
 //
-// Settings precedence, per key: environment variable (COMPUTER_*), then
+// Settings precedence, per key: environment variable (PAOTUI_*, or the
+// legacy COMPUTER_* name), then
 // `settings.json` in the plugin data directory, then the default. An env value
 // that is empty or still an unexpanded `${...}` placeholder counts as unset.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -19,21 +20,38 @@ export const HOST = env.CLAUDE_PLUGIN_ROOT ? "claude-code" : env.PLUGIN_ROOT ? "
 
 const set = v => typeof v === "string" && v.trim() !== "" && !/\$\{[^}]*\}/.test(v);
 
-/** Persistent per-plugin data: CLAUDE_PLUGIN_DATA (Claude Code), PLUGIN_DATA (agy), else ~/.cache/claude-computer. */
-export function dataDir() {
-	if (set(env.CLAUDE_PLUGIN_DATA)) return env.CLAUDE_PLUGIN_DATA;
-	if (set(env.PLUGIN_DATA)) return env.PLUGIN_DATA;
+/** Persistent per-plugin data: CLAUDE_PLUGIN_DATA (Claude Code), PLUGIN_DATA (agy), else ~/.cache/paotui. */
+export function dataDir(e = env) {
+	if (set(e.CLAUDE_PLUGIN_DATA)) return e.CLAUDE_PLUGIN_DATA;
+	if (set(e.PLUGIN_DATA)) return e.PLUGIN_DATA;
+	return path.join(os.homedir(), ".cache", "paotui");
+}
+
+/**
+ * Where the plugin kept its data before the rename from `computer` (repo
+ * claude-computer): the same host's folder under the old plugin id.
+ */
+export function legacyDataDir(e = env) {
+	if (set(e.CLAUDE_PLUGIN_DATA)) return path.join(path.dirname(e.CLAUDE_PLUGIN_DATA), "computer-claude-computer");
+	if (set(e.PLUGIN_DATA)) return path.join(path.dirname(e.PLUGIN_DATA), "computer");
 	return path.join(os.homedir(), ".cache", "claude-computer");
 }
 
-export const SETTINGS_FILE = path.join(dataDir(), "settings.json");
+/** settings.json in the data folder; before the first one is written there, the one under the old plugin id. */
+export function settingsFile(e = env) {
+	const now = path.join(dataDir(e), "settings.json");
+	const old = path.join(legacyDataDir(e), "settings.json");
+	return !existsSync(now) && existsSync(old) ? old : now;
+}
+
+export const SETTINGS_FILE = settingsFile();
 
 function readSettingsFile() {
 	try {
 		const parsed = JSON.parse(readFileSync(SETTINGS_FILE, "utf8"));
 		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
 	} catch (error) {
-		if (error?.code !== "ENOENT") process.stderr.write(`[computer] ignoring ${SETTINGS_FILE}: ${error.message}\n`);
+		if (error?.code !== "ENOENT") process.stderr.write(`[paotui] ignoring ${SETTINGS_FILE}: ${error.message}\n`);
 		return {};
 	}
 }
@@ -41,11 +59,20 @@ function readSettingsFile() {
 const file = readSettingsFile();
 const sources = {};
 
+/** An env setting by its name (PAOTUI_X), else by its pre-rename name (COMPUTER_X). */
+export function envSetting(name, e = env) {
+	if (set(e[name])) return { name, value: e[name] };
+	const old = name.replace(/^PAOTUI_/, "COMPUTER_");
+	if (set(e[old])) return { name: old, value: e[old] };
+	return undefined;
+}
+
 function pickSetting(key, envName, parse, fallback) {
-	if (set(env[envName])) {
-		const v = parse(env[envName]);
+	const found = envSetting(envName);
+	if (found) {
+		const v = parse(found.value);
 		if (v !== undefined) {
-			sources[key] = `env ${envName}`;
+			sources[key] = `env ${found.name}`;
 			return v;
 		}
 	}
@@ -64,11 +91,11 @@ const takeover = v => (v === "refuse" || v === "fallback" ? v : undefined);
 const positive = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
 
 export const SETTINGS = {
-	takeover: pickSetting("takeover", "COMPUTER_TAKEOVER", takeover, "fallback"),
-	max_width: pickSetting("max_width", "COMPUTER_MAX_WIDTH", positive, 1366),
-	max_height: pickSetting("max_height", "COMPUTER_MAX_HEIGHT", positive, 768),
-	call_timeout_ms: pickSetting("call_timeout_ms", "COMPUTER_CALL_TIMEOUT_MS", positive, 120000),
-	ax_timeout_ms: pickSetting("ax_timeout_ms", "COMPUTER_AX_TIMEOUT_MS", positive, 30000),
-	install_timeout_ms: pickSetting("install_timeout_ms", "COMPUTER_INSTALL_TIMEOUT_MS", positive, 600000),
+	takeover: pickSetting("takeover", "PAOTUI_TAKEOVER", takeover, "fallback"),
+	max_width: pickSetting("max_width", "PAOTUI_MAX_WIDTH", positive, 1366),
+	max_height: pickSetting("max_height", "PAOTUI_MAX_HEIGHT", positive, 768),
+	call_timeout_ms: pickSetting("call_timeout_ms", "PAOTUI_CALL_TIMEOUT_MS", positive, 120000),
+	ax_timeout_ms: pickSetting("ax_timeout_ms", "PAOTUI_AX_TIMEOUT_MS", positive, 30000),
+	install_timeout_ms: pickSetting("install_timeout_ms", "PAOTUI_INSTALL_TIMEOUT_MS", positive, 600000),
 };
 export const SETTING_SOURCES = sources;

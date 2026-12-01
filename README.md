@@ -1,37 +1,39 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="computer — desktop computer use MCP plugin for Claude Code and Antigravity" width="100%">
+  <img src="assets/banner.png" alt="The word paotui hand-painted in ochre on red murram, beside a sponge at the head of a queue of glazed clay window tiles" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/zznabil/claude-computer/actions/workflows/ci.yml"><img src="https://github.com/zznabil/claude-computer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/zznabil/claude-computer/releases/latest"><img src="https://img.shields.io/github/v/release/zznabil/claude-computer?color=D64933&labelColor=1A1614" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3D7A5A?labelColor=1A1614" alt="License: MIT"></a>
+  <a href="https://github.com/zznabil/paotui/actions/workflows/ci.yml"><img src="https://github.com/zznabil/paotui/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/zznabil/paotui/releases/latest"><img src="https://img.shields.io/github/v/release/zznabil/paotui?color=A8432A&labelColor=23140D" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-C98A2B?labelColor=23140D" alt="License: MIT"></a>
 </p>
 
-Desktop computer use for **Claude Code** and **Antigravity (`agy`)**. One dependency-free Node.js MCP server backed by [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Rust desktop addon — lists windows, takes screenshots, reads OS accessibility trees, sends background-first input, and accesses the clipboard on Windows, macOS and Linux.
+**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time, in the background, while your own pointer and keyboard stay yours. One dependency-free Node.js MCP server backed by [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Rust desktop addon — lists windows, takes screenshots, reads OS accessibility trees, sends background-first input, and accesses the clipboard on Windows, macOS and Linux.
 
 ## Quick start
 
 **Claude Code** (v2.1.271+, Node.js 18+):
 
 ```sh
-claude plugin marketplace add zznabil/claude-computer
-claude plugin install computer@claude-computer
+claude plugin marketplace add zznabil/paotui
+claude plugin install paotui@paotui
 ```
 
 **Antigravity CLI (`agy` 1.5.17+)** — same folder, native plugin, no conversion:
 
 ```sh
-agy plugin install https://github.com/zznabil/claude-computer
+agy plugin install https://github.com/zznabil/paotui
 ```
 
-Pin a release with `agy plugin install https://github.com/zznabil/claude-computer/tree/v0.2.0`. agy also installs a local folder (a clone, or the extracted release zip): `agy plugin install ./claude-computer`. It does not install a `.zip` file directly.
+Pin a release with `agy plugin install https://github.com/zznabil/paotui/tree/v0.4.0`. agy also installs a local folder (a clone, or the extracted release zip): `agy plugin install ./paotui`. It does not install a `.zip` file directly.
 
 On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0` (exact pin, `--ignore-scripts`, ~130–300 MB unpacked) into the host's plugin data folder. Then just ask:
 
 - *"List my open windows."*
 - *"Take a screenshot of the Notepad window and tell me what it says."*
 - *"In the Settings window, turn on Dark mode."*
+
+**Coming from `computer@claude-computer`** (0.3.x): this is the same plugin under its new name. Install `paotui@paotui` as above, then `claude plugin uninstall computer@claude-computer` and `claude plugin marketplace remove claude-computer` (agy: `agy plugin uninstall computer`). Old `COMPUTER_*` variables and an old `settings.json` still apply until you set new ones. Tool names change from `mcp__plugin_computer_computer__*` to `mcp__plugin_paotui_paotui__*` (agy: `computer_computer` to `paotui_paotui`): update allow-lists.
 
 ## How it works
 
@@ -77,41 +79,41 @@ Every tool carries MCP annotations: **12** inspection tools set `readOnlyHint: t
 {
   "permissions": {
     "allow": [
-      "mcp__plugin_computer_computer__capabilities",
-      "mcp__plugin_computer_computer__list_displays",
-      "mcp__plugin_computer_computer__list_windows",
-      "mcp__plugin_computer_computer__list_applications",
-      "mcp__plugin_computer_computer__screenshot",
-      "mcp__plugin_computer_computer__observe",
-      "mcp__plugin_computer_computer__ax_tree",
-      "mcp__plugin_computer_computer__ax_find",
-      "mcp__plugin_computer_computer__ax_element",
-      "mcp__plugin_computer_computer__ax_element_at",
-      "mcp__plugin_computer_computer__ax_focused",
-      "mcp__plugin_computer_computer__clipboard_read"
+      "mcp__plugin_paotui_paotui__capabilities",
+      "mcp__plugin_paotui_paotui__list_displays",
+      "mcp__plugin_paotui_paotui__list_windows",
+      "mcp__plugin_paotui_paotui__list_applications",
+      "mcp__plugin_paotui_paotui__screenshot",
+      "mcp__plugin_paotui_paotui__observe",
+      "mcp__plugin_paotui_paotui__ax_tree",
+      "mcp__plugin_paotui_paotui__ax_find",
+      "mcp__plugin_paotui_paotui__ax_element",
+      "mcp__plugin_paotui_paotui__ax_element_at",
+      "mcp__plugin_paotui_paotui__ax_focused",
+      "mcp__plugin_paotui_paotui__clipboard_read"
     ]
   }
 }
 ```
 
-**Antigravity (`agy`)** — `agy` ignores `readOnlyHint` and names the server `computer_computer`. Add to `~/.gemini/antigravity-cli/settings.json` (or pass via `agy --settings '<json>'`):
+**Antigravity (`agy`)** — `agy` ignores `readOnlyHint` and names the server `paotui_paotui`. Add to `~/.gemini/antigravity-cli/settings.json` (or pass via `agy --settings '<json>'`):
 
 ```json
 {
   "permissions": {
     "allow": [
-      "mcp(computer_computer/capabilities)",
-      "mcp(computer_computer/list_displays)",
-      "mcp(computer_computer/list_windows)",
-      "mcp(computer_computer/list_applications)",
-      "mcp(computer_computer/screenshot)",
-      "mcp(computer_computer/observe)",
-      "mcp(computer_computer/ax_tree)",
-      "mcp(computer_computer/ax_find)",
-      "mcp(computer_computer/ax_element)",
-      "mcp(computer_computer/ax_element_at)",
-      "mcp(computer_computer/ax_focused)",
-      "mcp(computer_computer/clipboard_read)"
+      "mcp(paotui_paotui/capabilities)",
+      "mcp(paotui_paotui/list_displays)",
+      "mcp(paotui_paotui/list_windows)",
+      "mcp(paotui_paotui/list_applications)",
+      "mcp(paotui_paotui/screenshot)",
+      "mcp(paotui_paotui/observe)",
+      "mcp(paotui_paotui/ax_tree)",
+      "mcp(paotui_paotui/ax_find)",
+      "mcp(paotui_paotui/ax_element)",
+      "mcp(paotui_paotui/ax_element_at)",
+      "mcp(paotui_paotui/ax_focused)",
+      "mcp(paotui_paotui/clipboard_read)"
     ]
   }
 }
@@ -124,23 +126,23 @@ Leave out `clipboard_read` and `screenshot` if you want a prompt before reading 
 <details>
 <summary><strong>Configuration, settings.json, updates &amp; environment overrides</strong></summary>
 
-- **Claude Code**: run `/plugin configure computer@claude-computer` or `/config`. To update: `claude plugin marketplace update claude-computer`, then `claude plugin update computer@claude-computer`, then restart Claude Code. Try a local clone for one session with `claude --plugin-dir /path/to/claude-computer`.
-- **Antigravity (`agy`)**: put `settings.json` in `PLUGIN_DATA` (e.g. `~/.gemini/antigravity-cli/plugin_data/computer/settings.json`), which survives updates:
+- **Claude Code**: run `/plugin configure paotui@paotui` or `/config`. To update: `claude plugin marketplace update paotui`, then `claude plugin update paotui@paotui`, then restart Claude Code. Try a local clone for one session with `claude --plugin-dir /path/to/paotui`.
+- **Antigravity (`agy`)**: put `settings.json` in `PLUGIN_DATA` (e.g. `~/.gemini/antigravity-cli/plugin_data/paotui/settings.json`), which survives updates:
 
 ```json
 { "takeover": "refuse", "max_width": 1366, "max_height": 768 }
 ```
 
-To update in `agy`, close running `agy` sessions first on Windows (so the open server doesn't block renaming the folder), then re-run `agy plugin install`. Remove with `agy plugin uninstall computer`.
+To update in `agy`, close running `agy` sessions first on Windows (so the open server doesn't block renaming the folder), then re-run `agy plugin install`. Remove with `agy plugin uninstall paotui`.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `takeover` | `fallback` | `fallback`: briefly takes over when an app rejects background input, then hands focus back. `refuse`: never steals focus; refuses `takeover: true`, desktop/display input, `raise_window`, raise AX actions, `open_application` with `activate`/`reveal`, off-macOS `element_focus`, and (macOS) menu-opening calls. |
 | `max_width` / `max_height` | `1366` / `768` | Maximum screenshot dimensions sent to the agent; input coordinates follow the delivered image. |
-| `call_timeout_ms` | `120000` | Env: `COMPUTER_CALL_TIMEOUT_MS`. Cancels calls past deadline (`Timeout`). |
-| `install_timeout_ms` | `600000` | Env: `COMPUTER_INSTALL_TIMEOUT_MS`. Kills hung first-run `npm install`. |
+| `call_timeout_ms` | `120000` | Env: `PAOTUI_CALL_TIMEOUT_MS`. Cancels calls past deadline (`Timeout`). |
+| `install_timeout_ms` | `600000` | Env: `PAOTUI_INSTALL_TIMEOUT_MS`. Kills hung first-run `npm install`. |
 
-**Precedence**: environment variable (`COMPUTER_*`) → `settings.json` in plugin data dir (`CLAUDE_PLUGIN_DATA`, `PLUGIN_DATA`, or `~/.cache/claude-computer`) → default. Call `capabilities` to inspect the active host, data folder, settings, and sources.
+**Precedence**: environment variable (`PAOTUI_*`, else the pre-0.4 `COMPUTER_*`) → `settings.json` in plugin data dir (`CLAUDE_PLUGIN_DATA`, `PLUGIN_DATA`, or `~/.cache/paotui`; while that has none, the one under the old plugin id) → default. Call `capabilities` to inspect the active host, data folder, settings, and sources.
 
 </details>
 
@@ -172,7 +174,7 @@ node test/live-notepad.mjs     # Windows: scratch Notepad round-trip
 node test/live-agy.mjs         # Windows + agy: agy drives a scratch Notepad round-trip
 node test/live-hold.mjs        # Windows: hold_keys, hold_mouse and list_windows wait on a scratch WinForms window (works while the screen is locked)
 node scripts/check-addon-drift.mjs   # pinned addon vs npm latest (--offline: local pins only)
-node scripts/make-icon.mjs     # regenerate assets/icon.png
+node scripts/make-art.mjs      # regenerate assets/icon.png and assets/banner.png
 ```
 
 </details>

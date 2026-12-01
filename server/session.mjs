@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { loadNative } from "./native.mjs";
 
 /** Sessions with one key share the physical-Escape count, so recycling never loses a stop. */
-const ESCAPE_KEY = `claude-computer-${process.pid}`;
+const ESCAPE_KEY = `paotui-${process.pid}`;
 const WORKER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "session-worker.mjs");
 
 let native;

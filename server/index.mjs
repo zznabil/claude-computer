@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// `computer` MCP server: desktop computer use for Claude Code, backed by the
+// `paotui` MCP server: desktop computer use for Claude Code and Antigravity, backed by the
 // prebuilt oh-my-pi desktop addon (MIT). See README.md and NOTICE.
 
 import { readFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { loadNative } from "./native.mjs";
 import { callTool, cancelRequest, setLogger, shutdown, toolDefs } from "./tools.mjs";
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-const log = msg => process.stderr.write(`[computer] ${msg}\n`);
+const log = msg => process.stderr.write(`[paotui] ${msg}\n`);
 setLogger(log);
 
 const instructions = `Desktop computer use on the host OS (windows, screenshots, accessibility trees, native input, clipboard).
@@ -40,7 +40,7 @@ process.on("SIGINT", () => exit("SIGINT"));
 process.on("SIGTERM", () => exit("SIGTERM"));
 
 serveStdio({
-	name: "computer",
+	name: "paotui",
 	version: pkg.version,
 	instructions,
 	tools: toolDefs,
