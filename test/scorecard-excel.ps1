@@ -18,10 +18,41 @@ $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 public static class ScorecardExcel {
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(SafeProcessHandle process, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern uint GetProcessId(SafeProcessHandle process);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
+
+    public static SafeProcessHandle PinProcess(uint pid) {
+        // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+        var process = OpenProcess(0x101001, false, pid);
+        if (process.IsInvalid) {
+            int error = Marshal.GetLastWin32Error();
+            process.Dispose();
+            throw new Win32Exception(error);
+        }
+        return process;
+    }
+
+    public static string ProcessStart(SafeProcessHandle process) {
+        long created, exited, kernel, user;
+        if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) throw new Win32Exception();
+        return DateTime.FromFileTimeUtc(created).Ticks.ToString();
+    }
+
+    public static void StopProcess(SafeProcessHandle process) {
+        if (WaitForSingleObject(process, 0) == 0) return;
+        if (!TerminateProcess(process, 0) && WaitForSingleObject(process, 0) != 0) throw new Win32Exception();
+        if (WaitForSingleObject(process, 2000) != 0) throw new InvalidOperationException("Excel process did not exit");
+    }
+
     [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder name, int length, out int needed);
@@ -176,13 +207,18 @@ function CloseScratchWorkbook($app, $book) {
     [void]$book.Close($false)
     $result = @{status='scratch-closed'; remainingWorkbooks=$null; remainingProtectedViews=$null}
     try {
-        $result.remainingWorkbooks = $app.Workbooks.Count
         $result.remainingProtectedViews = $app.ProtectedViewWindows.Count
+        $result.remainingWorkbooks = $app.Workbooks.Count
     } catch {
-        # The instance may exit as its last workbook closes. This read is only
-        # diagnostic and must not cause another close attempt.
+        # A missing count cannot authorize terminating the process.
     }
     $result
+}
+
+function CanTerminateScratchExcel($closed, $actualPid, $actualStart) {
+    $closed.status -eq 'scratch-closed' -and $null -ne $closed.remainingWorkbooks -and
+        $closed.remainingWorkbooks -eq 0 -and $null -ne $closed.remainingProtectedViews -and
+        $closed.remainingProtectedViews -eq 0 -and $actualPid -eq $ExcelPid -and $actualStart -ceq $Started
 }
 
 function WriteScratchWorkbook {
@@ -301,10 +337,24 @@ try {
         }
         'CloseWorkbook' {
             [void](CheckWindows @())
-            $document = [ScorecardExcel]::Document([IntPtr]$Hwnd)
-            $app = $document.Application
-            $book = ScratchBook $app
-            CloseScratchWorkbook $app $book | ConvertTo-Json -Compress
+            $process = [ScorecardExcel]::PinProcess($ExcelPid)
+            try {
+                $processId = [ScorecardExcel]::GetProcessId($process)
+                $processStart = [ScorecardExcel]::ProcessStart($process)
+                if ($processId -ne $ExcelPid -or $processStart -cne $Started) { throw 'Excel process identity changed' }
+                $document = [ScorecardExcel]::Document([IntPtr]$Hwnd)
+                $app = $document.Application
+                $book = ScratchBook $app
+                $closed = CloseScratchWorkbook $app $book
+                if (CanTerminateScratchExcel $closed $processId $processStart) {
+                    [ScorecardExcel]::StopProcess($process)
+                    $closed.status = 'terminated'
+                } else {
+                    $closed.status = 'left-open'
+                    $closed.reason = 'Remaining Excel workbook or protected view count is nonzero or unavailable'
+                }
+                $closed | ConvertTo-Json -Compress
+            } finally { $process.Dispose() }
         }
     }
 } catch {

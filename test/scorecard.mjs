@@ -713,7 +713,7 @@ try {
 		const identity = ["-Workbook", wbPath, "-ExcelPid", String(created.pid), "-Started", created.started, "-Hwnd", xl.id, "-Title", xl.title];
 		const command = async (mode, ...args) => {
 			const result = await excelCommand(mode, [...identity, ...args]);
-			if (result.status === "left-open") throw new Error(result.reason);
+			if (result.status === "left-open" && mode !== "CloseWorkbook") throw new Error(result.reason);
 			return result;
 		};
 		const verified = await command("InspectBook");

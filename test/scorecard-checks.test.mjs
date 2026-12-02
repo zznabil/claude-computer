@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, refusalNote, sameAxRows, scorecardNotes, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
+import { classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, pressKeysDelivery, refusalNote, sameAxRows, scorecardNotes, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
 import { scorecardV2 } from "./scorecard-v2.mjs";
 import { excelOwnership } from "./scorecard-excel.mjs";
@@ -161,7 +161,7 @@ $quit = $ast.Find({ param($node)
     $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Value -eq 'Quit'
 }, $true)
 if ($quit) { throw 'The scorecard must never quit the Excel application' }
-foreach ($name in 'ScratchBook','CloseScratchWorkbook') {
+foreach ($name in 'ScratchBook','CloseScratchWorkbook','CanTerminateScratchExcel') {
     $definition = $ast.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -169,6 +169,8 @@ foreach ($name in 'ScratchBook','CloseScratchWorkbook') {
 }
 $Workbook = 'C:\scratch.xlsx'
 $Hwnd = 17
+$ExcelPid = 42
+$Started = '123456'
 $books = [pscustomobject]@{ open = @('scratch') }
 $books | Add-Member ScriptProperty Count { $this.open.Count }
 $book = [pscustomobject]@{ Windows = @{ Count = 1 }; Books = $books; FullName = $Workbook }
@@ -184,7 +186,17 @@ $app | Add-Member ScriptMethod Quit { throw 'Application quit would close the la
 $retained = ScratchBook $app
 $books.open += 'saved-user-workbook'
 $result = CloseScratchWorkbook $app $retained
-@{ cleanup = $result; open = $books.open; userControl = $app.UserControl } | ConvertTo-Json -Compress
+$empty = @{status='scratch-closed'; remainingWorkbooks=0; remainingProtectedViews=0}
+$unknown = @{status='scratch-closed'; remainingWorkbooks=$null; remainingProtectedViews=0}
+$protected = @{status='scratch-closed'; remainingWorkbooks=0; remainingProtectedViews=1}
+@{ cleanup = $result; open = $books.open; userControl = $app.UserControl; decisions=@(
+    (CanTerminateScratchExcel $result 42 '123456')
+    (CanTerminateScratchExcel $empty 42 '123456')
+    (CanTerminateScratchExcel $empty 43 '123456')
+    (CanTerminateScratchExcel $empty 42 '123457')
+    (CanTerminateScratchExcel $unknown 42 '123456')
+    (CanTerminateScratchExcel $protected 42 '123456')
+) } | ConvertTo-Json -Compress
 `;
 	const encoded = Buffer.from(script, "utf16le").toString("base64");
 	const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
@@ -193,6 +205,7 @@ $result = CloseScratchWorkbook $app $retained
 		cleanup: { status: "scratch-closed", remainingWorkbooks: 1, remainingProtectedViews: 0 },
 		open: ["saved-user-workbook"],
 		userControl: true,
+		decisions: [false, true, false, false, false, false],
 	});
 });
 
@@ -201,6 +214,13 @@ test("scorecard records every foreground holder in full", () => {
 	const notes = Array.from({ length: 5 }, (_, i) => refusalNote("dialog not seen", refusal(i)));
 	assert.deepEqual(scorecardNotes(notes.map(note => ({ note }))), notes);
 	for (let i = 0; i < notes.length; i++) assert.ok(notes[i].endsWith(refusal(i)));
+});
+
+test("the browser scorecard distinguishes a background send from takeover and a refusal", () => {
+	assert.equal(pressKeysDelivery({ text: "press_keys: sent" }), "background");
+	assert.equal(pressKeysDelivery({ text: "press_keys: sent\npress_keys ran in takeover because the window drops background key_combo events" }), "takeover");
+	assert.equal(pressKeysDelivery({ isError: true, text: "InputFailed: the takeover failed" }), "error");
+	assert.equal(pressKeysDelivery({ text: "unknown reply" }), "unconfirmed");
 });
 
 test("scorecard keeps failures after dispatch in the score and overwrites a premature pass", () => {

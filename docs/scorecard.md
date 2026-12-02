@@ -67,7 +67,7 @@ Foreground changes compare the visible foreground window at task start and end. 
 ## Run it
 
 1. Unlock the screen; the suite needs a foreground window for takeover.
-2. Close nothing. The suite closes only its verified scratch workbook. An instance with other workbooks stays running.
+2. Close nothing. The suite closes its verified scratch workbook and terminates its launched Excel process only after a zero-workbook check. An instance with other workbooks stays running.
 3. For a gate run, predeclare an unlocked and quiet desktop with `node test/scorecard.mjs --desktop quiet --runs 2`. Leave input to the harness while it runs. It verifies the input desktop at both ends, samples owned foreground windows around attempts, and requires zero fixture processes after cleanup. The default mode is diagnostic.
 4. To score another build, extract it and pass its root: `git archive 2615f5a | tar -x -C %TEMP%/cc-score-v032`, then `node test/scorecard.mjs --server %TEMP%/cc-score-v032 --label 2615f5a`. The addon loads from the shared data folder, so no install is needed.
 5. `--only a,b` runs some actions; a partial run MUST NOT be compared with a full one.
@@ -80,6 +80,23 @@ Foreground changes compare the visible foreground window at task start and end. 
 
 - **Broken build:** a copy of the server with one deliberate regression should score below both unchanged runs in the portable metric. Version 2 calibrates with `changes: true` returning a fresh full image. For local speed, compare only matched success-latency coverage. A failed action contributes no latency sample. Earlier rounds removed the #6 Tab fix.
 - **Noise gate:** use provisional bands of ±0.5 portable points and ±0.75 same-machine local-speed points. Repeat the noise-bound measurements across sessions before treating either band as established. Keep the full-precision scores and benchmark SHA-256 for two unchanged-harness runs. Scores near 100 compress the observed spread, so two near-ceiling runs alone cannot justify tightening the gate.
+
+## Round 7 verified empty Excel teardown
+
+The harness pins the process handle for the Excel /x instance it launched and checks the PID and start time. It gets Excel's Application object through the owned workbook HWND, closes the retained workbook without saving, and reads the remaining workbook count on that object. Zero open workbooks and zero Protected View windows permit termination through the pinned handle. Missing counts, foreign workbooks or mismatched identity leave cleanup unresolved and the final inventory lists any residual process.
+
+The browser observer records the Ctrl+W delivery mode from the tool reply along with the active Chromium target and surviving tab IDs. A successful reply with both tabs open is a scored failure. [Related Chromium background-input issue](https://github.com/zznabil/paotui/issues/39)
+
+| Run | Portable | Scored coverage | Excel before → after | Chromium before → after |
+| :--- | ---: | ---: | ---: | ---: |
+| Focused workbook teardown | 100 | 1/1 | 0 → 0 | 0 → 0 |
+| Full `--desktop quiet --runs 2` | 100 | 44/45 | 0 → 0 | 0 → 0 |
+
+The full run terminated the pinned Excel process with zero remaining workbooks and Protected View windows. It logged no cleanup failures. The quiet gate failed because Brave, Explorer and Codex held foreground during some samples. The shared clipboard check was the sole scored setup skip. The local-speed score was 98.271699 with 20/21 latency coverage.
+
+Both Ctrl+W calls ran in takeover. Each removed the active landed target and left only the original keep tab. The earlier Brave diagnostic also reported takeover, but both tabs survived then. That was scored as a failure. This round produced no background-sent-but-dropped reproduction for the conditional issue draft.
+
+The report-only GPU blank and crowded-tab close probes still failed. The Excel helper also emitted a COM return value before its JSON response for Format Cells and Data Validation. The observed dialogs remained tracked and those actions passed.
 
 ## Round 6 desktop and cleanup verification
 

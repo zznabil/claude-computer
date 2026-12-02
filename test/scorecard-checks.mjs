@@ -16,6 +16,13 @@ export function failureAfterObservation({ note, calls, prior }) {
 
 const namesForeground = text => /Foreground is currently held by|The foreground window is not an app window/.test(text ?? "");
 
+export function pressKeysDelivery(reply) {
+	if (!reply) return "not-attempted";
+	if (reply.isError) return "error";
+	if (/\bpress_keys ran in takeover\b/.test(reply.text)) return "takeover";
+	return /^press_keys: sent\b/.test(reply.text) ? "background" : "unconfirmed";
+}
+
 export function refusalNote(note, reply) {
 	if (namesForeground(note)) return note;
 	if (namesForeground(reply)) return note && !note.includes(reply) ? `${note}\n${reply}` : note ?? reply;

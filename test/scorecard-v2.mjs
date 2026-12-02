@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { cropScale, decodePng, isUniform } from "../server/blank.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
-import { classifyAxLookup, earlyKeyRelease, sameAxRows, seededAxRows, seededTitle } from "./scorecard-checks.mjs";
+import { classifyAxLookup, earlyKeyRelease, pressKeysDelivery, sameAxRows, seededAxRows, seededTitle } from "./scorecard-checks.mjs";
 import { chromiumPath } from "./scorecard-machine.mjs";
 
 const formPath = fileURLToPath(new URL("./scorecard-form.ps1", import.meta.url));
@@ -285,6 +285,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				const foregroundBefore = identify(beforeWindows.find(w => w.focused));
 				const keyOffset = keys.length;
 				const close = landed ? await press(w.id, "ctrl+w", call) : undefined;
+				const closeDelivery = pressKeysDelivery(close);
 				const closed = landed && await wait(async () => {
 					const list = await pages();
 					return list.length === 1 && list[0].id === keep.id && list[0].url === keep.url;
@@ -294,12 +295,12 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				const foregroundAfter = identify(afterWindows.find(w => w.focused));
 				detail("browser_chrome", { window: identify(w), landed: landed?.id, expectedNavigation: start.id, expectedSurvivor: keep.id, activeBefore,
 					activeAfter: active(survivors, afterWindows.find(win => win.id === w.id)), survivors: survivors.map(({ id, url }) => ({ id, url })),
-					foregroundBefore, foregroundAfter, closeReply: close?.text, pageKeys: keys.slice(keyOffset) });
+					foregroundBefore, foregroundAfter, closeDelivery, closeReply: close?.text, pageKeys: keys.slice(keyOffset) });
 				const cause = !landed ? "navigation was not observed" : landed.id !== start.id ? "navigation changed the wrong seeded target"
 					: !closed && survivors.some(t => t.id === landed.id)
 					? "Ctrl+W left the landed target open" : !closed ? "Ctrl+W did not leave the original keep tab" : "";
 				check("browser_chrome", { call: combine(address, typing, enter, ...(close ? [close] : [])), effect: !!closed && landed.id === start.id,
-					note: cause + (close ? ` | ${close.text}` : "") });
+					note: cause + (close ? ` (${closeDelivery}) | ${close.text}` : "") });
 			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
 		},
 		async browser_crowded_close() {
