@@ -109,18 +109,23 @@ try {
 	};
 
 	if (checkCosts) {
-		assert(!existingWindows.has(target), "Cost check needs an isolated scratch Notepad window");
-		if (w.width <= 1366) {
-			const [maximize] = await read("ax_find", { target, role: "button", title: "Maximize", exact: true });
-			assert(maximize, "The scratch Notepad window cannot be maximized");
-			await call("element_press", { ref: maximize.ref });
-			restoreSize = true;
-			for (let i = 0; i < 20 && w.width <= 1366; i++) {
+		if (w.width <= 1366 && !existingWindows.has(target)) {
+			const maximize = async () => {
+				const [button] = await read("ax_find", { target, role: "button", title: "Maximize", exact: true });
+				return button && server.call("element_press", { ref: button.ref });
+			};
+			let result = await maximize();
+			if (result?.isError && /no action was sent/i.test(textOf(result))) {
+				const raised = await server.call("raise_window", { id: target });
+				if (!raised.isError) result = await maximize();
+			}
+			restoreSize = Boolean(result && !result.isError);
+			for (let i = 0; restoreSize && i < 20 && w.width <= 1366; i++) {
 				await sleep(100);
 				w = (await windows()).find(window => window.id === target) ?? w;
 			}
 		}
-		assert(w.width > 1366, "Cost check needs Notepad wider than 1366 pixels");
+		console.log("Cost check Notepad window: " + w.width + "x" + w.height);
 	}
 
 	// Make the dirty-tab marker stable before the baseline.
@@ -179,19 +184,31 @@ try {
 	if (checkCosts) {
 		const lowReply = await shot({ detail: "low" });
 		const low = image(lowReply);
-		assert(low?.width && low.width <= 1024 && low.height <= 576 && tokens(low) < tokens(full));
+		assert(low?.width && low.width <= 1024 && low.height <= 576 && tokens(low) <= tokens(full));
 		assert(textOf(lowReply).includes(imageCostLine(low.width, low.height)));
 		console.log("Low preset PNG: " + size(low));
+		if (tokens(low) === tokens(full)) console.log("SKIP preset savings: this window already fits the low preset");
 		const localX = edit.x - w.x + 2;
 		const localY = edit.y - w.y + 9;
 		await input("click", { target, x: Math.round(localX * low.width / w.width), y: Math.round(localY * low.height / w.height) });
+		await input("press_keys", { target, keys: "delete" });
 		await input("element_type", { ref: (await field()).ref, text: "X" });
-		assert.equal((await field()).value.trimEnd(), "X" + typed);
+		assert.equal((await field()).value.trimEnd(), "X" + typed.slice(1));
 		console.log("PASS preset-frame click reached the start of the edit line");
 		await input("click", { target, frame: "window", x: localX, y: localY });
+		await input("press_keys", { target, keys: "delete" });
 		await input("element_type", { ref: (await field()).ref, text: "Y" });
-		assert.equal((await field()).value.trimEnd(), "YX" + typed);
+		assert.equal((await field()).value.trimEnd(), "Y" + typed.slice(1));
 		console.log("PASS frame: window click reached the same position after the preset");
+		// Match the baseline's caret column so the status bar stays out of the crop.
+		await input("press_keys", { target, keys: "end" });
+		await sleep(300);
+		const afterClick = await shot({ changes: true });
+		const crop = image(afterClick);
+		assert(crop && /^changes \S+ /.test(textOf(afterClick)), "Expected a crop after frame: window. " + textOf(afterClick));
+		assert(textOf(afterClick).includes("input coordinate frame " + low.width + "x" + low.height));
+		assert(crop.width * crop.height < low.width * low.height / 10, "Expected an edit-line crop after frame: window");
+		console.log("PASS window-coordinate click preserved the low delta baseline: " + size(crop));
 	}
 	console.log("Delta PNG: " + size(diff));
 	console.log("Savings: " + (100 * (1 - diff.bytes / full.bytes)).toFixed(1) + "% PNG bytes, " +

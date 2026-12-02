@@ -43,7 +43,7 @@ const TARGET = str(
 const REF = str('Element ref from ax_tree/ax_find, e.g. "e12".');
 const X = numb('x in pixels of the most recent FULL screenshot of the same target (not zoom pixels, not AX coordinates); with frame: "window", pixels from the window\'s top-left corner.');
 const FRAME = str(
-	'"screenshot" (default): x,y are pixels of the latest full screenshot of this target. "window": x,y are logical pixels from the window\'s top-left corner (list_windows width/height; an ax_find bound minus the window x,y); needs no screenshot. It takes a silent screenshot at the default size, which becomes this target\'s input frame.',
+	'"screenshot" (default): x,y are pixels of the latest full screenshot of this target. "window": x,y are logical pixels from the window\'s top-left corner (list_windows width/height; an ax_find bound minus the window x,y). It keeps the target\'s capture sizing and changes baseline. If a frame is needed, the server uses the last requested bounds or the defaults.',
 );
 const Y = numb("y in the same frame as x.");
 const TAKEOVER_OPT = bool(
@@ -101,6 +101,7 @@ async function getProbe(ctx) {
 const refTargets = new Map();
 // Tie the baselines to their native input frames. A recycled main session has no baselines.
 const screenshotBaselines = new WeakMap();
+const inputFrames = new WeakMap();
 onMainDropped(() => refTargets.clear());
 const noteRefs = (target, refs) => {
 	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
@@ -436,8 +437,13 @@ async function framePoints(s, ctx, a, points) {
 	for (const p of points)
 		if (!(p.x >= 0 && p.y >= 0 && p.x < win.width && p.y < win.height))
 			throw new Error(`InvalidArguments: point (${p.x}, ${p.y}) is outside window ${a.target} (${win.width}x${win.height}); nothing was sent`);
-	const f = await s.capture(a.target, caps({}));
-	screenshotBaselines.get(s)?.delete(f.target);
+	const state = inputFrameState(s, a.target);
+	let f = state.frame;
+	if (!f || f.windowWidth !== win.width || f.windowHeight !== win.height) {
+		const options = f?.options ?? state.requestedCaps ?? caps({});
+		const capture = await s.capture(a.target, options);
+		f = rememberInputFrame(state, capture, options, win);
+	}
 	const sx = f.coordinateWidth / win.width;
 	const sy = f.coordinateHeight / win.height;
 	return points.map(p => ({ x: p.x * sx, y: p.y * sy }));
@@ -603,6 +609,27 @@ function screenshotGeometry(frame) {
 	]);
 }
 
+function inputFrameState(session, target) {
+	let frames = inputFrames.get(session);
+	if (!frames) inputFrames.set(session, frames = new Map());
+	let state = frames.get(target);
+	if (!state) frames.set(target, state = {});
+	return state;
+}
+
+function rememberInputFrame(state, frame, options, window) {
+	const bounds = window ?? frame.displays?.find(display => String(display.id) === String(frame.target));
+	state.frame = {
+		coordinateWidth: frame.coordinateWidth,
+		coordinateHeight: frame.coordinateHeight,
+		windowWidth: bounds?.width ?? frame.sourceWidth,
+		windowHeight: bounds?.height ?? frame.sourceHeight,
+		options,
+		geometry: screenshotGeometry(frame),
+	};
+	return state.frame;
+}
+
 function rememberScreenshot(session, frame, options) {
 	let entries = screenshotBaselines.get(session);
 	if (!entries) screenshotBaselines.set(session, entries = new Map());
@@ -619,7 +646,10 @@ function rememberScreenshot(session, frame, options) {
 }
 
 async function fullScreenshot(session, ctx, target, options, reason) {
+	const state = inputFrameState(session, target);
+	state.requestedCaps = options;
 	const capture = await session.capture(target, options);
+	rememberInputFrame(state, capture, options);
 	screenshotBaselines.get(session)?.delete(capture.target);
 	const { frame, note } = await unblank(() => getProbe(ctx), target, capture);
 	rememberScreenshot(session, frame, options);
@@ -629,7 +659,8 @@ async function fullScreenshot(session, ctx, target, options, reason) {
 async function changesScreenshot(session, ctx, args) {
 	const { target } = args;
 	const baseline = screenshotBaselines.get(session)?.get(target);
-	const options = caps(args, baseline?.options);
+	const state = inputFrameState(session, target);
+	const options = caps(args, baseline?.options ?? state.frame?.options ?? state.requestedCaps);
 	const full = reason => fullScreenshot(session, ctx, target, options, reason);
 	if (!baseline) return full("No earlier full frame for this target. Returning a full screenshot.");
 
@@ -639,7 +670,7 @@ async function changesScreenshot(session, ctx, args) {
 	const { frame, note } = await unblank(() => probe, target, await probe.capture(target, options));
 	if (frame.screenLocked || frame.covered)
 		return full("The comparison frame is locked or covered. Returning a full screenshot.");
-	if (baseline.geometry !== screenshotGeometry(frame))
+	if (baseline.geometry !== screenshotGeometry(frame) || baseline.geometry !== state.frame?.geometry)
 		return full("The target size, scale, or display layout changed. Returning a full screenshot.");
 	const delta = screenshotDelta(baseline.data, frame.data, frame.coordinateWidth, frame.coordinateHeight);
 	if (delta.unreadable) return full("A frame could not be compared. Returning a full screenshot.");
@@ -852,7 +883,11 @@ const TOOLS = [
 		async (a, ctx) => {
 			if (a.region && a.changes) throw new Error("InvalidArguments: changes and region cannot be combined");
 			const s = await getSession(ctx);
-			if (a.region) return imageContent(await s.captureRegion(a.target, a.region, caps(a)), "zoom");
+			if (a.region) {
+				const options = caps(a);
+				inputFrameState(s, a.target).requestedCaps = options;
+				return imageContent(await s.captureRegion(a.target, a.region, options), "zoom");
+			}
 			if (a.changes) return changesScreenshot(s, ctx, a);
 			return fullScreenshot(s, ctx, a.target, caps(a));
 		},
@@ -880,7 +915,10 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const options = caps(a);
+			const state = inputFrameState(s, a.target);
+			state.requestedCaps = options;
 			const o = await s.observe(a.target, options, axOpts(a));
+			rememberInputFrame(state, o.capture, options);
 			screenshotBaselines.get(s)?.delete(o.capture.target);
 			noteTree(a.target, o.accessibility);
 			const { frame, note } = await unblank(() => getProbe(ctx), a.target, o.capture);
