@@ -58,6 +58,65 @@ beforeEach(async () => {
 	log = [];
 });
 
+test("#24 ax_tree defaults to text and renders optional PNG frames with a summary", async () => {
+	const snapshot = Array.from({ length: 10 }, (_, i) => '- button "OK" [ref=e' + (101 + i) + "]").join("\n");
+	impl.axSnapshot = async () => ({
+		text: snapshot, nodeCount: 10, truncated: true, covered: true,
+	});
+	const plain = await start("ax_tree", { target: "7" });
+	assert.match(textOf(plain), /^- button "OK" \[ref=e101\]/);
+	assert.deepEqual(await start("ax_tree", { target: "7", format: "text" }), plain);
+
+	const framed = await start("ax_tree", { target: "7", format: "frames", maxNodes: 5 });
+	assert.deepEqual(framed.content.map(block => block.type), ["text", "image"]);
+	assert.match(textOf(framed), /nodes=10 refs=10 frames=1/);
+	assert.match(textOf(framed), /ax_find/);
+	assert.match(textOf(framed), /truncated/);
+	assert.match(textOf(framed), /covered/);
+	assert.doesNotMatch(textOf(framed), /button "OK"/);
+	assert.deepEqual(called("axSnapshot").at(-1), ["axSnapshot", "7", { maxNodes: 5 }]);
+	await assert.rejects(start("ax_tree", { target: "7", format: "pdf" }), /format must be/);
+});
+
+test("#24 ax_tree returns the full text when the frame estimate would cost more", async () => {
+	const snapshot = '- button "OK" [ref=e101]';
+	impl.axSnapshot = async () => ({ text: snapshot, nodeCount: 1 });
+	const reply = await start("ax_tree", { target: "7", format: "frames" });
+	assert.equal(reply.content.length, 1);
+	assert.match(textOf(reply), /^- button "OK" \[ref=e101\]\nnodes=1\nFrames would cost ≈\d+ tokens vs ≈\d+ as text; returned text\.$/);
+});
+
+test("#24 ax_tree caps cheaper frames and explains how to get the remaining nodes", async () => {
+	const snapshot = Array.from({ length: 1900 }, (_, i) => '- cell "Data row" [ref=e' + (i + 1) + "]").join("\n");
+	impl.axSnapshot = async () => ({ text: snapshot, nodeCount: 1900, truncated: true });
+	const reply = await start("ax_tree", { target: "7", format: "frames" });
+	assert.equal(reply.content.filter(block => block.type === "image").length, 12);
+	assert.match(textOf(reply), /nodes=1900 refs=1872 frames=12/);
+	assert.match(textOf(reply), /showing 12 of 13 pages.*maxNodes.*ax_find within/);
+});
+
+test("#24 adding rows cannot make an expensive sparse prefix look cheaper by hiding the tail", async () => {
+	const sparse = Array.from({ length: 4000 }, (_, i) =>
+		'- cell "' + (i % 156 === 0 ? "x".repeat(80) : "x") + '" [ref=e' + (i + 1) + "]");
+	const denseTail = Array.from({ length: 4000 - 1872 }, (_, i) =>
+		'- cell "' + "y".repeat(80) + '" [ref=e' + (1873 + i) + "]");
+	for (const rows of [sparse.slice(0, 1872), sparse, [...sparse.slice(0, 1872), ...denseTail]]) {
+		impl.axSnapshot = async () => ({ text: rows.join("\n"), nodeCount: rows.length });
+		const reply = await start("ax_tree", { target: "7", format: "frames" });
+		assert.equal(reply.content.length, 1);
+		assert(textOf(reply).includes(rows.at(-1)));
+		const comparison = rows.at(-1).includes("yyy") ? " as text for the shown nodes" : " as text";
+		assert(textOf(reply).endsWith(comparison + "; returned text."));
+	}
+});
+
+test("capabilities identifies the running tool schema independently of package version", async () => {
+	const first = JSON.parse(await run("capabilities"));
+	assert.match(first.serverVersion, /^\d+\.\d+\.\d+/);
+	assert.match(first.toolSchemaVersion, /^[a-f0-9]{16}$/);
+	assert.equal(JSON.parse(await run("capabilities")).toolSchemaVersion, first.toolSchemaVersion);
+});
+
 // ---------- #3: a stuck UI Automation call must not wedge the server ----------
 test("#3 a hung accessibility read times out at the AX deadline and the next call gets a new session", async () => {
 	impl.axSnapshot = never;

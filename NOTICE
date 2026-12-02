@@ -43,3 +43,8 @@ Third-party notices for the `paotui` plugin (Claude Code and Antigravity)
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
+
+2. font8x8 — https://github.com/dhepper/font8x8
+   Public-domain printable ASCII glyphs from Daniel Hepper's font8x8_basic,
+   based on the IBM VGA font and Marcel Sondaar's font8x8 work. The glyphs
+   are bundled as row bytes in server/ax-glyphs.mjs.
