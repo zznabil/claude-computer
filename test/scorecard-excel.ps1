@@ -138,6 +138,12 @@ function Result($status, $reason) {
     @{status=$status; reason=$reason} | ConvertTo-Json -Compress
 }
 
+function OpenScratchDialog($app, $book) {
+    if ($Cell) { [void]$book.Worksheets.Item(1).Range($Cell).Select() }
+    [void]$app.CommandBars.ExecuteMso($Control)
+    Result 'opened' ''
+}
+
 function ProcessStamp($pidValue) {
     (Get-Process -Id $pidValue -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString()
 }
@@ -319,9 +325,7 @@ try {
             $document = [ScorecardExcel]::Document([IntPtr]$Hwnd)
             $app = $document.Application
             $book = ScratchBook $app
-            if ($Cell) { $book.Worksheets.Item(1).Range($Cell).Select() }
-            $app.CommandBars.ExecuteMso($Control)
-            Result 'opened' ''
+            OpenScratchDialog $app $book
         }
         'CloseDialog' {
             $allowed = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Dialogs)))

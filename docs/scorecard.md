@@ -81,6 +81,25 @@ Foreground changes compare the visible foreground window at task start and end. 
 - **Broken build:** a copy of the server with one deliberate regression should score below both unchanged runs in the portable metric. Version 2 calibrates with `changes: true` returning a fresh full image. For local speed, compare only matched success-latency coverage. A failed action contributes no latency sample. Earlier rounds removed the #6 Tab fix.
 - **Noise gate:** use provisional bands of ±0.5 portable points and ±0.75 same-machine local-speed points. Repeat the noise-bound measurements across sessions before treating either band as established. Keep the full-precision scores and benchmark SHA-256 for two unchanged-harness runs. Scores near 100 compress the observed spread, so two near-ceiling runs alone cannot justify tightening the gate.
 
+## Accepted risk (user decision, 2026-12-02)
+
+The round 7 termination policy remains in effect. It closes the retained scratch workbook and allows termination only with zero open workbooks, zero Protected View windows, and a matching PID and start time. A workbook can arrive after the zero count and before termination. The count is an Excel COM call and termination is a separate Windows operation, so the harness has no atomic check-and-terminate operation.
+
+The user accepted the millisecond gap. Under the /x isolation assumption for this fixture, shell and DDE opens route elsewhere. The unlikely overlap requires someone to open a workbook directly in the scorecard's own Excel window during that gap. The regression documents that such a workbook is unprotected. A future isolated-session mode could separate the scorecard desktop from the user's workbook activity.
+
+## Round 8 helper output and process inventory
+
+A successful Excel opener emits one JSON response even if the Office methods return values. The harness assigns itself to a run-scoped Windows job before launching servers and fixtures. The job collects process admissions across the tree, including Chromium children without a profile marker and WinForms helpers. Exit verification checks the active count and compares the admission log with the job's total. The inventory reports `no matching residuals observed` when the final marker census and live job view find none. The job check is a separate exit proof for admitted children, and a missing admission makes inventory verification incomplete.
+
+| Run | Portable | Scored coverage | Child admissions | Active children at deadline | Excel and Chromium before → after |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Full `--desktop quiet --runs 2` | 95.294118 | 29/45 | 590 | 1 | Both 0 → 0 |
+| Focused WinForms and browser | 100 | 2/2 | 28 | 0 | Both 0 → 0 |
+
+The full run terminated the verified Excel instance. The job inventory captured all 590 child admissions, but PID 31428 was still active at the cleanup deadline. It was the Windows print helper `splwow64`. A subsequent PID and start-time check confirmed that it had exited. The focused run verified all child exits and reported no matching residuals observed. Both inventory monitors exited.
+
+The quiet gate did not qualify. Orca held foreground for the Ctrl+H refusals. A late Format Cells dialog stopped the subsequent Excel actions and was reconciled during cleanup. The first Format Cells helper returned valid JSON. Both browser close attempts used takeover and passed.
+
 ## Round 7 verified empty Excel teardown
 
 The harness pins the process handle for the Excel /x instance it launched and checks the PID and start time. It gets Excel's Application object through the owned workbook HWND, closes the retained workbook without saving, and reads the remaining workbook count on that object. Zero open workbooks and zero Protected View windows permit termination through the pinned handle. Missing counts, foreign workbooks or mismatched identity leave cleanup unresolved and the final inventory lists any residual process.

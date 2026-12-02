@@ -19,6 +19,7 @@ import { createInterface } from "node:readline";
 import { pngDimensions } from "../server/blank.mjs";
 import { estimateImageTokens } from "../server/image-cost.mjs";
 import { excelCommand, excelOwnership } from "./scorecard-excel.mjs";
+import { startProcessInventory } from "./scorecard-processes.mjs";
 import { scorecardV2, V2_BUDGETS } from "./scorecard-v2.mjs";
 import { failureAfterObservation, matchesObservedCell, refusalNote, scorecardNotes, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
@@ -52,6 +53,7 @@ const git = (...a) => {
 	}
 };
 const LABEL = opt("label", git("rev-parse", "--short", "HEAD") ?? path.basename(serverRoot));
+const buildCommit = opt("build-commit", git("rev-parse", "HEAD"));
 const OUT = opt("out", path.join(here, "test", "scorecard-results", LABEL + ".json"));
 const EXCEL = "C:\\Program Files\\Microsoft Office\\Root\\Office16\\EXCEL.EXE";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -65,6 +67,7 @@ let measured;
 const loadedAddons = new Set();
 function startServer(root, track = false) {
 	const child = spawn(process.execPath, [path.join(root, "server", "index.mjs")], { stdio: ["pipe", "pipe", track ? "pipe" : "ignore"], windowsHide: true });
+	if (child.pid) ownedPids.add(child.pid);
 	if (track) createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", line => {
 		const version = loadedAddonVersion(line);
 		if (version) loadedAddons.add(version);
@@ -657,7 +660,7 @@ const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6],
 const addDetail = (name, value) => (rec(name, V2_BUDGETS[name]).detail ??= []).push(value);
 const started = new Date().toISOString();
 const harnessHash = createHash("sha256");
-for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs", "scorecard-metrics.mjs", "scorecard-machine.mjs", "scorecard-form.ps1", "scorecard-clipboard.ps1", "ax-frame-ocr.mjs", "scorecard-excel.mjs", "scorecard-excel.ps1"])
+for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs", "scorecard-metrics.mjs", "scorecard-machine.mjs", "scorecard-form.ps1", "scorecard-clipboard.ps1", "ax-frame-ocr.mjs", "scorecard-excel.mjs", "scorecard-excel.ps1", "scorecard-processes.mjs", "scorecard-processes.ps1"])
 	harnessHash.update(readFileSync(path.join(here, "test", file), "utf8").replace(/\r\n/g, "\n")).update("\0");
 const harnessSha256 = harnessHash.digest("hex");
 const activity = {};
@@ -669,12 +672,14 @@ const census = async (args = []) => {
 };
 const processKey = process => `${process.pid}:${process.started}`;
 const counts = processes => Object.fromEntries(["excel", "chromium"].map(kind => [kind, processes.filter(p => p.kind === kind).length]));
+const processKind = name => /^excel$/i.test(name) ? "excel" : /^(chrome|chromium|msedge|brave)$/i.test(name) ? "chromium" : "helper";
 const describeHolder = holder => holder ? { id: holder.id, pid: holder.pid, title: holder.title, app: holder.app } : null;
-let failure, v2, machine, beforeProcesses, leakCheck, excelBirth, desktopWindow;
+let failure, v2, machine, beforeProcesses, leakCheck, excelBirth, desktopWindow, processInventory;
 console.log(`Desktop scenario declared: ${desktopMode}`);
 try {
 	beforeProcesses = await census();
 	console.log(`Scorecard processes before: ${JSON.stringify(counts(beforeProcesses))}`);
+	processInventory = await startProcessInventory();
 	ob = startServer(here);
 	if (!(await ob.init()).result) throw new Error("observer did not initialize");
 	const initialized = await restartUt();
@@ -775,22 +780,43 @@ try {
 	try {
 		const args = excelBirth ? ["-ExcelPid", String(excelBirth.pid), "-Started", excelBirth.started] : [];
 		const baseline = new Set((beforeProcesses ?? []).map(processKey));
-		let after, residual;
+		let after, residual, job;
 		await wait(async () => {
 			after = await census(args);
+			job = await processInventory?.snapshot();
+			const known = new Map(after.map(candidate => [candidate.pid, candidate]));
+			for (const child of job?.live ?? []) {
+				if (!known.has(child.pid)) known.set(child.pid, { ...child, kind: processKind(child.name) });
+			}
+			after = [...known.values()];
 			residual = after.filter(candidate => !baseline.has(processKey(candidate)));
-			return residual.length === 0;
+			return residual.length === 0 && job?.active === 1 && job.total === job.admissions.length;
 		}, 3500);
-		leakCheck = { before: beforeProcesses ? counts(beforeProcesses) : null, after: counts(after), failureToClean: residual };
+		const observed = new Set(job?.admissions);
+		const unobserved = [...new Set([...ownedPids, ...(v2?.ownedPids ?? [])])].filter(pid => !observed.has(pid));
+		const complete = job?.rootPresent === true && job.total === job.admissions.length && unobserved.length === 0;
+		const verifiedExited = complete && job.active === 1 && job.live.length === 0;
+		leakCheck = { before: beforeProcesses ? counts(beforeProcesses) : null, after: counts(after), failureToClean: residual,
+			noMatchingResidualsObserved: residual.length === 0, job: { ...job, unobserved, complete, verifiedExited } };
 		console.log(`Scorecard processes after: ${JSON.stringify(leakCheck.after)}`);
 		for (const entry of residual) console.error(`Failure to clean ${entry.kind} PID ${entry.pid}: ${JSON.stringify(entry.titles)}`);
+		if (residual.length === 0) console.log("Process inventory: no matching residuals observed");
+		if (!verifiedExited) throw new Error("The scorecard job inventory did not verify exit of every admitted child");
 	} catch (error) {
-		leakCheck = { before: beforeProcesses ? counts(beforeProcesses) : null, error: error.message };
+		leakCheck = { before: beforeProcesses ? counts(beforeProcesses) : null, ...leakCheck, error: error.message };
 		console.error(`Failure to verify process cleanup: ${error.message}`);
+	}
+	if (processInventory) {
+		leakCheck.monitor = { ...processInventory.identity, exited: false };
+		try {
+			await processInventory.stop();
+			leakCheck.monitor.exited = true;
+		} catch (error) { leakCheck.error ??= error.message; }
 	}
 	desktop.qualified = desktopMode === "quiet" && desktop.inputAtStart?.name === "Default" &&
 		desktop.inputAtEnd?.name === "Default" && desktop.disruptions.length === 0 &&
-		leakCheck.after?.excel === 0 && leakCheck.after?.chromium === 0;
+		leakCheck.after?.excel === 0 && leakCheck.after?.chromium === 0 && !leakCheck.error &&
+		leakCheck.job?.verifiedExited === true && leakCheck.monitor?.exited === true;
 	if (excelCleanup?.status === "left-open" || leakCheck.error || leakCheck.failureToClean?.length) {
 		retainedTemp = dir;
 		console.log(`${excelCleanup?.reason ?? "Process cleanup incomplete"}. Temporary files retained at ${dir}`);
@@ -813,7 +839,7 @@ try {
 const reporting = Object.fromEntries(Object.entries(activity).map(([name, runs]) => [name, summarizeActivity(runs)]));
 const overall = summarizeActivity(Object.entries(activity).filter(([name]) => !UNSCORED[name]).flatMap(([, runs]) => runs));
 if (machine) machine.addonLoadedVersions = [...loadedAddons].sort();
-const out = { label: LABEL, server: serverRoot, commit: opt("build-commit", git("rev-parse", "HEAD")), harnessSha256, started, finished: new Date().toISOString(),
+const out = { label: LABEL, server: serverRoot, commit: buildCommit, harnessSha256, started, finished: new Date().toISOString(),
 	runs: RUNS, stallRuns: STALL_RUNS, gpuProxyQualified: !UNSCORED.gpu_blank, issues: Object.fromEntries(Object.keys(results).map(name => [name, ISSUES[name]])),
 	machine, reporting, overall, desktop, leakCheck, ...(excelCleanup ? { excelCleanup } : {}), ...(retainedTemp ? { retainedTemp } : {}),
 	...(failure ? { failure } : {}), ...score() };
@@ -825,6 +851,9 @@ console.log(`local speed ${local.score ?? "n/a"} (same-machine A/B only; raw ${l
 console.log(`legacy 60/25/15 composite ${out.scores.legacy.score} (raw ${out.scores.legacy.raw.toFixed(6)})`);
 console.log("ax_find_value_hit (#6): " + (out.per.ax_find_value_hit ? out.per.ax_find_value_hit.ok + "/" + out.per.ax_find_value_hit.n : "not run"));
 console.log("written " + OUT);
+console.log(`Quiet gate qualified: ${out.desktop.qualified}`);
+const closeDelivery = out.per.browser_chrome?.detail?.map(attempt => attempt.closeDelivery).filter(Boolean);
+if (closeDelivery?.length) console.log(`Browser Ctrl+W delivery: ${closeDelivery.join(", ")}`);
 if (failure) {
 	console.error(failure);
 	process.exit(1);

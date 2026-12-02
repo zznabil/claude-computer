@@ -150,7 +150,7 @@ test("an uncertain Excel dispatch stops actions and reconciles only its late own
 	assert.ok(result.dispatches[0].dispatchedAt && result.dispatches[0].reconciledAt);
 });
 
-test("a workbook arriving after the Excel ownership checks stays open", { skip: process.platform !== "win32" }, () => {
+function runExcelHelper(functions, body) {
 	const source = fileURLToPath(new URL("./scorecard-excel.ps1", import.meta.url)).replaceAll("'", "''");
 	const script = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -161,12 +161,41 @@ $quit = $ast.Find({ param($node)
     $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Value -eq 'Quit'
 }, $true)
 if ($quit) { throw 'The scorecard must never quit the Excel application' }
-foreach ($name in 'ScratchBook','CloseScratchWorkbook','CanTerminateScratchExcel') {
+foreach ($name in @(${functions.map(name => `'${name}'`).join(",")})) {
     $definition = $ast.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
+${body}
+`;
+	const encoded = Buffer.from(script, "utf16le").toString("base64");
+	const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+		{ windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+	return JSON.parse(result);
+}
+
+test("every successful Excel opener emits exactly one JSON document", { skip: process.platform !== "win32" }, () => {
+	for (const cell of ["", "A1"]) {
+		const result = runExcelHelper(["Result", "OpenScratchDialog"], String.raw`
+$Cell = '${cell}'
+$Control = 'FormatCellsNumberDialog'
+$range = [pscustomobject]@{}
+$range | Add-Member ScriptMethod Select { $true }
+$sheet = [pscustomobject]@{ target = $range }
+$sheet | Add-Member ScriptMethod Range { param($cell) $this.target }
+$sheets = [pscustomobject]@{ target = $sheet }
+$sheets | Add-Member ScriptMethod Item { param($index) $this.target }
+$bars = [pscustomobject]@{}
+$bars | Add-Member ScriptMethod ExecuteMso { param($control) $true }
+OpenScratchDialog @{CommandBars=$bars} @{Worksheets=$sheets}
+`);
+		assert.deepEqual(result, { status: "opened", reason: "" });
+	}
+});
+
+test("a workbook arriving before the Excel count stays open", { skip: process.platform !== "win32" }, () => {
+	const result = runExcelHelper(["ScratchBook", "CloseScratchWorkbook", "CanTerminateScratchExcel"], String.raw`
 $Workbook = 'C:\scratch.xlsx'
 $Hwnd = 17
 $ExcelPid = 42
@@ -197,16 +226,33 @@ $protected = @{status='scratch-closed'; remainingWorkbooks=0; remainingProtected
     (CanTerminateScratchExcel $unknown 42 '123456')
     (CanTerminateScratchExcel $protected 42 '123456')
 ) } | ConvertTo-Json -Compress
-`;
-	const encoded = Buffer.from(script, "utf16le").toString("base64");
-	const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-		{ windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-	assert.deepEqual(JSON.parse(result), {
+`);
+	assert.deepEqual(result, {
 		cleanup: { status: "scratch-closed", remainingWorkbooks: 1, remainingProtectedViews: 0 },
 		open: ["saved-user-workbook"],
 		userControl: true,
 		decisions: [false, true, false, false, false, false],
 	});
+});
+
+test("accepted risk: workbook arriving after the zero count is not protected", { skip: process.platform !== "win32" }, () => {
+	const result = runExcelHelper(["CloseScratchWorkbook", "CanTerminateScratchExcel"], String.raw`
+$ExcelPid = 42
+$Started = '123456'
+$books = [pscustomobject]@{ open = @('scratch') }
+$books | Add-Member ScriptProperty Count {
+    $observed = $this.open.Count
+    if ($observed -eq 0) { $this.open += 'late-user-workbook' }
+    $observed
+}
+$book = [pscustomobject]@{ Books = $books }
+$book | Add-Member ScriptMethod Close { param($save) $this.Books.open = @() }
+$app = @{ UserControl=$true; Workbooks=$books; ProtectedViewWindows=@() }
+$closed = CloseScratchWorkbook $app $book
+@{ observed=$closed.remainingWorkbooks; open=$books.open; wouldTerminate=(CanTerminateScratchExcel $closed 42 '123456') } |
+    ConvertTo-Json -Compress
+`);
+	assert.deepEqual(result, { observed: 0, open: ["late-user-workbook"], wouldTerminate: true });
 });
 
 test("scorecard records every foreground holder in full", () => {
