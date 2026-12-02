@@ -445,6 +445,27 @@ const LOCKED_NOTE =
 		: "screenLocked: the user session is locked/unavailable; this frame may be the lock screen or stale";
 
 
+function intersectRects(a, b) {
+	const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
+	return {
+		x, y,
+		width: Math.max(0, Math.min(a.x + a.width, b.x + b.width) - x),
+		height: Math.max(0, Math.min(a.y + a.height, b.y + b.height) - y),
+	};
+}
+
+function overlap(a, b) {
+	const { width, height } = intersectRects(a, b);
+	return width * height;
+}
+
+function cropOrigin(preferred, visibleStart, visibleSize, sourceSize) {
+	const alignedEnd = visibleStart + visibleSize - sourceSize;
+	const min = Math.min(visibleStart, alignedEnd);
+	const max = Math.max(visibleStart, alignedEnd);
+	return Math.min(max, Math.max(min, preferred));
+}
+
 /**
  * Issue #22: a window capture that comes back as one flat colour (GPU-composited
  * windows such as Electron apps). When nothing covers that window, the frame is
@@ -452,63 +473,92 @@ const LOCKED_NOTE =
  * main session's display input frames stay as they were. Otherwise the result
  * says why the frame is blank. Input coordinates stay those of the window frame.
  */
-export async function unblank(probe, target, frame) {
+export async function unblank(openProbe, target, frame) {
 	const id = String(target).replace(/^window:/, "");
 	if (!/^\d+$/.test(id) || frame.screenLocked || frame.covered) return { frame };
 	let img;
 	try {
 		img = decodePng(frame.data);
 	} catch {
-		return { frame };
+		return { frame, note: "The window image could not be decoded to check for a blank capture." };
 	}
-	if (!img || !isUniform(img)) return { frame };
+	if (!img) return { frame, note: "The window image could not be decoded to check for a blank capture." };
+	if (!isUniform(img)) return { frame };
 	const hint = "blank: window capture returned one flat colour, which GPU-drawn windows (Electron, Chromium) often do";
-	// list_windows is front to back, so windows before the target are in front of it.
-	const windows = await probe.listWindows();
-	const at = windows.findIndex(x => String(x.id) === id);
-	if (at < 0) return { frame, note: hint };
-	const w = windows[at];
-	const overlap = (a, b) =>
-		Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) *
-		Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
-	const area = w.width * w.height;
-	const above = windows.slice(0, at).filter(x => overlap(x, w) > area * 0.01);
-	if (above.length)
-		return { frame, note: `${hint}. Other windows cover part of it (${above.map(describeWindow).join("; ")}), so its screen pixels would show them; use ax_tree, or ask the user to uncover it.` };
-	const displays = await probe.listDisplays();
-	const d = displays.reduce((best, x) => (overlap(x, w) > (best ? overlap(best, w) : 0) ? x : best), undefined);
-	if (!d || overlap(d, w) < area * 0.9) return { frame, note: `${hint}. Most of the window is off-screen or spans displays, so no screen pixels were substituted.` };
-	let shot;
+	const keep = reason => ({ frame, note: `${hint}. ${reason}` });
 	try {
-		shot = await probe.capture(`display:${d.id}`, { maxWidth: d.pixelWidth ?? d.width, maxHeight: d.pixelHeight ?? d.height });
+		const probe = await openProbe();
+		const windows = await probe.listWindows();
+		const at = windows.findIndex(x => String(x.id) === id);
+		if (at < 0) return keep("The window is unavailable, so this is the original frame.");
+		const w = windows[at];
+		const displays = await probe.listDisplays();
+		const d = displays.reduce((best, x) => (overlap(x, w) > (best ? overlap(best, w) : 0) ? x : best), undefined);
+		if (!d) return keep("The window is outside the available displays, so this is the original frame.");
+
+		// Front-to-back snapshots detect persistent covers. An overlay can still appear
+		// only during the screen read, or be absent from the native window list.
+		const visible = intersectRects(w, d);
+		const covers = (list, index) => list.slice(0, index).filter(x => overlap(x, visible) > 0);
+		const above = covers(windows, at);
+		if (above.length)
+			return keep(`Other windows cover part of it (${above.map(describeWindow).join("; ")}), so its screen pixels would show them. Use ax_tree, or ask the user to uncover it.`);
+
+		const shot = await probe.capture(`display:${d.id}`, { maxWidth: d.pixelWidth ?? d.width, maxHeight: d.pixelHeight ?? d.height });
+		if (shot.screenLocked) return keep("The screen is locked, so this is the original frame.");
+		const after = await probe.listWindows();
+		const now = after.findIndex(x => String(x.id) === id);
+		const moved = now < 0 || ["x", "y", "width", "height"].some(key => after[now][key] !== w[key]);
+		if (moved || covers(after, now).length)
+			return keep("The window moved or was covered while its screen pixels were read, so this is the original frame.");
+
+		const screen = decodePng(shot.data);
+		if (!screen) return keep("The screen image could not be decoded, so this is the original frame.");
+		const kx = screen.width / d.width, ky = screen.height / d.height;
+		const left = Math.round((w.x - d.x) * kx), top = Math.round((w.y - d.y) * ky);
+		const right = Math.round((w.x + w.width - d.x) * kx);
+		const bottom = Math.round((w.y + w.height - d.y) * ky);
+		if (Math.max(-left, -top, right - screen.width, bottom - screen.height) > 16)
+			return keep("The window extends too far past the display, so this is the original frame.");
+		const bw = right - left, bh = bottom - top;
+		const width = frame.sourceWidth ?? bw, height = frame.sourceHeight ?? bh;
+		if (Math.abs(bw - width) > 24 || Math.abs(bh - height) > 24)
+			return keep(`Its bounds (${bw}x${bh}) and its captured size (${width}x${height}) disagree, so this is the original frame.`);
+
+		const onScreen = intersectRects({ x: left, y: top, width: bw, height: bh }, { x: 0, y: 0, width: screen.width, height: screen.height });
+		// If the native size excludes the invisible border, align it inside the visible bounds.
+		// Otherwise keep the clipped offsets in the native frame and fill them from the original.
+		const x = cropOrigin(left + Math.round((bw - width) / 2), onScreen.x, onScreen.width, width);
+		const y = cropOrigin(top, onScreen.y, onScreen.height, height);
+		const rect = { x, y, width, height };
+		const sample = intersectRects(rect, onScreen);
+		if (!sample.width || !sample.height)
+			return keep("The captured bounds do not intersect the display, so this is the original frame.");
+		const solidNote = "The visible screen pixels are one flat colour, so this may be its real content.";
+		if (isUniform(screen, 2, sample)) return keep(solidNote);
+
+		const rgba = Buffer.alloc(width * height * 4, img.rgba.subarray(0, 4));
+		for (let row = sample.y; row < sample.y + sample.height; row++) {
+			const src = (row * screen.width + sample.x) * 4;
+			const dst = ((row - y) * width + sample.x - x) * 4;
+			screen.rgba.copy(rgba, dst, src, src + sample.width * 4);
+		}
+		const crop = { width, height, rgba };
+		const out = width === img.width && height === img.height
+			? crop
+			: cropScale(crop, { x: 0, y: 0, width, height }, img.width, img.height);
+		if (out !== crop && isUniform(out))
+			return keep("The screen crop is one flat colour at the requested size, so this is the original frame.");
+		return {
+			frame: { ...frame, data: encodePng(out) },
+			note: `${hint}, so this image uses screen pixels from display ${d.id} at the window's bounds. Anything drawn over the window during the read would show. Input coordinates are still this window's frame.`,
+		};
 	} catch (error) {
-		return { frame, note: `${hint}. Reading the screen pixels failed (${error?.message ?? error}), so this is the original frame.` };
+		const message = error?.message ?? String(error);
+		if (WORKER_STUCK.test(message) || /^(?:Cancelled|Canceled|UserStopped|Timeout):/.test(message)
+			|| ["AbortError", "TimeoutError"].includes(error?.name)) throw error;
+		return keep(`Reading the screen pixels failed (${message}), so this is the original frame.`);
 	}
-	if (shot.screenLocked) return { frame, note: `${hint}. The screen is locked, so no screen pixels were substituted.` };
-	const screen = decodePng(shot.data);
-	if (!screen) return { frame, note: hint };
-	// The window must still be in the same place with nothing in front of it after the screen read.
-	const after = await probe.listWindows();
-	const now = after.findIndex(x => String(x.id) === id);
-	const moved = now < 0 || ["x", "y", "width", "height"].some(key => after[now][key] !== w[key]);
-	if (moved || after.slice(0, now).some(x => overlap(x, w) > area * 0.01))
-		return { frame, note: `${hint}. The window moved or was covered while its screen pixels were read, so this is the original frame.` };
-	// Clip to the display: a maximized window's invisible borders reach a few pixels past its edges.
-	const kx = screen.width / d.width, ky = screen.height / d.height;
-	// The native frame can be a few pixels narrower than the listed bounds (invisible resize borders):
-	// keep its size, centred horizontally and anchored at the top, and refuse when the two disagree a lot.
-	const srcW = frame.sourceWidth ?? Math.round(w.width * kx), srcH = frame.sourceHeight ?? Math.round(w.height * ky);
-	const bx = Math.round((w.x - d.x) * kx), by = Math.round((w.y - d.y) * ky);
-	const bw = Math.round(w.width * kx), bh = Math.round(w.height * ky);
-	if (Math.abs(bw - srcW) > 24 || Math.abs(bh - srcH) > 24)
-		return { frame, note: `${hint}. Its bounds (${bw}x${bh}) and its captured size (${srcW}x${srcH}) disagree, so no screen pixels were substituted.` };
-	const rect = { x: bx + Math.round((bw - srcW) / 2), y: by, width: srcW, height: srcH };
-	const out = cropScale(screen, rect, img.width, img.height);
-	if (isUniform(out)) return { frame, note: `${hint}; the screen pixels at its bounds are one flat colour too, so this may be its real content.` };
-	return {
-		frame: { ...frame, data: encodePng(out) },
-		note: `${hint}, so this image is display ${d.id}'s screen pixels at the window's bounds (no other window covers it). Input coordinates are still this window's frame.`,
-	};
 }
 
 function imageContent(frame, label, note) {
@@ -678,7 +728,7 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			if (a.region) return imageContent(await s.captureRegion(a.target, a.region, caps(a)), "zoom");
-			const { frame, note } = await unblank(await getProbe(ctx), a.target, await s.capture(a.target, caps(a)));
+			const { frame, note } = await unblank(() => getProbe(ctx), a.target, await s.capture(a.target, caps(a)));
 			return imageContent(frame, "screenshot", note);
 		},
 	),
@@ -703,7 +753,7 @@ const TOOLS = [
 		async (a, ctx) => {
 			const o = await (await getSession(ctx)).observe(a.target, caps(a), axOpts(a));
 			noteTree(a.target, o.accessibility);
-			const { frame, note } = await unblank(await getProbe(ctx), a.target, o.capture);
+			const { frame, note } = await unblank(() => getProbe(ctx), a.target, o.capture);
 			return [...imageContent(frame, "screenshot", note), treeContent(o.accessibility)];
 		},
 	),

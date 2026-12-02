@@ -55,7 +55,7 @@ const screenPng = () => {
 	for (let y = 10; y < 20; y++) for (let x = 10; x < 30; x++) img.rgba.set(x < 20 ? [255, 0, 0, 255] : [0, 255, 0, 255], (y * 100 + x) * 4);
 	return encodePng(img);
 };
-const probe = windows => ({
+const probe = windows => () => ({
 	listWindows: async () => windows,
 	listDisplays: async () => [{ id: "1", x: 0, y: 0, width: 100, height: 50, pixelWidth: 100, pixelHeight: 50 }],
 	capture: async () => ({ data: screenPng() }),
@@ -64,33 +64,34 @@ const win7 = { id: "7", app: "Electron", title: "E", x: 10, y: 10, width: 20, he
 
 test("unblank: a blank window nothing covers is rebuilt from screen pixels", async () => {
 	const r = await unblank(probe([win7]), "7", white);
-	assert.match(r.note, /screen pixels at the window's bounds/);
+	assert.match(r.note, /uses screen pixels from display 1/);
+	assert.match(r.note, /Anything drawn over the window during the read would show/);
 	const img = decodePng(r.frame.data);
 	assert.equal(img.width, 20);
 	assert.deepEqual([...img.rgba.subarray(0, 4)], [255, 0, 0, 255]);
 });
 
 test("unblank: a covered window keeps its frame and names what covers it", async () => {
-	const cover = { id: "9", app: "Task Manager", title: "TM", x: 15, y: 12, width: 10, height: 5 };
+	const cover = { id: "9", app: "Task Manager", title: "TM", x: 15, y: 12, width: 1, height: 1 };
 	const r = await unblank(probe([cover, win7]), "7", white);
 	assert.equal(r.frame, white);
 	assert.match(r.note, /Task Manager/);
 });
 
 test("unblank: a failed or locked display capture keeps the original frame", async () => {
-	const failing = { ...probe([win7]), capture: async () => { throw new Error("CaptureFailed: boom"); } };
-	const r = await unblank(failing, "7", white);
+	const failing = { ...probe([win7])(), capture: async () => { throw new Error("CaptureFailed: boom"); } };
+	const r = await unblank(() => failing, "7", white);
 	assert.equal(r.frame, white);
 	assert.match(r.note, /CaptureFailed/);
-	const locked = { ...probe([win7]), capture: async () => ({ data: screenPng(), screenLocked: true }) };
-	assert.equal((await unblank(locked, "7", white)).frame, white);
+	const locked = { ...probe([win7])(), capture: async () => ({ data: screenPng(), screenLocked: true }) };
+	assert.equal((await unblank(() => locked, "7", white)).frame, white);
 });
 
 test("unblank: a window that moves or gets covered during the capture keeps its frame", async () => {
 	let n = 0;
-	const cover = { id: "9", app: "Toast", title: "T", x: 12, y: 12, width: 10, height: 5 };
-	const racing = { ...probe([win7]), listWindows: async () => (n++ === 0 ? [win7] : [cover, win7]) };
-	const r = await unblank(racing, "7", white);
+	const cover = { id: "9", app: "Toast", title: "T", x: 12, y: 12, width: 1, height: 1 };
+	const racing = { ...probe([win7])(), listWindows: async () => (n++ === 0 ? [win7] : [cover, win7]) };
+	const r = await unblank(() => racing, "7", white);
 	assert.equal(r.frame, white);
 });
 
@@ -100,8 +101,98 @@ test("unblank: locked, covered or non-window targets are left alone", async () =
 	assert.equal((await unblank(probe([win7]), "display:1", white)).note, undefined);
 });
 
-test("unblank: a maximized window's borders past the display still match it", async () => {
-	const max = { ...win7, x: -4, y: -4, width: 108, height: 58 };
-	const r = await unblank(probe([max]), "7", white);
-	assert.match(r.note, /screen pixels/);
+test("unblank: invisible maximized borders do not shift the screen pixels", async () => {
+	const max = { ...win7, x: -8, y: -8, width: 116, height: 66 };
+	const frame = { ...white, data: encodePng(solid(100, 50, [255, 255, 255])), sourceWidth: 100, sourceHeight: 50 };
+	const offDisplayCover = { id: "9", x: -8, y: -8, width: 100, height: 8 };
+	const screen = solid(100, 50, [0, 0, 255]);
+	screen.rgba.set([255, 0, 0, 255], 0);
+	screen.rgba.set([0, 255, 0, 255], screen.rgba.length - 4);
+	const base = probe([offDisplayCover, max])();
+	const r = await unblank(() => ({ ...base, capture: async () => ({ data: encodePng(screen) }) }), "7", frame);
+	const img = decodePng(r.frame.data);
+	assert.deepEqual([...img.rgba.subarray(0, 4)], [255, 0, 0, 255]);
+	assert.deepEqual([...img.rgba.subarray(-4)], [0, 255, 0, 255]);
+});
+
+test("blank: corrupt compressed PNG data decodes to undefined", () => {
+	const png = encodePng(solid(8, 8, [1, 2, 3]));
+	png.fill(0, 41, 44); // First compressed bytes of IDAT.
+	assert.equal(decodePng(png), undefined);
+});
+
+test("unblank: only uniform window images open the probe", async () => {
+	let opened = 0;
+	const open = () => { opened++; return probe([win7])(); };
+	const nonuniform = { ...white, data: screenPng() };
+	assert.equal((await unblank(open, "display:1", white)).frame, white);
+	assert.equal((await unblank(open, "7", nonuniform)).frame, nonuniform);
+	assert.equal(opened, 0);
+	await unblank(open, "7", white);
+	assert.equal(opened, 1);
+});
+
+test("unblank: probe setup, list and decode failures preserve the original", async () => {
+	const reject = async () => { throw new Error("PermissionDenied: unavailable"); };
+	const base = probe([win7])();
+	const broken = [
+		reject,
+		() => ({ ...base, listWindows: reject }),
+		() => ({ ...base, listDisplays: reject }),
+		() => {
+			let lists = 0;
+			return { ...base, listWindows: () => lists++ === 0 ? [win7] : reject() };
+		},
+		() => ({ ...base, capture: async () => ({ data: Buffer.from("not a PNG") }) }),
+	];
+	for (const open of broken) {
+		const r = await unblank(open, "7", white);
+		assert.equal(r.frame, white);
+		assert.match(r.note, /failed|could not be decoded/);
+	}
+});
+
+test("unblank: a cancelled or timed-out probe rejects", async () => {
+	for (const message of ["Cancelled: caller stopped", "UserStopped: Escape", "Timeout: capture expired", "native desktop operation did not complete"]) {
+		const error = new Error(message);
+		await assert.rejects(unblank(async () => { throw error; }, "7", white), error);
+	}
+});
+
+test("unblank: a truly solid window keeps the original capture", async () => {
+	const screen = solid(100, 50, [255, 255, 255]);
+	screen.rgba.set([255, 0, 0, 255], 0); // Outside the window.
+	const base = probe([win7])();
+	const r = await unblank(() => ({ ...base, capture: async () => ({ data: encodePng(screen) }) }), "7", white);
+	assert.equal(r.frame, white);
+	assert.match(r.note, /may be its real content/);
+});
+
+test("unblank: visible pixels keep their offsets at a clipped edge", async () => {
+	const bounds = { ...win7, x: -5, y: 0 };
+	const screen = solid(100, 50, [0, 0, 255]);
+	screen.rgba.set([255, 0, 0, 255], 4);
+	const base = probe([bounds])();
+	const r = await unblank(() => ({ ...base, capture: async () => ({ data: encodePng(screen) }) }), "7", white);
+	const img = decodePng(r.frame.data);
+	const pixel = x => [...img.rgba.subarray(x * 4, (x + 1) * 4)];
+	assert.deepEqual(pixel(4), [255, 255, 255, 255]);
+	assert.deepEqual(pixel(5), [0, 0, 255, 255]);
+	assert.deepEqual(pixel(6), [255, 0, 0, 255]);
+	assert.deepEqual(pixel(7), [0, 0, 255, 255]);
+});
+
+test("unblank: a window too far past the display keeps its original", async () => {
+	const wide = { ...win7, x: -17, width: 100 };
+	const frame = { ...white, sourceWidth: 100, sourceHeight: 10 };
+	const r = await unblank(probe([wide]), "7", frame);
+	assert.equal(r.frame, frame);
+	assert.match(r.note, /too far past the display/);
+});
+
+test("unblank: bounds more than 24 pixels from the capture keep the original", async () => {
+	const frame = { ...white, sourceWidth: 45, sourceHeight: 10 };
+	const r = await unblank(probe([win7]), "7", frame);
+	assert.equal(r.frame, frame);
+	assert.match(r.note, /disagree/);
 });

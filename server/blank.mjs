@@ -32,9 +32,15 @@ export function decodePng(bytes) {
 	}
 	const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[type];
 	if (!width || !height || depth !== 8 || interlace !== 0 || !channels) return undefined;
-	const raw = inflateSync(Buffer.concat(idat));
 	const stride = width * channels;
-	if (raw.length < height * (stride + 1)) return undefined;
+	const expected = height * (stride + 1);
+	let raw;
+	try {
+		raw = inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
+	} catch {
+		return undefined;
+	}
+	if (raw.length !== expected) return undefined;
 	const out = Buffer.alloc(width * height * 4);
 	let prev = Buffer.alloc(stride);
 	for (let y = 0; y < height; y++) {
@@ -70,9 +76,16 @@ export function decodePng(bytes) {
 }
 
 /** True when every pixel is within `tolerance` of the first one on each channel, alpha included. */
-export function isUniform(img, tolerance = 2) {
+export function isUniform(img, tolerance = 2, rect = img) {
 	const p = img.rgba;
-	for (let i = 4; i < p.length; i++) if (Math.abs(p[i] - p[i % 4]) > tolerance) return false;
+	const { x = 0, y = 0, width, height } = rect;
+	const first = (y * img.width + x) * 4;
+	for (let row = y; row < y + height; row++) {
+		const start = (row * img.width + x) * 4;
+		for (let i = start; i < start + width * 4; i++) {
+			if (Math.abs(p[i] - p[first + i % 4]) > tolerance) return false;
+		}
+	}
 	return true;
 }
 
