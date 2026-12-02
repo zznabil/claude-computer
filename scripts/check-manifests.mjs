@@ -9,13 +9,15 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const problems = [];
 const fail = msg => problems.push(msg);
-const read = rel => JSON.parse(readFileSync(path.join(root, rel), "utf8"));
+const readText = rel => readFileSync(path.join(root, rel), "utf8");
+const read = rel => JSON.parse(readText(rel));
 const exists = rel => existsSync(path.join(root, rel));
 
 const pkg = read("package.json");
 const claude = read(".claude-plugin/plugin.json");
 const market = read(".claude-plugin/marketplace.json");
-const agy = read(".antigravity-plugin/plugin.json");
+const agyManifest = readText(".antigravity-plugin/plugin.json");
+const agy = JSON.parse(agyManifest);
 const agyMcp = read("mcp_config.json");
 const semver = /^\d+\.\d+\.\d+$/;
 
@@ -26,7 +28,7 @@ for (const [file, v] of [[".claude-plugin/plugin.json", claude.version], [".anti
 const tagAt = process.argv.indexOf("--tag");
 if (tagAt > 0) {
 	const tag = process.argv[tagAt + 1] ?? "";
-	if (tag !== `v${pkg.version}`) fail(`tag ${tag} != v${pkg.version} (package.json and both manifests)`);
+	if (tag !== `v${pkg.version}`) fail(`tag ${tag} != v${pkg.version} (package.json and plugin manifests)`);
 }
 
 // Claude Code plugin + marketplace.
@@ -43,6 +45,9 @@ const entry = market.plugins?.find(p => p.name === "paotui");
 if (!entry || entry.source !== "./") fail(".claude-plugin/marketplace.json must list paotui with source ./");
 
 // Antigravity native plugin (docs: plugins.md, mcp_servers.md, rules.md of the agy-customizations skill).
+// The desktop app reads the root manifest and the CLI reads the nested copy.
+if (!exists("plugin.json")) fail("plugin.json missing (required by Antigravity desktop)");
+else if (readText("plugin.json") !== agyManifest) fail("plugin.json must match .antigravity-plugin/plugin.json");
 const AGY_KEYS = new Set(["name", "version", "description", "author", "homepage", "repository", "logo", "disabled"]);
 for (const k of Object.keys(agy)) if (!AGY_KEYS.has(k)) fail(`.antigravity-plugin/plugin.json has unknown key ${k}`);
 if (agy.name !== "paotui") fail(`.antigravity-plugin/plugin.json name ${agy.name} != paotui`);
