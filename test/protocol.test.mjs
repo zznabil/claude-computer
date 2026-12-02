@@ -32,7 +32,7 @@ test("initialize, tools/list, annotations, validation", async () => {
 	try {
 		const init = await s.init();
 		assert.equal(init.result.serverInfo.name, "paotui");
-		const versions = ["package.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json"].map(
+		const versions = ["package.json", ".claude-plugin/plugin.json", "plugin.json"].map(
 			f => JSON.parse(readFileSync(path.join(root, f), "utf8")).version,
 		);
 		assert.equal(new Set(versions).size, 1, `manifest versions differ: ${versions.join(", ")}`);

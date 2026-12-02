@@ -30,12 +30,16 @@ jobs:
           git archive --format=zip --prefix=paotui/ -o "dist/paotui-$VERSION.zip" "$GITHUB_REF_NAME"
           git archive --format=tar.gz --prefix=paotui/ -o "dist/paotui-$VERSION.tar.gz" "$GITHUB_REF_NAME"
           (cd dist && sha256sum paotui-* > SHA256SUMS)
-      - name: Validate the packaged plugin
+      - name: Validate the plugin in both release archives
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          mkdir pkg && unzip -q "dist/paotui-$VERSION.zip" -d pkg
-          node pkg/paotui/scripts/check-manifests.mjs --tag "$GITHUB_REF_NAME"
-          npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate pkg/paotui
+          mkdir -p pkg/zip pkg/tar
+          unzip -q "dist/paotui-$VERSION.zip" -d pkg/zip
+          tar -xzf "dist/paotui-$VERSION.tar.gz" -C pkg/tar
+          for package in pkg/{zip,tar}/paotui; do
+            node "$package/scripts/check-manifests.mjs" --tag "$GITHUB_REF_NAME"
+          done
+          npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate pkg/zip/paotui
       - name: Release notes from CHANGELOG.md
         run: node scripts/release-notes.mjs "${GITHUB_REF_NAME#v}" > notes.md
       - name: Create GitHub release
