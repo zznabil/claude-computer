@@ -4,6 +4,11 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-02
+
+### Changed
+- Scorecard v2 (`test/scorecard.mjs`, `docs/scorecard.md`). It adds a portable score (correctness + reliability, comparable across machines), a same-machine local speed score measured on verified successes, and the legacy 60/25/15 composite for history. New owned-fixture actions (delta screenshots, Save As, browser chrome, stale refs, menus) and report-only checks. Per-completion counts and machine metadata are recorded. The harness only touches windows it can prove it owns and checks for leftover processes before and after each run. Developer tooling only: the MCP server's behaviour is unchanged.
+
 ## [0.8.0] - 2026-12-02
 
 ### Fixed
