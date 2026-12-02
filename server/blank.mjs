@@ -17,8 +17,10 @@ export function decodePng(bytes) {
 	while (pos + 8 <= buf.length) {
 		const len = buf.readUInt32BE(pos);
 		const kind = buf.toString("latin1", pos + 4, pos + 8);
+		if (pos + 12 + len > buf.length) return undefined;
 		const data = buf.subarray(pos + 8, pos + 8 + len);
 		if (kind === "IHDR") {
+			if (data.length < 13) return undefined;
 			width = data.readUInt32BE(0);
 			height = data.readUInt32BE(4);
 			depth = data[8];
@@ -32,6 +34,7 @@ export function decodePng(bytes) {
 	if (!width || !height || depth !== 8 || interlace !== 0 || !channels) return undefined;
 	const raw = inflateSync(Buffer.concat(idat));
 	const stride = width * channels;
+	if (raw.length < height * (stride + 1)) return undefined;
 	const out = Buffer.alloc(width * height * 4);
 	let prev = Buffer.alloc(stride);
 	for (let y = 0; y < height; y++) {
@@ -66,12 +69,10 @@ export function decodePng(bytes) {
 	return { width, height, rgba: out };
 }
 
-/** True when every pixel is within `tolerance` of the first one on each channel. */
+/** True when every pixel is within `tolerance` of the first one on each channel, alpha included. */
 export function isUniform(img, tolerance = 2) {
 	const p = img.rgba;
-	const r = p[0], g = p[1], b = p[2];
-	for (let i = 0; i < p.length; i += 4)
-		if (Math.abs(p[i] - r) > tolerance || Math.abs(p[i + 1] - g) > tolerance || Math.abs(p[i + 2] - b) > tolerance) return false;
+	for (let i = 4; i < p.length; i++) if (Math.abs(p[i] - p[i % 4]) > tolerance) return false;
 	return true;
 }
 
