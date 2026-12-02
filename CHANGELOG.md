@@ -4,6 +4,11 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
+### Fixed
+- A native refusal to send input to an AppContainer or other restricted window ("cannot read process … integrity token") now names the likely cause and a safe next step (#27). For a refused button: read the state through AX, then ask the user. For a refused window: read the state, then `element_focus` (which can bring the window to the front) and one `element_press`, verified through AX. Elevated targets are still refused.
+
 ## [0.7.0] - 2026-12-02
 
 ### Added
