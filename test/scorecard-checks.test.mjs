@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
-import { classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, sameAxRows, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
+import { fileURLToPath } from "node:url";
+import { classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, refusalNote, sameAxRows, scorecardNotes, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
 import { scorecardV2 } from "./scorecard-v2.mjs";
 import { excelOwnership } from "./scorecard-excel.mjs";
@@ -83,7 +85,7 @@ test("a foreign Excel workbook in the scratch PID stops all dialog and instance 
 	let windows = [scratch];
 	const excel = excelOwnership({
 		id: scratch.id, title: scratch.title, inspect: async () => ({ windows }), wait: probe => probe(), sleep: async () => {},
-		closeDialog: async id => operations.push(["close", id]), quit: async () => operations.push(["quit"]),
+		closeDialog: async id => operations.push(["close", id]), closeWorkbook: async () => operations.push(["closeWorkbook"]),
 	});
 	const expected = await excel.expectDialog(/^Format Cells$/);
 	windows = [scratch, dialog];
@@ -109,7 +111,10 @@ test("Excel closes a tracked modal before its parent on the verified hidden owne
 			operations.push(id);
 			windows = windows.filter(w => w.id !== id);
 		},
-		quit: async () => operations.push("quit"),
+		closeWorkbook: async () => {
+			operations.push("closeWorkbook");
+			return { status: "scratch-closed" };
+		},
 	});
 	const find = await excel.expectDialog(/^Find and Replace$/);
 	windows.push(parent);
@@ -117,8 +122,61 @@ test("Excel closes a tracked modal before its parent on the verified hidden owne
 	const box = await excel.expectDialog(/^Microsoft Excel$/, parent.id);
 	windows.push(modal);
 	assert.deepEqual(await excel.waitDialog(box, 10), modal);
-	assert.deepEqual(await excel.cleanup(), { status: "quit" });
-	assert.deepEqual(operations, ["4", "3", "quit"]);
+	assert.deepEqual(await excel.cleanup(), { status: "scratch-closed" });
+	assert.deepEqual(operations, ["4", "3", "closeWorkbook"]);
+});
+
+test("a workbook arriving after the Excel ownership checks stays open", { skip: process.platform !== "win32" }, () => {
+	const source = fileURLToPath(new URL("./scorecard-excel.ps1", import.meta.url)).replaceAll("'", "''");
+	const script = String.raw`
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('${source}', [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+$quit = $ast.Find({ param($node)
+    $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Value -eq 'Quit'
+}, $true)
+if ($quit) { throw 'The scorecard must never quit the Excel application' }
+foreach ($name in 'ScratchBook','CloseScratchWorkbook') {
+    $definition = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+$Workbook = 'C:\scratch.xlsx'
+$Hwnd = 17
+$books = [pscustomobject]@{ open = @('scratch') }
+$books | Add-Member ScriptProperty Count { $this.open.Count }
+$book = [pscustomobject]@{ Windows = @{ Count = 1 }; Books = $books; FullName = $Workbook }
+$book | Add-Member ScriptMethod Close {
+    param($save)
+    if ($save) { throw 'Scratch cleanup must not save' }
+    $this.Books.open = @($this.Books.open | Where-Object { $_ -ne 'scratch' })
+}
+$books | Add-Member NoteProperty scratch $book
+$books | Add-Member ScriptMethod Item { param($index) $this.scratch }
+$app = [pscustomobject]@{ Hwnd = 17; Workbooks = $books; ProtectedViewWindows = @(); UserControl = $false }
+$app | Add-Member ScriptMethod Quit { throw 'Application quit would close the late workbook' }
+$retained = ScratchBook $app
+$books.open += 'saved-user-workbook'
+$result = CloseScratchWorkbook $app $retained
+@{ cleanup = $result; open = $books.open; userControl = $app.UserControl } | ConvertTo-Json -Compress
+`;
+	const encoded = Buffer.from(script, "utf16le").toString("base64");
+	const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+		{ windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+	assert.deepEqual(JSON.parse(result), {
+		cleanup: { status: "scratch-closed", remainingWorkbooks: 1, remainingProtectedViews: 0 },
+		open: ["saved-user-workbook"],
+		userControl: true,
+	});
+});
+
+test("scorecard records every foreground holder in full", () => {
+	const refusal = id => `${"Win32 details ".repeat(30)} Foreground is currently held by Excel "Scratch workbook ${id}" (window ${id}).`;
+	const notes = Array.from({ length: 5 }, (_, i) => refusalNote("dialog not seen", refusal(i)));
+	assert.deepEqual(scorecardNotes(notes.map(note => ({ note }))), notes);
+	for (let i = 0; i < notes.length; i++) assert.ok(notes[i].endsWith(refusal(i)));
 });
 
 test("scorecard keeps failures after dispatch in the score and overwrites a premature pass", () => {

@@ -14,6 +14,19 @@ export function failureAfterObservation({ note, calls, prior }) {
 	return { ...prior, invalid: false, ok: false, postActionFailure: true, note };
 }
 
+const namesForeground = text => /Foreground is currently held by|The foreground window is not an app window/.test(text ?? "");
+
+export function refusalNote(note, reply) {
+	if (namesForeground(note)) return note;
+	if (namesForeground(reply)) return note && !note.includes(reply) ? `${note}\n${reply}` : note ?? reply;
+	return (note ?? reply ?? "").slice(0, 240);
+}
+
+export function scorecardNotes(runs) {
+	const notes = [...new Set(runs.filter(run => run.note).map(run => run.note))];
+	return notes.filter(note => namesForeground(note)).concat(notes.filter(note => !namesForeground(note)).slice(0, 3));
+}
+
 export const seededTitle = index => `Calibration row ${index} with a unique detailed label for accessibility frame encoding and readback`;
 
 export function classifyAxLookup(reply, node, { title, role, ref }) {

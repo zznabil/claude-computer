@@ -18,9 +18,9 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { pngDimensions } from "../server/blank.mjs";
 import { estimateImageTokens } from "../server/image-cost.mjs";
-import { excelCommand, excelOwnership } from "./scorecard-excel.mjs";
+import { EXCEL_OPEN_DIALOG_TIMEOUT_MS, excelCommand, excelOwnership } from "./scorecard-excel.mjs";
 import { scorecardV2, V2_BUDGETS } from "./scorecard-v2.mjs";
-import { failureAfterObservation, matchesObservedCell, windowListing } from "./scorecard-checks.mjs";
+import { failureAfterObservation, matchesObservedCell, refusalNote, scorecardNotes, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
 import { loadedAddonVersion, machineMetadata } from "./scorecard-machine.mjs";
 
@@ -203,11 +203,11 @@ async function fixtureExcelDialog(title, control, ...args) {
 	const expected = await excel.expectDialog(title);
 	if (!expected) return undefined;
 	// Excel can block ExecuteMso until a modal closes, so observe its HWND concurrently.
-	const opening = excelFixtureCommand("OpenDialog", "-Control", control, ...args).catch(error => ({ error }));
-	const dialog = await excel.waitDialog(expected, 5000);
-	if (!dialog) {
-		const result = await Promise.race([opening, sleep(100)]);
-		if (result?.error) console.log(`Excel fixture could not open ${control}. ${result.error.message.slice(0, 180)}`);
+	let openingError;
+	void excelFixtureCommand("OpenDialog", "-Control", control, ...args).catch(error => { openingError = error; });
+	const dialog = await excel.waitDialog(expected, EXCEL_OPEN_DIALOG_TIMEOUT_MS, () => !!openingError);
+	if (!dialog && openingError) {
+		console.log(`Excel fixture could not open ${control}. ${openingError.message.slice(0, 180)}`);
 	}
 	return dialog;
 }
@@ -259,7 +259,7 @@ function record(name, budgetMs, { setup = true, call, effect, honest, expectedRe
 		falseSuccess: !call?.isError && !effect && !expectedRefusal,
 		timedOut,
 		reply: (call?.text ?? "").slice(0, 160),
-		note: ok ? undefined : (note ?? call?.text ?? "").slice(0, 240),
+		note: ok ? undefined : refusalNote(note, call?.text),
 	});
 }
 const want = name => !ONLY || ONLY.has(name);
@@ -604,7 +604,7 @@ function score() {
 			correctness: valid.length ? valid.filter(x => x.ok).length / valid.length : 0,
 			reliability: valid.length ? 1 - valid.filter(x => x.timedOut).length / valid.length : 0,
 			speed: p95 === undefined ? 0 : Math.min(1, r.budgetMs / Math.max(1, p95)),
-			notes: [...new Set(valid.filter(x => x.note).map(x => x.note))].slice(0, 3),
+			notes: scorecardNotes(valid),
 			invalidNotes: [...new Set(r.runs.filter(x => x.invalid && x.note).map(x => x.note))].slice(0, 3),
 			...(r.detail ? { detail: r.detail } : {}),
 		};
@@ -691,7 +691,7 @@ try {
 		excel = excelOwnership({ id: xl.id, title: xl.title,
 			inspect: checkBook => command(checkBook ? "InspectBook" : "Inspect"),
 			closeDialog: (id, dialogs) => command("CloseDialog", "-Dialog", id, "-Dialogs", Buffer.from(JSON.stringify(dialogs)).toString("base64")),
-			quit: () => command("Quit"), wait, sleep });
+			closeWorkbook: () => command("CloseWorkbook"), wait, sleep });
 		await sleep(1500);
 	}
 	const foreground = async () => (await windows().catch(() => [])).find(w => w.focused)?.id;
@@ -731,6 +731,12 @@ try {
 	if (excelCleanup?.status === "left-open") {
 		retainedTemp = dir;
 	console.log(`Excel left open: ${excelCleanup.reason}. Temporary files retained at ${dir}`);
+	} else if (excelCleanup?.status === "scratch-closed" &&
+		(excelCleanup.remainingWorkbooks !== 0 || excelCleanup.remainingProtectedViews !== 0)) {
+		retainedTemp = dir;
+		const reason = excelCleanup.remainingWorkbooks > 0 || excelCleanup.remainingProtectedViews > 0
+			? "Other Excel workbooks remain open." : "Remaining Excel workbooks could not be counted.";
+		console.log(`Excel scratch workbook closed. ${reason} Temporary files retained at ${dir}`);
 	} else {
 		await sleep(500);
 		try {

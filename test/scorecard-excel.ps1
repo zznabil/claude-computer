@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Create','Inspect','InspectBook','OpenDialog','CloseDialog','Quit')][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet('Create','Inspect','InspectBook','OpenDialog','CloseDialog','CloseWorkbook')][string]$Mode,
     [string]$Workbook,
     [string]$ExcelPath,
     [int]$ExcelPid,
@@ -153,29 +153,74 @@ function ScratchBook($app) {
     return ,$book
 }
 
+function CloseScratchWorkbook($app, $book) {
+    # The Workbook reference is the identity. Closing the application could
+    # close a workbook that arrives after the most recent ownership check.
+    if (!$app.UserControl) { $app.UserControl = $true }
+    [void]$book.Close($false)
+    $result = @{status='scratch-closed'; remainingWorkbooks=$null; remainingProtectedViews=$null}
+    try {
+        $result.remainingWorkbooks = $app.Workbooks.Count
+        $result.remainingProtectedViews = $app.ProtectedViewWindows.Count
+    } catch {
+        # The instance may exit as its last workbook closes. This read is only
+        # diagnostic and must not cause another close attempt.
+    }
+    $result
+}
+
+function WriteScratchWorkbook {
+    # Seed a minimal XLSX on disk so workbook creation needs no Excel instance.
+    Add-Type -AssemblyName System.IO.Compression
+    $sheetNs = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    $relNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    $packageNs = 'http://schemas.openxmlformats.org/package/2006/relationships'
+    $jan = foreach ($col in 'J','K','L','M','N','O','P','Q','R','S') {
+        '<c r="{0}1" t="inlineStr"><is><t>Jan</t></is></c>' -f $col
+    }
+    $sheetXml = @"
+<worksheet xmlns="$sheetNs">
+  <sheetData>
+    <row r="1"><c r="H1" t="inlineStr"><is><t>ExtraBold</t></is></c>$($jan -join '')</row>
+    <row r="2"><c r="H2" t="inlineStr"><is><t>Bolder</t></is></c></row>
+    <row r="3"><c r="H3" t="inlineStr"><is><t>Bold</t></is></c></row>
+    <row r="10"><c r="B10" t="inlineStr"><is><t>x-1</t></is></c></row>
+  </sheetData>
+  <dataValidations count="1"><dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="A12">
+    <formula1>"a,b"</formula1>
+  </dataValidation></dataValidations>
+</worksheet>
+"@
+    $parts = @{
+        '[Content_Types].xml' = @'
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>
+'@
+        '_rels/.rels' = "<Relationships xmlns=`"$packageNs`"><Relationship Id=`"rId1`" Type=`"$relNs/officeDocument`" Target=`"xl/workbook.xml`"/></Relationships>"
+        'xl/workbook.xml' = "<workbook xmlns=`"$sheetNs`" xmlns:r=`"$relNs`"><sheets><sheet name=`"Sheet1`" sheetId=`"1`" r:id=`"rId1`"/></sheets></workbook>"
+        'xl/_rels/workbook.xml.rels' = "<Relationships xmlns=`"$packageNs`"><Relationship Id=`"rId1`" Type=`"$relNs/worksheet`" Target=`"worksheets/sheet1.xml`"/></Relationships>"
+        'xl/worksheets/sheet1.xml' = $sheetXml
+    }
+    $file = [IO.File]::Open($Workbook, [IO.FileMode]::CreateNew)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($file, [IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($name in $parts.Keys) {
+                $writer = [IO.StreamWriter]::new($zip.CreateEntry($name).Open(), [Text.UTF8Encoding]::new($false))
+                try { $writer.Write($parts[$name]) } finally { $writer.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $file.Dispose() }
+}
+
 try {
     switch ($Mode) {
         'Create' {
-            $existing = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | ForEach-Object Id)
-            $app = New-Object -ComObject Excel.Application
-            [uint32]$ownerPid = 0
-            [void][ScorecardExcel]::GetWindowThreadProcessId([IntPtr]$app.Hwnd, [ref]$ownerPid)
-            if (!$ownerPid -or $existing -contains $ownerPid -or $app.Workbooks.Count -ne 0 -or $app.ProtectedViewWindows.Count -ne 0) {
-                throw 'Could not verify a fresh Excel instance'
-            }
-            $book = $app.Workbooks.Add()
-            $sheet = $book.Worksheets.Item(1)
-            $sheet.Range('H1').Value2 = 'ExtraBold'
-            $sheet.Range('H2').Value2 = 'Bolder'
-            $sheet.Range('H3').Value2 = 'Bold'
-            $sheet.Range('B10').Value2 = 'x-1'
-            foreach ($column in 'J','K','L','M','N','O','P','Q','R','S') { $sheet.Range("${column}1").Value2 = 'Jan' }
-            $sheet.Range('A12').Validation.Add(3,1,1,'a,b')
-            $book.SaveAs($Workbook, 51)
-            $Hwnd = $app.Hwnd
-            $book = ScratchBook $app
-            if (!$book.Saved -or !$app.DisplayAlerts) { throw 'Scratch workbook is unsaved or Excel alerts are disabled' }
-            $app.Quit()
+            WriteScratchWorkbook
             $process = Start-Process -FilePath $ExcelPath -ArgumentList '/x', ("`"$Workbook`"") -PassThru
             @{status='created'; pid=$process.Id; started=$process.StartTime.ToUniversalTime().Ticks.ToString()} | ConvertTo-Json -Compress
         }
@@ -188,7 +233,8 @@ try {
             if ($Mode -eq 'InspectBook') {
                 if ($current.Count -ne 1 -or !$root -or $root.title -cne $Title) { throw 'Excel has an unknown window before opening a dialog' }
                 $document = [ScorecardExcel]::Document([IntPtr]$Hwnd)
-                [void](ScratchBook $document.Application)
+                $app = $document.Application
+                $book = ScratchBook $app
             }
             @{status='inspected'; windows=$current; proxy=$proxyId} | ConvertTo-Json -Compress -Depth 5
         }
@@ -213,20 +259,24 @@ try {
             }
             Result 'requested' ''
         }
-        'Quit' {
+        'CloseWorkbook' {
             [void](CheckWindows @())
             $document = [ScorecardExcel]::Document([IntPtr]$Hwnd)
             $app = $document.Application
             $book = ScratchBook $app
-            if (!$book.Saved) { $book.Save() }
-            $book = ScratchBook $app
-            [void](CheckWindows @())
-            if (!$book.Saved -or !$app.DisplayAlerts) { throw 'Scratch workbook is unsaved or Excel alerts are disabled' }
-            # Preserve normal Excel prompts if the instance changes after the ownership checks.
-            $app.Quit()
-            Result 'quit' ''
+            CloseScratchWorkbook $app $book | ConvertTo-Json -Compress
         }
     }
 } catch {
     Result 'left-open' $_.Exception.Message
+} finally {
+    foreach ($reference in @($book, $document, $app)) {
+        if ($null -ne $reference -and [Runtime.InteropServices.Marshal]::IsComObject($reference)) {
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($reference)
+        }
+    }
+    # Release temporary COM wrappers from chained property calls as well.
+    $book = $document = $app = $reference = $null
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
 }

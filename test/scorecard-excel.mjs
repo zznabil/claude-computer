@@ -4,14 +4,15 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("./scorecard-excel.ps1", import.meta.url));
 const run = promisify(execFile);
+export const EXCEL_OPEN_DIALOG_TIMEOUT_MS = 30_000;
 
 export async function excelCommand(mode, args) {
 	const { stdout } = await run("powershell.exe", ["-NoProfile", "-STA", "-File", script, "-Mode", mode, ...args],
-		{ windowsHide: true, timeout: mode === "OpenDialog" ? 30_000 : 10_000, encoding: "utf8" });
+		{ windowsHide: true, timeout: mode === "OpenDialog" ? EXCEL_OPEN_DIALOG_TIMEOUT_MS : 10_000, encoding: "utf8" });
 	return JSON.parse(stdout);
 }
 
-export function excelOwnership({ id, title, inspect, closeDialog, quit, wait, sleep }) {
+export function excelOwnership({ id, title, inspect, closeDialog, closeWorkbook, wait, sleep }) {
 	const tracked = new Map();
 	let stopped, unavailable;
 	const stop = error => {
@@ -59,10 +60,10 @@ export function excelOwnership({ id, title, inspect, closeDialog, quit, wait, sl
 			const before = await snapshot(undefined, owner === id);
 			return before && { title, owner, proxy: before.proxy, before: new Set(before.windows.map(w => w.id)) };
 		},
-		waitDialog: (expected, ms) => expected && wait(async () => {
+		waitDialog: (expected, ms, failed = () => false) => expected && wait(async () => {
 			const state = await snapshot(expected);
-			// A stopped watch must resolve without holding the run open.
-			return state ? state.windows.find(w => tracked.has(w.id) && !expected.before.has(w.id)) : { stopped: true };
+			const dialog = state?.windows.find(w => tracked.has(w.id) && !expected.before.has(w.id));
+			return dialog ?? (!state || failed() ? { stopped: true } : undefined);
 		}, ms).then(w => w?.stopped ? undefined : w),
 		async closeExtras() {
 			try {
@@ -82,8 +83,7 @@ export function excelOwnership({ id, title, inspect, closeDialog, quit, wait, sl
 		async cleanup() {
 			if (!await this.closeExtras()) return { status: "left-open", reason: stopped };
 			try {
-				await quit();
-				return { status: "quit" };
+				return await closeWorkbook();
 			} catch (error) {
 				stop(error);
 				return { status: "left-open", reason: stopped };

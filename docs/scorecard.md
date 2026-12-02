@@ -5,7 +5,7 @@ The scorecard's headline is a portable score from 0 to 100 for correctness and r
 ## How it measures
 
 - **Two servers.** The server under test performs the measured actions. A separate observer server sets up and checks state. The harness also reopens output files, reads local browser targets and compares decoded pixels where needed.
-- **Own apps only.** The suite uses an Excel `/x` process and disposable WinForms and Chromium windows. Excel cleanup tracks the scratch workbook HWND and the dialogs opened by the run. An unknown workbook or window stops cleanup. Excel quits through COM only after verifying the sole workbook by full path and saving scratch changes to temp when needed. A skipped cleanup leaves Excel and the temporary files in place. Save As uses a Windows common dialog whose PID and owner HWND match the launched WinForms fixture. The fixture writes only the unique planned file in its temporary directory. The scorecard never launches Notepad. The shared-desktop Calculator probe records an ownership skip without launching, focusing, pressing or closing Calculator.
+- **Own apps only.** The suite uses an Excel `/x` process and disposable WinForms and Chromium windows. Excel cleanup tracks the scratch workbook HWND and the dialogs opened by the run. An unknown workbook or window stops cleanup. The harness verifies the scratch workbook by full path and closes that workbook through its retained COM reference. Scratch changes are disposable. A late-arriving workbook stays open. A skipped cleanup leaves Excel and the temporary files in place. Save As uses a Windows common dialog whose PID and owner HWND match the launched WinForms fixture. The fixture writes only the unique planned file in its temporary directory. The scorecard never launches Notepad. The shared-desktop Calculator probe records an ownership skip without launching, focusing, pressing or closing Calculator.
 - **Local analysis.** Screenshots and AX frame decoding stay in the harness. No images go to a model.
 - **Runs.** Most actions run five times (`--runs`). `uia_stall` runs twice (`--stall-runs`). The observer probes listing for one second, then closes the owned dialog so the tree read can unwind. The clipboard, AX, display and Calculator coverage checks run once.
 
@@ -67,7 +67,7 @@ Foreground changes compare the visible foreground window at task start and end. 
 ## Run it
 
 1. Unlock the screen; the suite needs a foreground window for takeover.
-2. Close nothing. The suite leaves Excel running if it cannot verify that the instance contains only the scratch workbook.
+2. Close nothing. The suite closes only its verified scratch workbook. An instance with other workbooks stays running.
 3. Run `node test/scorecard.mjs` from the repo root. It writes `test/scorecard-results/<short sha>.json`.
 4. To score another build, extract it and pass its root: `git archive 2615f5a | tar -x -C %TEMP%/cc-score-v032`, then `node test/scorecard.mjs --server %TEMP%/cc-score-v032 --label 2615f5a`. The addon loads from the shared data folder, so no install is needed.
 5. `--only a,b` runs some actions; a partial run MUST NOT be compared with a full one.
@@ -78,6 +78,21 @@ Foreground changes compare the visible foreground window at task start and end. 
 
 - **Broken build:** a copy of the server with one deliberate regression should score below both unchanged runs in the portable metric. Version 2 calibrates with `changes: true` returning a fresh full image. For local speed, compare only matched success-latency coverage. A failed action contributes no latency sample. Earlier rounds removed the #6 Tab fix.
 - **Noise gate:** use provisional bands of ±0.5 portable points and ±0.75 same-machine local-speed points. Repeat the noise-bound measurements across sessions before treating either band as established. Keep the full-precision scores and benchmark SHA-256 for two unchanged-harness runs. Scores near 100 compress the observed spread, so two near-ceiling runs alone cannot justify tightening the gate.
+
+## Round 5 workbook-only cleanup (2026-12-02)
+
+The harness writes its seeded XLSX before launching Excel. At teardown it closes the specific scratch workbook through its retained COM reference, then releases its COM references. The harness records remaining workbooks and Protected View windows when Excel can report them. It retains the temporary directory if other workbooks remain or the counts are unavailable. The late-arrival regression inserts a saved foreign workbook after the workbook count and HWND checks and verifies it stays open.
+
+Activation-refusal notes retain the full foreground holder ID, title, app and PID when the server can identify the holder. The scorecard preserves distinct holder notes across attempts.
+
+The scorecard regressions use fake adapters and no wall-clock waits. The server tests for parallel window listing, cancellation, reset and Tab settling now verify event order instead of elapsed time.
+
+| Full action set | Portable, raw | Local speed, raw | Legacy, raw | Scored coverage | Local latency coverage |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Two attempts per action before fixture watch adjustment | 87.16577540106952 | 95.35381983353273 | 87.89606582207777 | 43/44 | 16/21 |
+| Final, one attempt per action | 87.5432525951557 | 95.47501874448825 | 88.39149986924716 | 17/23 | 12/16 |
+
+The two-attempt run closed the scratch workbook and reported zero remaining workbooks. Its Ctrl+H refusal named Brave as the foreground holder. The final run named Orca. Data Validation appeared after the fixture watch ended in the final run, so the guard left the Excel instance and temporary files in place. A focused recheck on the final harness closed the scratch workbook and reported zero remaining workbooks.
 
 ## Round 4 Excel ownership (2026-12-02)
 
