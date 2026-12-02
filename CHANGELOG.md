@@ -4,6 +4,16 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Added
+- Every image result (screenshot, zoom, changes crop, observe, `ax_tree` frames, clipboard image) shows an estimated token cost, for example `≈558 tokens (844×498 / 750, Claude-style estimate)` (#25). It's an estimate, not billed usage.
+- `screenshot` and `observe` take `detail: "low"`, a 1024×576 preset for cheaper checking shots; clicks from that frame land, including `frame: "window"` (#25). The default size is unchanged.
+- `PAOTUI_IMAGE_MAX_EDGE` (and the Claude Code "Image maximum edge" setting) caps every delivered image edge, for hosts that downscale anyway; 0 turns it off (#25).
+
+### Fixed
+- Window-coordinate input keeps the target's current frame size and its `changes: true` comparison frame, so a low frame stays low and the next delta is a crop.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
