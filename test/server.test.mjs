@@ -58,6 +58,25 @@ beforeEach(async () => {
 	log = [];
 });
 
+test("#24 ax_tree defaults to text and renders optional PNG frames with a summary", async () => {
+	impl.axSnapshot = async () => ({
+		text: '- button "OK" [ref=e101]', nodeCount: 1, truncated: true, covered: true,
+	});
+	const plain = await start("ax_tree", { target: "7" });
+	assert.match(textOf(plain), /^- button "OK" \[ref=e101\]/);
+	assert.deepEqual(await start("ax_tree", { target: "7", format: "text" }), plain);
+
+	const framed = await start("ax_tree", { target: "7", format: "frames", maxNodes: 5 });
+	assert.deepEqual(framed.content.map(block => block.type), ["text", "image"]);
+	assert.match(textOf(framed), /nodes=1 refs=1 frames=1/);
+	assert.match(textOf(framed), /ax_find/);
+	assert.match(textOf(framed), /truncated/);
+	assert.match(textOf(framed), /covered/);
+	assert.doesNotMatch(textOf(framed), /button "OK"/);
+	assert.deepEqual(called("axSnapshot").at(-1), ["axSnapshot", "7", { maxNodes: 5 }]);
+	await assert.rejects(start("ax_tree", { target: "7", format: "pdf" }), /format must be/);
+});
+
 // ---------- #3: a stuck UI Automation call must not wedge the server ----------
 test("#3 a hung accessibility read times out at the AX deadline and the next call gets a new session", async () => {
 	impl.axSnapshot = never;

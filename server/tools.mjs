@@ -9,6 +9,7 @@ import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapsh
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 import { cropScale, decodePng, encodePng, isUniform } from "./blank.mjs";
 import { screenshotDelta } from "./delta.mjs";
+import { renderAxFrames } from "./ax-frames.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
@@ -659,6 +660,20 @@ function treeContent(snap) {
 	return text(lines.join("\n"));
 }
 
+export function treeFrames(snap) {
+	const { pages, refCount } = renderAxFrames(snap.text || "(empty tree)");
+	const lines = [
+		["nodes=" + (snap.nodeCount ?? "?"), "refs=" + refCount, "frames=" + pages.length].join(" "),
+		"Use ax_find to confirm exact refs before acting. Use format: text for exact text or Unicode labels.",
+	];
+	if (snap.truncated) lines.push("truncated: raise maxNodes/maxDepth or use ax_find");
+	if (snap.covered) lines.push("covered: the window was fully covered; the tree may be stale");
+	return [
+		text(lines.join("\n")),
+		...pages.map(png => ({ type: "image", data: png.toString("base64"), mimeType: "image/png" })),
+	];
+}
+
 /** Results ax_find reads from native before ranking, so an exact match past the caller's limit is still found. */
 const FIND_POOL = 200;
 /** element_set_value errors after which typed input is tried: the write did not stick or is not supported. */
@@ -811,13 +826,15 @@ const TOOLS = [
 	tool(
 		"ax_tree",
 		"Accessibility tree",
-		'OS accessibility tree of a window as text, one node per line: `- role "label" [ref=eN]: "value"` plus states. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
-		obj({ target: TARGET, ...AX_PROPS }, ["target"]),
+		'OS accessibility tree of a window. Default format is text, one node per line: `- role "label" [ref=eN]: "value"` plus states. With format: "frames", returns PNG pages with refs at the start of node lines; verify exact refs using ax_find. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
+		obj({ target: TARGET, ...AX_PROPS, format: { ...str("Tree output: text (default) or PNG frames."), enum: ["text", "frames"] } }, ["target"]),
 		RO,
 		async (a, ctx) => {
+			if (a.format !== undefined && a.format !== "text" && a.format !== "frames")
+				throw new Error('InvalidArguments: format must be "text" or "frames"');
 			const snap = await (await getSession(ctx)).axSnapshot(a.target, axOpts(a));
 			noteTree(a.target, snap);
-			return [treeContent(snap)];
+			return a.format === "frames" ? treeFrames(snap) : [treeContent(snap)];
 		},
 	),
 	tool(
