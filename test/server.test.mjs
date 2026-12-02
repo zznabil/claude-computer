@@ -59,17 +59,20 @@ beforeEach(async () => {
 });
 
 test("#24 ax_tree defaults to text and renders optional PNG frames with a summary", async () => {
-	const snapshot = Array.from({ length: 20 }, (_, i) => '- button "OK" [ref=e' + (101 + i) + "]").join("\n");
+	const snapshot = Array.from({ length: 40 }, (_, i) => '- button "OK" [ref=e' + (101 + i) + "]").join("\n");
+	impl.listWindows = async () => [{ id: "7", title: "Sample dialog" }];
 	impl.axSnapshot = async () => ({
-		text: snapshot, nodeCount: 20, truncated: true, covered: true,
+		text: snapshot, nodeCount: 40, truncated: true, covered: true,
 	});
 	const plain = await start("ax_tree", { target: "7" });
 	assert.match(textOf(plain), /^- button "OK" \[ref=e101\]/);
 	assert.deepEqual(await start("ax_tree", { target: "7", format: "text" }), plain);
 
 	const framed = await start("ax_tree", { target: "7", format: "frames", maxNodes: 5 });
-	assert.deepEqual(framed.content.map(block => block.type), ["text", "image"]);
-	assert.match(textOf(framed), /nodes=20 refs=20 frames=1/);
+	assert.deepEqual(framed.content.map(block => block.type), ["text", "text", "image"]);
+	assert.match(textOf(framed), /nodes=40 refs=40 frames=1/);
+	const { width, height } = pngOf(framed);
+	assert.equal(captionOf(framed), `Caption: 7 "Sample dialog" ${width}x${height} AX tree page 1/1 (covered); supersedes: none`);
 	assert.match(textOf(framed), /Page 1: ≈\d+ tokens .*Claude-style estimate/);
 	assert.match(textOf(framed), /ax_find/);
 	assert.match(textOf(framed), /truncated/);
@@ -94,6 +97,12 @@ test("#24 ax_tree caps cheaper frames and explains how to get the remaining node
 	assert.equal(reply.content.filter(block => block.type === "image").length, 12);
 	assert.match(textOf(reply), /nodes=1900 refs=1872 frames=12/);
 	assert.match(textOf(reply), /showing 12 of 13 pages.*maxNodes.*ax_find within/);
+	for (let page = 1; page <= 12; page++) {
+		const caption = reply.content[page * 2 - 1];
+		assert.equal(caption.type, "text");
+		assert.match(caption.text, new RegExp(`^Caption: 7 \\d+x\\d+ AX tree page ${page}/13; supersedes: none`));
+		assert.equal(reply.content[page * 2].type, "image");
+	}
 });
 
 test("#24 adding rows cannot make an expensive sparse prefix look cheaper by hiding the tail", async () => {
@@ -836,6 +845,45 @@ const pngOf = reply => {
 	return data && decodePng(Buffer.from(data, "base64"));
 };
 
+const captionOf = reply => textOf(reply).split("\n").find(line => line.startsWith("Caption: "));
+
+test("#26 full screenshots and observe increment frame ids per target and supersede only usable full frames", async () => {
+	let covered = false;
+	impl.listWindows = async () => [{ id: 2601, title: "Example\nEditor" }, { id: "2602", title: "Other" }];
+	impl.capture = async target => ({ ...deltaFrame(target), covered });
+	impl.observe = async target => ({ capture: await impl.capture(target), accessibility: { text: "- window" } });
+	const shot = target => start("screenshot", { target });
+	assert.equal(captionOf(await shot("window:2601")), 'Caption: 2601 "Example Editor" 100x80 full; frame: f1; supersedes: none');
+	assert.equal(captionOf(await shot("2602")), 'Caption: 2602 "Other" 100x80 full; frame: f1; supersedes: none');
+	covered = true;
+	assert.equal(captionOf(await shot("2601")), 'Caption: 2601 "Example Editor" 100x80 full (covered); frame: f2; supersedes: none');
+	covered = false;
+	const observed = await start("observe", { target: "2601" });
+	assert.equal(captionOf(observed), 'Caption: 2601 "Example Editor" 100x80 full; frame: f3; supersedes: f1');
+	await start("reset_session");
+	assert.equal(captionOf(await shot("2601")), 'Caption: 2601 "Example Editor" 100x80 full; frame: f4; supersedes: none');
+});
+
+test("#26 zoom, changes and no change captions retain the full frame id", async () => {
+	const target = "2603";
+	const region = { x: 4, y: 6, width: 20, height: 10 };
+	let paint;
+	impl.listWindows = async () => [{ id: target, title: 'Long "title" ' + "😀".repeat(140) }];
+	impl.capture = async id => deltaFrame(id, { paint });
+	impl.captureRegion = async id => ({ ...deltaFrame(id, { width: 30, height: 15 }), region });
+	const shot = options => start("screenshot", { target, ...options });
+	const full = captionOf(await shot());
+	assert(full.length < 200);
+	assert.match(full, /^Caption: 2603 "Long 'title' (?:😀)+…" 100x80 full; frame: f1; supersedes: none$/u);
+	assert.match(captionOf(await shot({ region })), /30x15 zoom 20x10@4,6; base: f1; supersedes: none$/);
+	const unchanged = await shot({ changes: true });
+	assert.equal(pngOf(unchanged), undefined);
+	assert.match(captionOf(unchanged), /100x80 no change; base: f1; supersedes: none$/);
+	paint = rgba => { rgba[(20 * 100 + 33) * 4] = 1; };
+	assert.match(captionOf(await shot({ changes: true })), /100x80 changes 9x9@29,16; base: f1; supersedes: none$/);
+	assert.match(captionOf(await shot()), /100x80 full; frame: f2; supersedes: f1$/);
+});
+
 test("#25 screenshot, zoom, changes, observe and clipboard report delivered image cost", async () => {
 	let paint;
 	impl.capture = async target => deltaFrame(target, { paint });
@@ -852,7 +900,9 @@ test("#25 screenshot, zoom, changes, observe and clipboard report delivered imag
 		/input coordinate frame 100x80[\s\S]*≈1 token \(30×20/);
 	assert.match(await run("observe", { target: "7", detail: "low" }), /≈11 tokens \(100×80/);
 	assert.deepEqual(called("observe").at(-1)[2], { maxWidth: 1024, maxHeight: 576 });
-	assert.match(await run("clipboard_read", { image: true }), /≈11 tokens \(100×80/);
+	const clipboard = await start("clipboard_read", { image: true });
+	assert.match(textOf(clipboard), /≈11 tokens \(100×80/);
+	assert.equal(captionOf(clipboard), "Caption: clipboard 100x80 full image; supersedes: none");
 	await assert.rejects(start("screenshot", { target: "7", detail: "tiny" }), /detail must be/);
 });
 

@@ -34,7 +34,7 @@ try {
 		nodeCount: metadata[1],
 		truncated: metadata[2].includes("truncated"),
 		covered: Boolean(metadata[3]),
-	});
+	}, { target: window.id, title: window.title });
 	const summary = textOf({ content });
 	const images = content.filter(block => block.type === "image");
 	const layout = layoutAxFrames(raw, SETTINGS.image_max_edge || undefined);
