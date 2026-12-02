@@ -18,5 +18,6 @@ The `paotui` MCP server controls the host desktop: windows, screenshots, OS acce
 - `desktop` and `display:*` targets drive the user's real pointer and keyboard; act through window ids instead.
 - After any input, verify with a fresh `ax_tree` or `screenshot { target, changes: true }`. A changes crop uses the last full input frame. Add its x,y offsets to points inside the crop. OS acceptance does not prove the app acted. After a partial-delivery error, inspect before retrying; never blindly repeat.
 - Use `detail: "low"` for a smaller full verification image when the UI is readable at that size. Its pixels become the input frame. Later `changes: true` calls inherit that frame size. The token estimate beside an image is approximate.
+- Keep relevant `Caption:` lines to resume inspection after compaction. `supersedes` identifies an older full frame of the same target whose pixels can be dropped once they are no longer needed. Before acting on a UI whose image was dropped, take a fresh screenshot or read the current accessibility tree.
 - `StaleRef`: re-read the tree; never guess refs. `covered`: the frame or tree may be stale.
 - `UserStopped`: the user pressed Escape. Stop using the computer and report what you did and what remains.

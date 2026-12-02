@@ -51,6 +51,18 @@ On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0
 - **Refusals**: with `takeover: refuse` (fewer interruptions for you), calls that need the foreground fail instead. A takeover refused three times by the foreground lock fails too. Locked sessions, UAC prompts and elevated windows block input.
 - **Waits and resets**: calls run one at a time. The first call waits for the one-time addon download (130–300 MB). A UI Automation call that hangs times out (`ax_timeout_ms`, 30 s), and the new session drops element refs and screenshot frames, so the agent must read them again.
 
+## Screenshot cost
+
+Use text `ax_tree` or `ax_find` when accessibility exposes the information you need. For pixel checks, start with `detail: "low"` and use `changes: true` after an action. An unchanged frame returns text only. The token estimate beside each image describes that image alone. Actual cost depends on the model and what the host keeps in context.
+
+Each image has a short `Caption:` line in a text block. Full screenshot and `observe` IDs increment per target for the life of the server process. A usable replacement points to an earlier full frame in the same native session with `supersedes: f1`. Zoom and changes captions can carry a `base` ID for the full frame they refer to. The host controls compaction and can keep the caption after dropping superseded pixels. Use retained captions to resume inspection. Before acting on a UI whose image was dropped, take a fresh screenshot or read the current accessibility tree.
+
+- **Claude Code**. Use a focused `/compact` or `Compact Instructions` in `CLAUDE.md` to ask for the latest relevant captions and UI state in the summary. [Claude Code context management](https://code.claude.com/docs/en/how-claude-code-works)
+- **Codex CLI**. Ask for a short text checkpoint with relevant target and frame IDs before running `/compact`. [Codex CLI commands](https://learn.chatgpt.com/docs/developer-commands?surface=cli#keep-transcripts-lean-with-compact)
+- **oh-my-pi**. With snapcompact, discarded history is serialized and can be rendered to PNGs as part of the archive. Record important UI details in text before compaction and check your `compaction.methodOrder` if you prefer a text summary. [oh-my-pi compaction](https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md#snapcompact-method)
+- **Hermes Agent**. Use `/compress` with a focus on the latest relevant captions and the UI state needed to resume. [Hermes CLI](https://hermes-agent.nousresearch.com/docs/user-guide/cli)
+- **OpenCode 2**. Keep key UI findings in a text checkpoint before compaction. If the retained recent history is too large, review `compaction.keep.tokens`, which controls its approximate size. [OpenCode compaction](https://opencode.ai/docs/compaction/)
+
 ## How it works
 
 <p align="center">

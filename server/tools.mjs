@@ -102,6 +102,8 @@ const refTargets = new Map();
 // Tie the baselines to their native input frames. A recycled main session has no baselines.
 const screenshotBaselines = new WeakMap();
 const inputFrames = new WeakMap();
+// Captions can outlive a native session in host history, so don't reuse an id after a reset.
+const fullFrameCounts = new Map();
 onMainDropped(() => refTargets.clear());
 const noteRefs = (target, refs) => {
 	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
@@ -485,21 +487,22 @@ function cropOrigin(preferred, visibleStart, visibleSize, sourceSize) {
  * windows such as Electron apps). When nothing covers that window, the frame is
  * rebuilt from display pixels at its bounds, read on the probe session so the
  * main session's display input frames stay as they were. Otherwise the result
- * says why the frame is blank. Input coordinates stay those of the window frame.
+ * marks the result blank-uncertain and explains why. Input coordinates stay
+ * those of the window frame.
  */
 export async function unblank(openProbe, target, frame) {
 	const id = String(target).replace(/^window:/, "");
-	if (!/^\d+$/.test(id) || frame.screenLocked || frame.covered) return { frame };
+	const usable = { frame, usability: "usable" };
+	const uncertain = note => ({ frame, usability: "blank-uncertain", note });
+	if (!/^\d+$/.test(id) || frame.screenLocked || frame.covered) return usable;
 	let img;
 	try {
 		img = decodePng(frame.data);
-	} catch {
-		return { frame, note: "The window image could not be decoded to check for a blank capture." };
-	}
-	if (!img) return { frame, note: "The window image could not be decoded to check for a blank capture." };
-	if (!isUniform(img)) return { frame };
+	} catch {} // A corrupt PNG can throw during decompression.
+	if (!img) return uncertain("The window image could not be decoded to check for a blank capture.");
+	if (!isUniform(img)) return usable;
 	const hint = "blank: window capture returned one flat colour, which GPU-drawn windows (Electron, Chromium) often do";
-	const keep = reason => ({ frame, note: `${hint}. ${reason}` });
+	const keep = reason => uncertain(`${hint}. ${reason}`);
 	try {
 		const probe = await openProbe();
 		const windows = await probe.listWindows();
@@ -571,6 +574,7 @@ export async function unblank(openProbe, target, frame) {
 			return keep("The screen crop is one flat colour at the requested size, so this is the original frame.");
 		return {
 			frame: { ...frame, data: encodePng(out) },
+			usability: "usable",
 			note: `${hint}, so this image uses screen pixels from display ${d.id} at the window's bounds. Anything drawn over the window during the read would show. Input coordinates are still this window's frame.`,
 		};
 	} catch (error) {
@@ -581,10 +585,30 @@ export async function unblank(openProbe, target, frame) {
 	}
 }
 
-function imageContent(frame, label, note) {
+async function captionTitle(ctx, target) {
+	if (isScreen(target)) return;
+	const remaining = ctx.deadline - performance.now();
+	if (remaining <= 0) return;
+	const probe = await getProbe(ctx).catch(() => undefined);
+	const windows = probe && await snapshotWindows(probe, Math.min(remaining, 250));
+	return windows?.find(window => String(window.id) === target)?.title;
+}
+
+function frameCaption(target, title, width, height, view, { id, base, supersedes } = {}) {
+	const cleaned = title?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+	const shortTitle = cleaned?.length > 56 ? cleaned.slice(0, 55).replace(/[\uD800-\uDBFF]$/, "") + "…" : cleaned;
+	return `Caption: ${target}${shortTitle ? ` "${shortTitle.replace(/"/g, "'")}"` : ""} ${width}x${height} ${view}` +
+		`${id ? `; frame: ${id}` : ""}${base ? `; base: ${base}` : ""}; supersedes: ${supersedes ?? "none"}`;
+}
+
+const captionRegion = ({ x, y, width, height }) => `${width}x${height}@${x},${y}`;
+const captionStatus = frame => frame.screenLocked ? " (locked)" : frame.covered ? " (covered)" : "";
+
+function imageContent(frame, label, note, caption) {
 	const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 	const lines = [
 		`${label} ${frame.target} ${frame.width}x${frame.height}${scaled ? ` (scaled from ${frame.sourceWidth}x${frame.sourceHeight})` : ""}; input coordinate frame ${frame.coordinateWidth}x${frame.coordinateHeight}`,
+		caption,
 	];
 	if (frame.region)
 		lines.push(`zoom of region ${JSON.stringify(frame.region)}; keep using the full screenshot's coordinates for input, not zoom pixels`);
@@ -630,12 +654,12 @@ function rememberInputFrame(state, frame, options, window) {
 	return state.frame;
 }
 
-function rememberScreenshot(session, frame, options) {
+function rememberScreenshot(session, frame, options, id) {
 	let entries = screenshotBaselines.get(session);
 	if (!entries) screenshotBaselines.set(session, entries = new Map());
 	entries.delete(frame.target);
 	if (frame.screenLocked || frame.covered) return;
-	entries.set(frame.target, { data: frame.data, geometry: screenshotGeometry(frame), options });
+	entries.set(frame.target, { id, data: frame.data, geometry: screenshotGeometry(frame), options });
 	// Keep recent compressed baselines bounded in long-running sessions.
 	let remainingBytes = 64 * 1024 * 1024;
 	let remainingFrames = 32;
@@ -645,15 +669,32 @@ function rememberScreenshot(session, frame, options) {
 	}
 }
 
+async function fullImageContent(session, ctx, target, state, options, { frame, usability, note }, reason) {
+	const title = await captionTitle(ctx, target);
+	if (ctx.over) return [];
+	const count = (fullFrameCounts.get(target) ?? 0) + 1;
+	fullFrameCounts.set(target, count);
+	const id = `f${count}`;
+	const blank = usability === "blank-uncertain";
+	const status = blank ? " (blank-uncertain)" : captionStatus(frame);
+	const supersedes = status ? undefined : state.lastUsableId;
+	if (!status) state.lastUsableId = id;
+	// Keep tracking the native input geometry, but do not replace the last usable pixels.
+	if (!blank) {
+		state.frame.id = id;
+		rememberScreenshot(session, frame, options, id);
+	}
+	return imageContent(frame, "screenshot", [reason, note].filter(Boolean).join("\n"),
+		frameCaption(target, title, frame.width, frame.height, `full${status}`, { id, supersedes }));
+}
+
 async function fullScreenshot(session, ctx, target, options, reason) {
 	const state = inputFrameState(session, target);
 	state.requestedCaps = options;
 	const capture = await session.capture(target, options);
 	rememberInputFrame(state, capture, options);
-	screenshotBaselines.get(session)?.delete(capture.target);
-	const { frame, note } = await unblank(() => getProbe(ctx), target, capture);
-	rememberScreenshot(session, frame, options);
-	return imageContent(frame, "screenshot", [reason, note].filter(Boolean).join("\n"));
+	const result = await unblank(() => getProbe(ctx), target, capture);
+	return fullImageContent(session, ctx, target, state, options, result, reason);
 }
 
 async function changesScreenshot(session, ctx, args) {
@@ -667,9 +708,11 @@ async function changesScreenshot(session, ctx, args) {
 	// A full capture updates the native input frame of its session. Compare on the
 	// probe, and only refresh the main frame when returning a full image.
 	const probe = await getProbe(ctx);
-	const { frame, note } = await unblank(() => probe, target, await probe.capture(target, options));
+	const { frame, usability, note } = await unblank(() => probe, target, await probe.capture(target, options));
 	if (frame.screenLocked || frame.covered)
 		return full("The comparison frame is locked or covered. Returning a full screenshot.");
+	if (usability === "blank-uncertain")
+		return full("The comparison frame was blank-uncertain. Returning a full screenshot.");
 	if (baseline.geometry !== screenshotGeometry(frame) || baseline.geometry !== state.frame?.geometry)
 		return full("The target size, scale, or display layout changed. Returning a full screenshot.");
 	const delta = screenshotDelta(baseline.data, frame.data, frame.coordinateWidth, frame.coordinateHeight);
@@ -679,8 +722,11 @@ async function changesScreenshot(session, ctx, args) {
 	const summary = delta.rect
 		? `changes ${target} ${JSON.stringify(delta.rect)}; ${input}\nAdd the crop's x,y to points in the image for input.`
 		: `no change for ${target}; ${input}`;
+	const title = await captionTitle(ctx, target);
+	const caption = frameCaption(target, title, frame.width, frame.height,
+		delta.rect ? `changes ${captionRegion(delta.rect)}` : "no change", { base: baseline.id });
 	return [
-		text([summary, note, delta.rect && imageCostLine(delta.rect.width, delta.rect.height)].filter(Boolean).join("\n")),
+		text([summary, caption, note, delta.rect && imageCostLine(delta.rect.width, delta.rect.height)].filter(Boolean).join("\n")),
 		...(delta.data ? [{ type: "image", data: delta.data.toString("base64"), mimeType: "image/png" }] : []),
 	];
 }
@@ -692,7 +738,7 @@ function treeContent(snap) {
 	return text(lines.join("\n"));
 }
 
-export function treeFrames(snap) {
+export function treeFrames(snap, { target = "window", title } = {}) {
 	const plain = treeContent(snap);
 	const layout = layoutAxFrames(snap.text || "(empty tree)", IMAGE_MAX_EDGE);
 	if (!layout) return [text(plain.text + "\nThe configured image max edge is too small for AX frames; returned text.")];
@@ -708,25 +754,29 @@ export function treeFrames(snap) {
 				" pages. Use format: text for the rest, raise maxNodes if truncated, or query a subtree with ax_find within.");
 		if (snap.truncated) lines.push("truncated: raise maxNodes/maxDepth or use ax_find");
 		if (snap.covered) lines.push("covered: the window was fully covered; the tree may be stale");
-		for (const [index, size] of sizes.entries())
-			lines.push("Page " + (index + 1) + ": " + imageCostLine(size.width, size.height));
 		return lines.join("\n");
 	};
+	const pageText = ({ width, height }, index) => [
+		frameCaption(target, title, width, height, `AX tree page ${index + 1}/${pageCount}${snap.covered ? " (covered)" : ""}`),
+		`Page ${index + 1}: ${imageCostLine(width, height)}`,
+	].join("\n");
 	const textTokens = value => Array.from(value).length / 4;
+	const responseTokens = (summary, sizes) => textTokens(summary + "\n" + sizes.map(pageText).join("\n"));
 	const fallback = (frames, plainTokens, shownOnly = false) =>
 		[text(plain.text + "\nFrames would cost ≈" + Math.ceil(frames) + " tokens vs ≈" +
 			Math.ceil(plainTokens) + " as text" + (shownOnly ? " for the shown nodes" : "") + "; returned text.")];
-	const fullFrameTokens = estimateImageTokens(totalPixels) + textTokens(summaryFor(totalRefCount, pageSizes));
+	const fullFrameTokens = estimateImageTokens(totalPixels) + responseTokens(summaryFor(totalRefCount, pageSizes), pageSizes);
 	const fullTextTokens = textTokens(plain.text);
 	if (fullFrameTokens >= fullTextTokens) return fallback(fullFrameTokens, fullTextTokens);
 	const summary = summaryFor(refCount, pages);
 	if (pages.length < pageCount) {
-		const shownFrameTokens = estimateImageTokens(pages.reduce((sum, page) => sum + page.width * page.height, 0)) + textTokens(summary);
+		const shownFrameTokens = estimateImageTokens(pages.reduce((sum, page) => sum + page.width * page.height, 0)) + responseTokens(summary, pages);
 		if (shownFrameTokens >= shownTextChars / 4) return fallback(shownFrameTokens, shownTextChars / 4, true);
 	}
 	return [
 		text(summary),
-		...pages.map(page => ({ type: "image", data: renderAxFrame(page).toString("base64"), mimeType: "image/png" })),
+		...pages.flatMap((page, index) => [text(pageText(page, index)),
+			{ type: "image", data: renderAxFrame(page).toString("base64"), mimeType: "image/png" }]),
 	];
 }
 
@@ -877,7 +927,7 @@ const TOOLS = [
 	tool(
 		"screenshot",
 		"Screenshot",
-		"Capture a window or display as PNG with an estimated image token cost. Use detail: low for cheaper verification. Pointer x,y for input tools are pixels of the latest FULL screenshot of the same target. With region, returns a zoomed detail view. Use changes: true to verify against the last full screenshot of this target. It returns a crop with its position, or no image if unchanged. Zoom and delta crops preserve the full input frame. A missing baseline, changed size or scale, or large change returns a new full screenshot.",
+		"Capture a window or display as PNG with a text caption and estimated image token cost. Full captures have frame ids and identify superseded frames. Use detail: low for cheaper verification. Pointer x,y for input tools are pixels of the latest FULL screenshot of the same target. With region, returns a zoomed detail view. Use changes: true to verify against the last full screenshot of this target. It returns a crop with its position, or no image if unchanged. Zoom and delta crops preserve the full input frame. A missing baseline, changed size or scale, or large change returns a new full screenshot.",
 		obj({ target: TARGET, region: obj({ x: numb("x in the full screenshot frame"), y: numb("y"), width: numb("width"), height: numb("height") }, ["x", "y", "width", "height"]), changes: bool("Compare with the previous full frame. Cannot be combined with region."), ...CAPS_PROPS }, ["target"]),
 		RO,
 		async (a, ctx) => {
@@ -885,8 +935,13 @@ const TOOLS = [
 			const s = await getSession(ctx);
 			if (a.region) {
 				const options = caps(a);
-				inputFrameState(s, a.target).requestedCaps = options;
-				return imageContent(await s.captureRegion(a.target, a.region, options), "zoom");
+				const state = inputFrameState(s, a.target);
+				state.requestedCaps = options;
+				const frame = await s.captureRegion(a.target, a.region, options);
+				const title = await captionTitle(ctx, a.target);
+				const caption = frameCaption(a.target, title, frame.width, frame.height,
+					`zoom ${captionRegion(frame.region ?? a.region)}${captionStatus(frame)}`, { base: state.frame?.id });
+				return imageContent(frame, "zoom", undefined, caption);
 			}
 			if (a.changes) return changesScreenshot(s, ctx, a);
 			return fullScreenshot(s, ctx, a.target, caps(a));
@@ -895,21 +950,24 @@ const TOOLS = [
 	tool(
 		"ax_tree",
 		"Accessibility tree",
-		'OS accessibility tree of a window. Default format is text, one node per line: `- role "label" [ref=eN]: "value"` plus states. With format: "frames", returns up to 12 PNG pages with per-page token estimates, refs first, and non-ASCII shown as \\u{…} escapes. If frames are not cheaper, returns text. Confirm exact refs using ax_find. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
+		'OS accessibility tree of a window. Default format is text, one node per line: `- role "label" [ref=eN]: "value"` plus states. With format: "frames", returns up to 12 PNG pages with per-page captions and token estimates, refs first, and non-ASCII shown as \\u{…} escapes. If frames are not cheaper, returns text. Confirm exact refs using ax_find. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
 		obj({ target: TARGET, ...AX_PROPS, format: { ...str("Tree output: text (default) or PNG frames."), enum: ["text", "frames"] } }, ["target"]),
 		RO,
 		async (a, ctx) => {
 			if (a.format !== undefined && a.format !== "text" && a.format !== "frames")
 				throw new Error('InvalidArguments: format must be "text" or "frames"');
-			const snap = await (await getSession(ctx)).axSnapshot(a.target, axOpts(a));
+			const s = await getSession(ctx);
+			const snap = await s.axSnapshot(a.target, axOpts(a));
 			noteTree(a.target, snap);
-			return a.format === "frames" ? treeFrames(snap) : [treeContent(snap)];
+			if (a.format !== "frames") return [treeContent(snap)];
+			const title = await captionTitle(ctx, a.target);
+			return treeFrames(snap, { target: a.target, title });
 		},
 	),
 	tool(
 		"observe",
 		"Screenshot + accessibility tree",
-		"Screenshot and AX tree of one target in one call. The image includes an estimated token cost. Use detail: low for a smaller screenshot.",
+		"Screenshot and AX tree of one target in one call. The full image includes a caption with its frame id and any superseded frame, plus an estimated token cost. Use detail: low for a smaller screenshot.",
 		obj({ target: TARGET, ...CAPS_PROPS, ...AX_PROPS }, ["target"]),
 		RO,
 		async (a, ctx) => {
@@ -919,11 +977,9 @@ const TOOLS = [
 			state.requestedCaps = options;
 			const o = await s.observe(a.target, options, axOpts(a));
 			rememberInputFrame(state, o.capture, options);
-			screenshotBaselines.get(s)?.delete(o.capture.target);
 			noteTree(a.target, o.accessibility);
-			const { frame, note } = await unblank(() => getProbe(ctx), a.target, o.capture);
-			rememberScreenshot(s, frame, options);
-			return [...imageContent(frame, "screenshot", note), treeContent(o.accessibility)];
+			const result = await unblank(() => getProbe(ctx), a.target, o.capture);
+			return [...await fullImageContent(s, ctx, a.target, state, options, result), treeContent(o.accessibility)];
 		},
 	),
 	tool(
@@ -1002,7 +1058,7 @@ const TOOLS = [
 	tool(
 		"clipboard_read",
 		"Read clipboard",
-		"Read clipboard text; with image: true, the clipboard image as PNG with an estimated token cost.",
+		"Read clipboard text; with image: true, the clipboard image as PNG with a caption and estimated token cost.",
 		obj({ image: bool("Read an image instead of text.") }),
 		RO,
 		async a => {
@@ -1022,7 +1078,8 @@ const TOOLS = [
 					height = Math.max(1, Math.round(height * IMAGE_MAX_EDGE / edge));
 					data = encodePng(cropScale(decoded, { x: 0, y: 0, ...size }, width, height));
 				}
-				return [text(imageCostLine(width, height)), { type: "image", data: data.toString("base64"), mimeType: img.mimeType }];
+				const caption = frameCaption("clipboard", undefined, width, height, "full image");
+				return [text(`${caption}\n${imageCostLine(width, height)}`), { type: "image", data: data.toString("base64"), mimeType: img.mimeType }];
 			}
 			const t = await native.readTextFromClipboard();
 			return [text(t ?? "(no text on clipboard)")];
@@ -1473,7 +1530,7 @@ async function execute(entry, name, rawArgs, call) {
 				: 0;
 	const base = AX_BOUND.has(name) ? AX_MS : CALL_MS;
 	const budget = base + extraMs;
-	const ctx = { name, budget, used: new Set(), over: false };
+	const ctx = { name, budget, deadline: performance.now() + budget, used: new Set(), over: false };
 	const after = entry.def.annotations.readOnlyHint
 		? "It only reads, so nothing was sent."
 		: "Input may have been partly delivered: inspect the target before retrying.";

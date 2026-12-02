@@ -32,6 +32,7 @@ const image = reply => {
 	return { bytes: png.length, ...decodePng(png) };
 };
 const tokens = ({ width, height }) => estimateImageTokens(width * height);
+const caption = reply => textOf(reply).split("\n").find(line => line.startsWith("Caption: "));
 const caps = { maxWidth: 1366, maxHeight: 768 };
 const checkCosts = process.argv.includes("--cost-aware");
 const windows = (wait = 0) => read("list_windows", { title: name, wait });
@@ -134,8 +135,11 @@ try {
 	await input("element_type", { ref: (await field()).ref, text: before });
 	await sleep(500);
 	assert.equal((await field()).value.trimEnd(), before);
-	const baseline = image(await shot(caps));
+	const baselineReply = await shot(caps);
+	const baseline = image(baselineReply);
 	assert(baseline?.width, "Missing baseline PNG");
+	assert(caption(baselineReply)?.includes(name), "Full caption must name the scratch window");
+	assert(caption(baselineReply).endsWith(`${baseline.width}x${baseline.height} full; frame: f1; supersedes: none`));
 	let unchanged;
 	for (let i = 0; i < 8 && !unchanged; i++) {
 		const reply = await shot({ changes: true });
@@ -143,6 +147,9 @@ try {
 		else await sleep(60);
 	}
 	assert(unchanged && !image(unchanged), "A stable frame must say no change without an image");
+	// A transient large change during stabilisation can return a new full frame.
+	const baseId = /no change; base: (f\d+); supersedes: none$/.exec(caption(unchanged))?.[1];
+	assert(baseId, "No-change caption must identify its full frame");
 	console.log("PASS unchanged screenshot has no image");
 
 	// Replace an equal-length word so Notepad's character count and column stay fixed.
@@ -158,6 +165,7 @@ try {
 	assert(match && diff?.width, "Expected a delta crop. " + status);
 	assert(status.includes(imageCostLine(diff.width, diff.height)));
 	const box = JSON.parse(match[1]);
+	assert(caption(reply)?.endsWith(`changes ${box.width}x${box.height}@${box.x},${box.y}; base: ${baseId}; supersedes: none`));
 	assert.deepEqual([Number(match[2]), Number(match[3])], [baseline.width, baseline.height]);
 	assert.deepEqual([diff.width, diff.height], [box.width, box.height]);
 	const area = diff.width * diff.height / (baseline.width * baseline.height);
@@ -173,11 +181,15 @@ try {
 
 	const zoom = await shot({ region: { x: box.x, y: box.y, width: 8, height: 8 } });
 	assert(textOf(zoom).includes("input coordinate frame " + baseline.width + "x" + baseline.height));
+	assert(caption(zoom)?.endsWith(`zoom 8x8@${box.x},${box.y}; base: ${baseId}; supersedes: none`));
 	console.log("PASS delta preserved the full input frame");
 
 	const fullReply = await shot(caps);
 	const full = image(fullReply);
 	assert(full?.width, "Missing full PNG for the post-typing state");
+	const nextId = `f${Number(baseId.slice(1)) + 1}`;
+	assert(caption(fullReply)?.endsWith(`full; frame: ${nextId}; supersedes: ${baseId}`));
+	console.log("PASS live captions identify the target, crops, full frames and supersession");
 	assert(textOf(fullReply).includes(imageCostLine(full.width, full.height)));
 	const size = img => [img.width + "x" + img.height, img.bytes + " bytes", imageCostLine(img.width, img.height)].join(", ");
 	console.log("Full PNG: " + size(full));
