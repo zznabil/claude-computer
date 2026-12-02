@@ -4,6 +4,16 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+### Added
+- `screenshot` takes `changes: true` (#23). It returns only the region that changed since the target's last full frame, with its position in the input frame, or no image when nothing changed. It falls back to a full frame when there is no earlier frame, the window size changed, or most of it changed. In a Notepad check the follow-up image dropped from 844×498 (≈558 tokens) to 89×28 (≈4 tokens).
+- `ax_tree` takes `format: "frames"` (#24). Large trees come back as dense PNG pages, with refs at the start of each line, only when that costs fewer estimated tokens than text for the same nodes; otherwise text is returned with both estimates. Pages wrap at 100 columns, stay at most 1568 px, and are capped at 12, with a note on how to get the rest. An Excel tree of 1,381 nodes costs 42% fewer estimated tokens as frames.
+- `capabilities` reports a tool-schema fingerprint, so agents can tell which build is running.
+
+### Fixed
+- Window screenshots of GPU-drawn windows (Electron, Chromium) no longer come back as one flat colour (#22). When no other window covers the target, `screenshot` and `observe` rebuild the frame from screen pixels at its bounds; otherwise they keep the original and say why. Display input frames are not changed.
+
 ## [0.4.1] - 2026-12-01
 
 ### Changed
