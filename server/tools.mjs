@@ -496,21 +496,13 @@ export async function unblank(openProbe, target, frame) {
 		const d = displays.reduce((best, x) => (overlap(x, w) > (best ? overlap(best, w) : 0) ? x : best), undefined);
 		if (!d) return keep("The window is outside the available displays, so this is the original frame.");
 
-		// Front-to-back snapshots detect persistent covers. An overlay can still appear
-		// only during the screen read, or be absent from the native window list.
-		const visible = intersectRects(w, d);
-		const covers = (list, index) => list.slice(0, index).filter(x => overlap(x, visible) > 0);
-		const above = covers(windows, at);
-		if (above.length)
-			return keep(`Other windows cover part of it (${above.map(describeWindow).join("; ")}), so its screen pixels would show them. Use ax_tree, or ask the user to uncover it.`);
-
 		const shot = await probe.capture(`display:${d.id}`, { maxWidth: d.pixelWidth ?? d.width, maxHeight: d.pixelHeight ?? d.height });
 		if (shot.screenLocked) return keep("The screen is locked, so this is the original frame.");
 		const after = await probe.listWindows();
 		const now = after.findIndex(x => String(x.id) === id);
 		const moved = now < 0 || ["x", "y", "width", "height"].some(key => after[now][key] !== w[key]);
-		if (moved || covers(after, now).length)
-			return keep("The window moved or was covered while its screen pixels were read, so this is the original frame.");
+		if (moved)
+			return keep("The window moved while its screen pixels were read, so this is the original frame.");
 
 		const screen = decodePng(shot.data);
 		if (!screen) return keep("The screen image could not be decoded, so this is the original frame.");
@@ -534,6 +526,20 @@ export async function unblank(openProbe, target, frame) {
 		const sample = intersectRects(rect, onScreen);
 		if (!sample.width || !sample.height)
 			return keep("The captured bounds do not intersect the display, so this is the original frame.");
+		// Check only the pixels that will be copied, excluding any invisible border.
+		// Front-to-back snapshots can still miss an overlay that is unlisted or
+		// appears only during the screen read.
+		const sampledBounds = {
+			x: d.x + sample.x / kx, y: d.y + sample.y / ky,
+			width: sample.width / kx, height: sample.height / ky,
+		};
+		const covers = (list, index) => list.slice(0, index).filter(x => overlap(x, sampledBounds) > 0);
+		const above = covers(windows, at);
+		if (above.length)
+			return keep(`Other windows cover part of it (${above.map(describeWindow).join("; ")}), so its screen pixels would show them. Use ax_tree, or ask the user to uncover it.`);
+		if (covers(after, now).length)
+			return keep("The window was covered while its screen pixels were read, so this is the original frame.");
+
 		const solidNote = "The visible screen pixels are one flat colour, so this may be its real content.";
 		if (isUniform(screen, 2, sample)) return keep(solidNote);
 

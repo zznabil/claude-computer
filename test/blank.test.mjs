@@ -115,6 +115,33 @@ test("unblank: invisible maximized borders do not shift the screen pixels", asyn
 	assert.deepEqual([...img.rgba.subarray(-4)], [0, 255, 0, 255]);
 });
 
+const maximizedAboveTaskbar = { ...win7, x: -8, y: -8, width: 116, height: 56 };
+const maximizedFrame = {
+	...white,
+	width: 100,
+	height: 40,
+	data: encodePng(solid(100, 40, [255, 255, 255])),
+	sourceWidth: 100,
+	sourceHeight: 40,
+};
+const taskbar = { id: "9", app: "Windows Explorer", x: 0, y: 40, width: 100, height: 10 };
+
+test("unblank: a taskbar touching only the maximized border allows substitution", async () => {
+	const r = await unblank(probe([taskbar, maximizedAboveTaskbar]), "7", maximizedFrame);
+	assert.notEqual(r.frame, maximizedFrame);
+	assert.match(r.note, /uses screen pixels/);
+	const img = decodePng(r.frame.data);
+	assert.equal(img.height, 40);
+	assert.deepEqual([...img.rgba.subarray(-4)], [0, 0, 255, 255]);
+});
+
+test("unblank: a taskbar covering one row of maximized content prevents substitution", async () => {
+	const raisedTaskbar = { ...taskbar, y: 39 };
+	const r = await unblank(probe([raisedTaskbar, maximizedAboveTaskbar]), "7", maximizedFrame);
+	assert.equal(r.frame, maximizedFrame);
+	assert.match(r.note, /Windows Explorer/);
+});
+
 test("blank: corrupt compressed PNG data decodes to undefined", () => {
 	const png = encodePng(solid(8, 8, [1, 2, 3]));
 	png.fill(0, 41, 44); // First compressed bytes of IDAT.
