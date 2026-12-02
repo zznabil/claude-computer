@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, sameAxRows, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
 import { scorecardV2 } from "./scorecard-v2.mjs";
+import { excelOwnership } from "./scorecard-excel.mjs";
 
 const win = (id, title = "Calculator") => ({ id, pid: 123, title, app: "Calculator" });
 const reply = windows => ({ text: JSON.stringify(windows) });
@@ -72,6 +73,52 @@ test("a user tab switch before Save cannot submit or clean up the foreign dialog
 	await assert.rejects(actions.save_as(), /owned Save As dialog changed before Save/);
 	assert.deepEqual(events.filter(([name]) => name === "element_press" || name === "stop"), [["element_press", { ref: "e1" }], ["stop", 20]]);
 	assert.deepEqual(events.filter(([name]) => name === "element_set_value").map(([, args]) => args.ref), ["e2"]);
+});
+
+test("a foreign Excel workbook in the scratch PID stops all dialog and instance cleanup", async () => {
+	const operations = [];
+	const scratch = { id: "2", owner: "0", kind: "XLMAIN", title: "scratch", thread: 12 };
+	const dialog = { id: "3", owner: "5", owners: ["5", "2"], kind: "#32770", title: "Format Cells", thread: 12 };
+	const foreign = { ...scratch, id: "4", title: "user workbook" };
+	let windows = [scratch];
+	const excel = excelOwnership({
+		id: scratch.id, title: scratch.title, inspect: async () => ({ windows }), wait: probe => probe(), sleep: async () => {},
+		closeDialog: async id => operations.push(["close", id]), quit: async () => operations.push(["quit"]),
+	});
+	const expected = await excel.expectDialog(/^Format Cells$/);
+	windows = [scratch, dialog];
+	assert.deepEqual(await excel.waitDialog(expected, 10), dialog);
+	windows = [scratch, dialog, foreign];
+	assert.equal(await excel.closeExtras(), false);
+	assert.deepEqual(operations, []);
+	windows = [scratch, dialog];
+	assert.deepEqual(await excel.cleanup(), { status: "left-open", reason: "Unknown Excel window in scratch process (HWND 4, class XLMAIN, owner 0)" });
+	assert.deepEqual(operations, []);
+});
+
+test("Excel closes a tracked modal before its parent on the verified hidden owner", async () => {
+	const root = { id: "2", owner: "0", kind: "XLMAIN", title: "scratch", thread: 12 };
+	const parent = { id: "3", owner: "5", owners: ["5"], kind: "bosa_sdm_XL9", title: "Find and Replace", thread: 12 };
+	const modal = { id: "4", owner: "3", owners: ["3", "5"], kind: "NUIDialog", title: "Microsoft Excel", thread: 12 };
+	const operations = [];
+	let windows = [root];
+	const excel = excelOwnership({
+		id: root.id, title: root.title, inspect: async () => ({ windows, proxy: "5" }), wait: probe => probe(), sleep: async () => {},
+		closeDialog: async (id, allowed) => {
+			assert.deepEqual(allowed.map(w => [w.id, w.proxy]), id === "4" ? [["3", "5"], ["4", "5"]] : [["3", "5"]]);
+			operations.push(id);
+			windows = windows.filter(w => w.id !== id);
+		},
+		quit: async () => operations.push("quit"),
+	});
+	const find = await excel.expectDialog(/^Find and Replace$/);
+	windows.push(parent);
+	assert.deepEqual(await excel.waitDialog(find, 10), parent);
+	const box = await excel.expectDialog(/^Microsoft Excel$/, parent.id);
+	windows.push(modal);
+	assert.deepEqual(await excel.waitDialog(box, 10), modal);
+	assert.deepEqual(await excel.cleanup(), { status: "quit" });
+	assert.deepEqual(operations, ["4", "3", "quit"]);
 });
 
 test("scorecard keeps failures after dispatch in the score and overwrites a premature pass", () => {

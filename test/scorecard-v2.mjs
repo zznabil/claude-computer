@@ -203,7 +203,15 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				if (confirm.node?.role !== "button" || !confirm.node.ref) return discoveryFailure("save_as", combine(discovery.reply, opened, field, set, confirm.reply), "server did not discover the Save button");
 				if (!await sameDialog()) throw new Error("owned Save As dialog changed before Save");
 				const submit = await call("element_press", { ref: confirm.node.ref });
-				const saved = await wait(() => existsSync(dest) && readFileSync(dest, "utf8") === contents, 2500);
+				const saved = await wait(() => {
+					try {
+						return readFileSync(dest, "utf8") === contents;
+					} catch (error) {
+						// The fixture opens the file exclusively until it finishes writing.
+						if (!["ENOENT", "EBUSY"].includes(error.code)) throw error;
+						return false;
+					}
+				}, 2500);
 				check("save_as", { call: combine(discovery.reply, opened, field, set, confirm.reply, submit), effect: !!saved, note: "saved file missing or contents differ" });
 			} finally { stop(scratch.child); }
 		},

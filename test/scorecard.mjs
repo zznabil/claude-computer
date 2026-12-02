@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { pngDimensions } from "../server/blank.mjs";
 import { estimateImageTokens } from "../server/image-cost.mjs";
+import { excelCommand, excelOwnership } from "./scorecard-excel.mjs";
 import { scorecardV2, V2_BUDGETS } from "./scorecard-v2.mjs";
 import { failureAfterObservation, matchesObservedCell, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
@@ -169,21 +170,8 @@ const dir = opt("rescore") ? undefined : mkdtempSync(path.join(os.tmpdir(), "cc-
 const wbName = "scorecard-" + process.pid + ".xlsx";
 const wbPath = dir && path.join(dir, wbName);
 const DRAG_COLS = ["J", "K", "L", "M", "N", "O", "P", "Q", "R", "S"];
-function makeWorkbook() {
-	const seeds = [
-		"$ws.Range('H1').Value2='ExtraBold'; $ws.Range('H2').Value2='Bolder'; $ws.Range('H3').Value2='Bold'",
-		"$ws.Range('B10').Value2='x-1'",
-		DRAG_COLS.map(c => "$ws.Range('" + c + "1').Value2='Jan'").join("; "),
-		"$ws.Range('A12').Validation.Add(3,1,1,'a,b')",
-	].join("; ");
-	ps(
-		"$xl = New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; $wb=$xl.Workbooks.Add(); $ws=$wb.Worksheets.Item(1); " +
-			seeds +
-			"; $wb.SaveAs('" + wbPath.replace(/'/g, "''") + "'); $wb.Close($false); $xl.Quit(); [Runtime.InteropServices.Marshal]::ReleaseComObject($xl) | Out-Null",
-	);
-}
 let panel, panelWin;
-let excelPid;
+let excel, excelCleanup, excelCreated, excelFixtureCommand, retainedTemp;
 let xl; // {id, pid, x, y, width, height}
 
 // ---------- observer helpers ----------
@@ -197,31 +185,31 @@ async function wait(probe, ms = 5200) {
 		await sleep(100);
 	} while (Date.now() < end);
 }
-const excelWindows = async () => (await windows()).filter(w => w.pid === xl.pid);
-async function waitWindow(pred, ms = 4000) {
-	const end = Date.now() + ms;
-	do {
-		const w = (await excelWindows()).find(pred);
-		if (w) return w;
-		await sleep(100);
-	} while (Date.now() < end);
-	return undefined;
-}
 async function cell(name) {
 	return (parse(await ob.call("ax_find", { target: xl.id, title: name, exact: true, limit: 1 })) ?? [])[0];
 }
 async function obFind(target, q) {
 	return parse(await ob.call("ax_find", { target, ...q })) ?? [];
 }
-/** Close every window of the Excel process except the workbook. */
-async function closeExtras() {
-	for (let i = 0; i < 4; i++) {
-		const extra = (await excelWindows()).filter(w => w.id !== xl.id);
-		if (!extra.length) return true;
-		for (const w of extra) await ob.call("press_keys", { target: w.id, keys: "escape" });
-		await sleep(300);
+const closeExtras = () => excel.closeExtras();
+async function openExcelDialog(title, open) {
+	const expected = await excel.expectDialog(title);
+	if (!expected) return {};
+	const call = await open();
+	const dialog = await excel.waitDialog(expected, 3000);
+	return { call, dialog };
+}
+async function fixtureExcelDialog(title, control, ...args) {
+	const expected = await excel.expectDialog(title);
+	if (!expected) return undefined;
+	// Excel can block ExecuteMso until a modal closes, so observe its HWND concurrently.
+	const opening = excelFixtureCommand("OpenDialog", "-Control", control, ...args).catch(error => ({ error }));
+	const dialog = await excel.waitDialog(expected, 5000);
+	if (!dialog) {
+		const result = await Promise.race([opening, sleep(100)]);
+		if (result?.error) console.log(`Excel fixture could not open ${control}. ${result.error.message.slice(0, 180)}`);
 	}
-	return !(await excelWindows()).some(w => w.id !== xl.id);
+	return dialog;
 }
 async function select(name) {
 	const c = await cell(name);
@@ -353,18 +341,15 @@ const actions = {
 	},
 	async press_keys_dialog() {
 		const setup = await closeExtras();
-		const call = setup ? await ut.call("press_keys", { target: xl.id, keys: "ctrl+h" }) : undefined;
-		const dlg = setup ? await waitWindow(w => /Find and Replace/.test(w.title), 3000) : undefined;
-		const count = (await excelWindows()).filter(w => /Find and Replace/.test(w.title)).length;
-		record("press_keys_dialog", 1000, { setup, call, effect: !!dlg && count === 1, note: "dialogs open: " + count + "; " + (call?.text ?? "") });
+		const { call, dialog } = setup ? await openExcelDialog(/^Find and Replace$/, () => ut.call("press_keys", { target: xl.id, keys: "ctrl+h" })) : {};
+		record("press_keys_dialog", 1000, { setup: setup && !!call, call, effect: !!dialog, note: "owned dialog seen: " + !!dialog + "; " + (call?.text ?? "") });
 		await closeExtras();
 	},
 	async element_press_modal() {
 		let setup = await closeExtras();
 		let dlg;
 		if (setup) {
-			await ob.call("press_keys", { target: xl.id, keys: "ctrl+h" });
-			dlg = await waitWindow(w => /Find and Replace/.test(w.title), 3000);
+			dlg = await fixtureExcelDialog(/^Find and Replace$/, "ReplaceDialog");
 			setup = !!dlg;
 		}
 		let btn, discovery;
@@ -388,24 +373,20 @@ const actions = {
 			record("element_press_modal", 3000, { call: discovery, effect: false, note: "server did not discover Replace All" });
 			return closeExtras();
 		}
-		const known = new Set((await excelWindows()).map(w => w.id));
-		let box;
-		const watching = (async () => {
-			box = await waitWindow(w => !known.has(w.id) && /Microsoft Excel/.test(w.title), 70_000);
-		})();
+		const expected = await excel.expectDialog(/^Microsoft Excel$/, dlg.id);
+		if (!expected) throw new Error(excel.reason());
 		const call = await ut.call("element_press", { ref: btn.ref }, 75_000);
-		await Promise.race([watching, sleep(3000)]);
+		const box = await excel.waitDialog(expected, 3000);
 		record("element_press_modal", 3000, { call, effect: !!box, note: "message box seen: " + !!box + "; " + call.text });
 		if (call.timedOut) await restartUt();
 		await closeExtras();
 	},
 	async set_value_format_type() {
-		let setup = (await closeExtras()) && (await select("A1"));
+		let setup = await closeExtras();
 		let fc;
 		let box, discovery;
 		if (setup) {
-			await ob.call("press_keys", { target: xl.id, keys: "ctrl+1" });
-			fc = await waitWindow(w => /Format Cells/.test(w.title), 3000);
+			fc = await fixtureExcelDialog(/^Format Cells$/, "FormatCellsNumberDialog", "-Cell", "A1");
 			const tab = fc && (await obFind(fc.id, { title: "Number", exact: true, limit: 1 }))[0];
 			if (tab) await ob.call("element_press", { ref: tab.ref });
 			await sleep(250);
@@ -425,13 +406,11 @@ const actions = {
 		await closeExtras();
 	},
 	async set_value_dv_source(i) {
-		let setup = (await closeExtras()) && (await select("A12"));
+		let setup = await closeExtras();
 		let dv;
 		let src, discovery;
 		if (setup) {
-			await ob.call("press_keys", { target: xl.id, keys: "alt+d" });
-			await ob.call("press_keys", { target: xl.id, keys: "l" });
-			dv = await waitWindow(w => /Data Validation/.test(w.title), 3000);
+			dv = await fixtureExcelDialog(/^Data Validation$/, "DataValidation", "-Cell", "A12");
 			const query = { role: "textfield", title: "Source:", limit: 1 };
 			setup = !!dv && !!(await obFind(dv.id, query))[0];
 			if (setup) {
@@ -523,6 +502,8 @@ const actions = {
 		let dlg;
 		let why = setup ? "" : "could not close earlier dialogs";
 		if (setup) {
+			const expected = await excel.expectDialog(/^New Formatting Rule$/);
+			if (!expected) throw new Error(excel.reason());
 			// The Home tab shows the Styles group; the ribbon may be on another tab or collapsed.
 			const home = (await obFind(xl.id, { title: "Home", role: "tab", exact: true, limit: 1 }))[0];
 			if (home) await ob.call("element_press", { ref: home.ref });
@@ -532,7 +513,7 @@ const actions = {
 			await sleep(400);
 			const nr = cf && (await obFind(xl.id, { title: "New Rule...", exact: true, limit: 1 }))[0];
 			if (nr) await ob.call("element_press", { ref: nr.ref });
-			dlg = await waitWindow(w => /New Formatting Rule/.test(w.title), 4000);
+			dlg = await excel.waitDialog(expected, 4000);
 			setup = !!dlg;
 			if (!setup) why = !cf ? `no Conditional Formatting menu item (Home tab ${home ? "pressed" : "not found"})` : !nr ? "no New Rule... item" : "no dialog after New Rule...";
 		}
@@ -663,10 +644,10 @@ if (opt("rescore")) {
 
 const BASE_ORDER = [
 	["list_windows", RUNS], ["capabilities", RUNS], ["ax_find_substring", RUNS], ["ax_find_exact", RUNS], ["ax_find_empty", RUNS],
-	["type_text_tab", RUNS], ["press_keys_dialog", RUNS], ["element_press_modal", RUNS], ["set_value_format_type", RUNS],
+	["type_text_tab", RUNS], ["press_keys_dialog", RUNS], ["set_value_format_type", RUNS],
 	["set_value_dv_source", RUNS], ["click_window_frame", RUNS], ["element_click_covered", RUNS], ["drag_background", Math.min(RUNS, 5)],
 	["drag_takeover", Math.min(RUNS, 5)], ["aliases", RUNS], ["ax_find_within", RUNS], ["uia_stall", STALL_RUNS],
-	["type_text_tab_stress", STRESS_TAB],
+	["type_text_tab_stress", STRESS_TAB], ["element_press_modal", RUNS],
 ];
 const V2_ORDER = Object.keys(V2_BUDGETS).map(name => [name,
 	name === "escape_gate" ? Number(ESCAPE) : ["multi_monitor_dpi", "ax_frames", "clipboard", "browser_crowded_close", "appcontainer"].includes(name) ? 1 : RUNS]);
@@ -677,7 +658,7 @@ const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6],
 const addDetail = (name, value) => (rec(name, V2_BUDGETS[name]).detail ??= []).push(value);
 const started = new Date().toISOString();
 const harnessHash = createHash("sha256");
-for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs", "scorecard-metrics.mjs", "scorecard-machine.mjs", "scorecard-form.ps1", "scorecard-clipboard.ps1", "ax-frame-ocr.mjs"])
+for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs", "scorecard-metrics.mjs", "scorecard-machine.mjs", "scorecard-form.ps1", "scorecard-clipboard.ps1", "ax-frame-ocr.mjs", "scorecard-excel.mjs", "scorecard-excel.ps1"])
 	harnessHash.update(readFileSync(path.join(here, "test", file), "utf8").replace(/\r\n/g, "\n")).update("\0");
 const harnessSha256 = harnessHash.digest("hex");
 const activity = {};
@@ -691,11 +672,26 @@ try {
 		isolatedClipboard: argv.includes("--isolated-clipboard") });
 	const useExcel = BASE_ORDER.some(([name, n]) => want(name) && n > 0 && name !== "ax_find_within");
 	if (initialized.result && useExcel) {
-		// A workbook name is not ownership. Only this run's /x process is eligible for cleanup.
-		makeWorkbook();
-		excelPid = Number(ps("(Start-Process '" + EXCEL + "' -ArgumentList '/x','\"" + wbPath + "\"' -PassThru).Id"));
-		xl = await wait(async () => (await windows()).find(w => w.pid === excelPid && w.title.includes(wbName)), 10_000);
-		if (!xl) throw new Error("the owned scorecard workbook window did not appear");
+		excelCreated = { status: "left-open", reason: "Excel startup identity could not be verified" };
+		const created = await excelCommand("Create", ["-Workbook", wbPath, "-ExcelPath", EXCEL]);
+		excelCreated = created;
+		if (created.status !== "created") throw new Error(created.reason);
+		excelCreated = { status: "left-open", reason: "The scorecard workbook HWND could not be verified" };
+		xl = await wait(async () => (await windows()).find(w => w.pid === created.pid && w.title === `${wbName} - Excel`), 10_000);
+		if (!xl) throw new Error(excelCreated.reason);
+		const identity = ["-Workbook", wbPath, "-ExcelPid", String(created.pid), "-Started", created.started, "-Hwnd", xl.id, "-Title", xl.title];
+		const command = async (mode, ...args) => {
+			const result = await excelCommand(mode, [...identity, ...args]);
+			if (result.status === "left-open") throw new Error(result.reason);
+			return result;
+		};
+		const verified = await command("InspectBook");
+		if (verified.proxy) identity.push("-Proxy", verified.proxy);
+		excelFixtureCommand = command;
+		excel = excelOwnership({ id: xl.id, title: xl.title,
+			inspect: checkBook => command(checkBook ? "InspectBook" : "Inspect"),
+			closeDialog: (id, dialogs) => command("CloseDialog", "-Dialog", id, "-Dialogs", Buffer.from(JSON.stringify(dialogs)).toString("base64")),
+			quit: () => command("Quit"), wait, sleep });
 		await sleep(1500);
 	}
 	const foreground = async () => (await windows().catch(() => [])).find(w => w.focused)?.id;
@@ -706,7 +702,9 @@ try {
 			const before = await foreground();
 			measured = startActivity();
 			try {
-				if (initialized.result) await (actions[name] ?? v2.actions[name])(i);
+				if (initialized.result && excel && name in actions && !["ax_find_within", "capabilities"].includes(name) && !await excel.ensure()) {
+					record(name, V2_BUDGETS[name] ?? 0, { setup: false, note: "Excel ownership check stopped the action: " + excel.reason() });
+				} else if (initialized.result) await (actions[name] ?? v2.actions[name])(i);
 				else record(name, V2_BUDGETS[name] ?? 0, { call: { isError: true, timedOut: initialized.timedOut }, effect: false,
 					note: "server under test did not initialize: " + (initialized.error?.message ?? "no initialize result") });
 			} catch (error) {
@@ -729,16 +727,27 @@ try {
 	if (panel) try { execFileSync("taskkill", ["/T", "/F", "/PID", String(panel.pid)], { stdio: "ignore" }); } catch {}
 	ob?.kill();
 	ut?.kill();
-	if (excelPid) try { execFileSync("taskkill", ["/F", "/PID", String(excelPid)], { stdio: "ignore" }); } catch {}
-	await sleep(500);
-	rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+	excelCleanup = excel ? await excel.cleanup() : excelCreated;
+	if (excelCleanup?.status === "left-open") {
+		retainedTemp = dir;
+	console.log(`Excel left open: ${excelCleanup.reason}. Temporary files retained at ${dir}`);
+	} else {
+		await sleep(500);
+		try {
+			rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+		} catch (error) {
+			retainedTemp = dir;
+			console.log(`Temporary files retained at ${dir} (${error.code ?? "removal failed"})`);
+		}
+	}
 }
 const reporting = Object.fromEntries(Object.entries(activity).map(([name, runs]) => [name, summarizeActivity(runs)]));
 const overall = summarizeActivity(Object.entries(activity).filter(([name]) => !UNSCORED[name]).flatMap(([, runs]) => runs));
 if (machine) machine.addonLoadedVersions = [...loadedAddons].sort();
 const out = { label: LABEL, server: serverRoot, commit: opt("build-commit", git("rev-parse", "HEAD")), harnessSha256, started, finished: new Date().toISOString(),
 	runs: RUNS, stallRuns: STALL_RUNS, gpuProxyQualified: !UNSCORED.gpu_blank, issues: Object.fromEntries(Object.keys(results).map(name => [name, ISSUES[name]])),
-	machine, reporting, overall, ...(failure ? { failure } : {}), ...score() };
+	machine, reporting, overall, ...(excelCleanup ? { excelCleanup } : {}), ...(retainedTemp ? { retainedTemp } : {}),
+	...(failure ? { failure } : {}), ...score() };
 mkdirSync(path.dirname(OUT), { recursive: true });
 writeFileSync(OUT, JSON.stringify(out, null, 1) + "\n");
 console.log(`portable score ${out.score} (raw ${out.rawScore.toFixed(6)}); scored coverage ${out.coverage.scored}/${out.coverage.planned}, ${out.coverage.setupSkips} setup skips, ${out.coverage.postActionFailures} post-action failures`);

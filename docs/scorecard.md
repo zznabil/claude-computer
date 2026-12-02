@@ -5,7 +5,7 @@ The scorecard's headline is a portable score from 0 to 100 for correctness and r
 ## How it measures
 
 - **Two servers.** The server under test performs the measured actions. A separate observer server sets up and checks state. The harness also reopens output files, reads local browser targets and compares decoded pixels where needed.
-- **Own apps only.** The suite uses an Excel `/x` process and disposable WinForms and Chromium windows. Save As uses a Windows common dialog whose PID and owner HWND match the launched WinForms fixture. The fixture writes only the unique planned file in its temporary directory. The scorecard never launches Notepad. The shared-desktop Calculator probe records an ownership skip without launching, focusing, pressing or closing Calculator.
+- **Own apps only.** The suite uses an Excel `/x` process and disposable WinForms and Chromium windows. Excel cleanup tracks the scratch workbook HWND and the dialogs opened by the run. An unknown workbook or window stops cleanup. Excel quits through COM only after verifying the sole workbook by full path and saving scratch changes to temp when needed. A skipped cleanup leaves Excel and the temporary files in place. Save As uses a Windows common dialog whose PID and owner HWND match the launched WinForms fixture. The fixture writes only the unique planned file in its temporary directory. The scorecard never launches Notepad. The shared-desktop Calculator probe records an ownership skip without launching, focusing, pressing or closing Calculator.
 - **Local analysis.** Screenshots and AX frame decoding stay in the harness. No images go to a model.
 - **Runs.** Most actions run five times (`--runs`). `uia_stall` runs twice (`--stall-runs`). The observer probes listing for one second, then closes the owned dialog so the tree read can unwind. The clipboard, AX, display and Calculator coverage checks run once.
 
@@ -67,7 +67,7 @@ Foreground changes compare the visible foreground window at task start and end. 
 ## Run it
 
 1. Unlock the screen; the suite needs a foreground window for takeover.
-2. Close nothing; the suite opens and closes its own Excel.
+2. Close nothing. The suite leaves Excel running if it cannot verify that the instance contains only the scratch workbook.
 3. Run `node test/scorecard.mjs` from the repo root. It writes `test/scorecard-results/<short sha>.json`.
 4. To score another build, extract it and pass its root: `git archive 2615f5a | tar -x -C %TEMP%/cc-score-v032`, then `node test/scorecard.mjs --server %TEMP%/cc-score-v032 --label 2615f5a`. The addon loads from the shared data folder, so no install is needed.
 5. `--only a,b` runs some actions; a partial run MUST NOT be compared with a full one.
@@ -77,7 +77,22 @@ Foreground changes compare the visible foreground window at task start and end. 
 ## Calibration
 
 - **Broken build:** a copy of the server with one deliberate regression should score below both unchanged runs in the portable metric. Version 2 calibrates with `changes: true` returning a fresh full image. For local speed, compare only matched success-latency coverage. A failed action contributes no latency sample. Earlier rounds removed the #6 Tab fix.
-- **Noise gate:** use a provisional band of ±0.5 points for both portable and same-machine local comparisons. Keep the full-precision scores and benchmark SHA-256 for two unchanged-harness runs. Scores near 100 compress the observed spread, so two near-ceiling runs alone cannot justify tightening the gate.
+- **Noise gate:** use provisional bands of ±0.5 portable points and ±0.75 same-machine local-speed points. Repeat the noise-bound measurements across sessions before treating either band as established. Keep the full-precision scores and benchmark SHA-256 for two unchanged-harness runs. Scores near 100 compress the observed spread, so two near-ceiling runs alone cannot justify tightening the gate.
+
+## Round 4 Excel ownership (2026-12-02)
+
+Excel cleanup checks the scratch workbook HWND and closes only dialogs tracked from the action that opened them. For dialogs routed through Excel's hidden owner window, cleanup also checks that the same owner was present when the sole scratch workbook was verified. Any unknown Excel window blocks cleanup. The unnamed ribbon tool window on the scratch workbook's thread receives no input and does not block cleanup. The fixture opens Replace, Format Cells and Data Validation through the verified workbook's Excel COM instance. The Ctrl+H action still exercises the server under test. If COM cannot verify the workbook or finds another workbook, Excel and the scratch files stay in place.
+
+The same-PID regression added a foreign workbook while the scratch dialog was tracked and observed no cleanup call. A second regression checks that the nested result dialog closes before its parent. A separate live probe opened and closed an owned Excel Find dialog. The focused scorecard measured 9 of 9 attempts and quit the sole scratch workbook through COM.
+
+Both full runs used `--runs 2 --stall-runs 1`. The benchmark SHA-256 was `2d44c748e2bc56b05426963faa7ae9dd68baf2ff5bb92e996041224a3dde7f8f` for the guard rerun and `27ab55be78b8f7083a3283824d6b18288313e79402669c772fad05843378f712` for the final run. The final run retries the Save As observer's transient file-sharing error.
+
+| Run | Portable, raw | Local speed, raw | Legacy, raw | Scored coverage | Local latency coverage |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Excel guard rerun | 93.58288770053477 | 98.63541876215382 | 93.27759711133278 | 43/44 | 18/21 |
+| Final, Save As read retry | 96.63865546218487 | 99.10123870727392 | 96.59258028556758 | 42/44 | 18/20 |
+
+Excel quit through COM in both runs. The guard no longer skips later Excel actions after seeing the scratch window's ribbon tool. Both Ctrl+H attempts in each run were scored failures because Windows refused activation before sending input. Save As passed both attempts in the final run. The final run skipped shared clipboard and the UIA stall setup, where the observer could not find the New Rule menu item. The earlier full run and a focused recheck on the final harness both verified recovery of the seeded Bold cell.
 
 ## Round 3 ownership and calibration (2026-12-02)
 
@@ -91,7 +106,7 @@ The calibration uses the full action set with `--runs 2 --stall-runs 1` and benc
 | Unchanged B | 100 | 99.99001996007983 | 99.99863908546543 | 43/44 | 20/21 |
 | Broken delta | 96.79144385026738 | 99.70489750901702 | 97.23449808639539 | 43/44 | 19/21 |
 
-Portable spread was zero. Local speed spread was 0.541621 points, exceeding the provisional ±0.5 gate. The empty AX search p95 changed from 5,620 to 5,010 ms against a 5,000 ms budget. Near-ceiling scores limit what these two runs establish. The broken build returned a full image for delta requests and failed both delta attempts. Its local-speed average covers one fewer action than the unchanged runs.
+Portable spread was zero. Local speed spread was 0.541621 points, exceeding the then-provisional ±0.5 gate. The local-speed tolerance is now provisionally ±0.75 points. The empty AX search p95 changed from 5,620 to 5,010 ms against a 5,000 ms budget. Near-ceiling scores limit what these two runs establish. The broken build returned a full image for delta requests and failed both delta attempts. Its local-speed average covers one fewer action than the unchanged runs.
 
 Save As passed both attempts in each run. The stall probe recovered the seeded Bold cell in all three runs. In both unchanged runs, the AX diagnostic matched all 150 observer rows in text and frames and resolved all eight sampled refs. The crowded tab Close diagnostic still failed. Shared clipboard and single-display DPI were skipped, and the human Escape gate was not run.
 
@@ -106,7 +121,7 @@ All runs used the full action set with `--runs 2 --stall-runs 1`. The benchmark 
 | Unchanged C | 100 | 94.73523109886746 | 99.89679402722881 | 45/46 | 21/22 |
 | Broken delta | 96.93094629156012 | 90.49586776859505 | 97.33201581027669 | 45/46 | 20/22 |
 
-B and C had identical harness and machine metadata. They differed by zero portable points and 0.334078 local-speed points. The ±0.5 gate stays provisional. Windows refused two drag takeovers and two raises in A, so the full set of unchanged runs exceeded that band. Treat foreground-lock failures as measured outcomes, and report them when judging a comparison.
+B and C had identical harness and machine metadata. They differed by zero portable points and 0.334078 local-speed points. That round used a provisional ±0.5 gate. Windows refused two drag takeovers and two raises in A, so the full set of unchanged runs exceeded that band. Treat foreground-lock failures as measured outcomes, and report them when judging a comparison.
 
 Unchanged run B recorded 33 first-pass completions, eight recoveries, four safe refusals, zero failures, and one clipboard setup skip. It averaged 2.11 MCP calls, 0.222 images, 97,477 pixels, and 309 estimated tokens per verified completion. It had zero scripted retries and harness restarts. Internal retry and restart counts were unavailable.
 
