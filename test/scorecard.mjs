@@ -781,7 +781,7 @@ try {
 		const args = excelBirth ? ["-ExcelPid", String(excelBirth.pid), "-Started", excelBirth.started] : [];
 		const baseline = new Set((beforeProcesses ?? []).map(processKey));
 		let after, residual, job;
-		await wait(async () => {
+		const observeExit = async () => {
 			after = await census(args);
 			job = await processInventory?.snapshot();
 			const known = new Map(after.map(candidate => [candidate.pid, candidate]));
@@ -791,7 +791,13 @@ try {
 			after = [...known.values()];
 			residual = after.filter(candidate => !baseline.has(processKey(candidate)));
 			return residual.length === 0 && job?.active === 1 && job.total === job.admissions.length;
-		}, 3500);
+		};
+		const exitWaitStarted = performance.now();
+		const exited = await wait(observeExit, 3500);
+		if (!exited && job?.live.some(child => /^splwow64$/i.test(child.name))) {
+			const remaining = 8000 - (performance.now() - exitWaitStarted);
+			if (remaining > 0) await wait(observeExit, remaining);
+		}
 		const observed = new Set(job?.admissions);
 		const unobserved = [...new Set([...ownedPids, ...(v2?.ownedPids ?? [])])].filter(pid => !observed.has(pid));
 		const complete = job?.rootPresent === true && job.total === job.admissions.length && unobserved.length === 0;

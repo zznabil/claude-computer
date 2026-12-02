@@ -83,9 +83,14 @@ Foreground changes compare the visible foreground window at task start and end. 
 
 ## Accepted risk (user decision, 2026-12-02)
 
-The round 7 termination policy remains in effect. It closes the retained scratch workbook and allows termination only with zero open workbooks, zero Protected View windows, and a matching PID and start time. A workbook can arrive after the zero count and before termination. The count is an Excel COM call and termination is a separate Windows operation, so the harness has no atomic check-and-terminate operation.
+The harness closes the retained scratch workbook and permits `TerminateProcess` only after reading zero Protected View windows and zero open workbooks and confirming the pinned process's PID and start time. Each count has its own observation window:
 
-The user accepted the millisecond gap. Under the /x isolation assumption for this fixture, shell and DDE opens route elsewhere. The unlikely overlap requires someone to open a workbook directly in the scorecard's own Excel window during that gap. The regression documents that such a workbook is unprotected. A future isolated-session mode could separate the scorecard desktop from the user's workbook activity.
+- A workbook opened after the workbook count is read can be lost when the process is terminated.
+- The Protected View count is read first. A Protected View window opened between the two reads can be terminated even if the later workbook count is zero. The Protected View observation becomes stale from its own read until termination.
+
+The reads are separate Excel COM calls and termination is a separate Windows operation. The harness has no atomic check-and-terminate operation. The routing assumption is that the `/x` instance receives no shell or DDE opens. A user opening a workbook in its window or a client explicitly targeting that instance through window-bound COM can still add one.
+
+The user accepted this class of race on 2026-12-02 (option B). An isolated-session mode would remove it.
 
 ## Round 8 helper output and process inventory
 
@@ -99,6 +104,8 @@ A successful Excel opener emits one JSON response even if the Office methods ret
 The full run terminated the verified Excel instance. The job inventory captured all 590 child admissions, but PID 31428 was still active at the cleanup deadline. It was the Windows print helper `splwow64`. A subsequent PID and start-time check confirmed that it had exited. The focused run verified all child exits and reported no matching residuals observed. Both inventory monitors exited.
 
 The quiet gate did not qualify. Orca held foreground for the Ctrl+H refusals. A late Format Cells dialog stopped the subsequent Excel actions and was reconciled during cleanup. The first Format Cells helper returned valid JSON. Both browser close attempts used takeover and passed.
+
+A single late Excel dialog can leave roughly 15 subsequent attempts unscored. The harness stops Excel actions until cleanup can reconcile the dialog, so one setup delay can sharply reduce coverage. This remains a coverage fragility for future work.
 
 ## Round 7 verified empty Excel teardown
 
