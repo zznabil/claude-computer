@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyAxLookup, failureAfterObservation, ownNewWindow, seededTitle, windowListing } from "./scorecard-checks.mjs";
-import { recordActivity, scoreMetrics, startActivity, summarizeActivity } from "./scorecard-metrics.mjs";
+import { classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, sameAxRows, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
+import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
+import { scorecardV2 } from "./scorecard-v2.mjs";
 
 const win = (id, title = "Calculator") => ({ id, pid: 123, title, app: "Calculator" });
 const reply = windows => ({ text: JSON.stringify(windows) });
@@ -14,14 +15,63 @@ test("scorecard distinguishes a failed or truncated listing from an empty listin
 	assert.deepEqual(windowListing(reply([]), 500), []);
 });
 
-test("scorecard never binds a borrowed or ambiguous scratch HWND", () => {
-	const desktop = win("1", "Existing desktop app");
-	const scratch = win("2");
-	const calculator = w => w.title === "Calculator";
-	assert.equal(ownNewWindow([], [scratch], calculator), undefined);
-	assert.equal(ownNewWindow([desktop, scratch], [scratch], calculator), undefined);
-	assert.throws(() => ownNewWindow([desktop], [scratch, win("3")], calculator), /ambiguous/);
-	assert.equal(ownNewWindow([desktop], [desktop, scratch], calculator), scratch);
+function fixtureCase(foreign = "") {
+	const events = [];
+	const records = [];
+	let title, opened, switched;
+	const calc = { id: "1", pid: 91, title: "Calculator", app: "Application Frame Host" };
+	const client = async (name, args) => {
+		events.push([name, args]);
+		if (name === "element_press" && args.ref === "e1") opened = true;
+		let nodes = [];
+		if (name === "ax_find" && args.target === "2") nodes = [{ ref: "e1", role: "button" }];
+		if (name === "ax_find" && args.target === "3" && args.title === "File name:") nodes = [{ ref: "e2", role: "textfield" }];
+		if (name === "ax_find" && args.target === "3" && args.title === "Save") {
+			switched = true;
+			nodes = [{ ref: "e3", role: "button" }];
+		}
+		return { text: JSON.stringify(nodes), ms: 1 };
+	};
+	const { actions } = scorecardV2({ ob: { call: client }, call: client, parse: result => JSON.parse(result.text), dir: "scratch",
+		wait: probe => probe(), record: (...row) => records.push(row), detail() {}, rootOwner: () => "2",
+		spawnProcess: (exe, args) => {
+			title = args[args.indexOf("-Title") + 1];
+			events.push(["launch", exe]);
+			return { pid: 20, exitCode: null, signalCode: null, on() {} };
+		},
+		stopProcess: pid => events.push(["stop", pid]),
+		windows: async () => {
+			events.push(["list"]);
+			if (!title) return [calc, { ...calc, id: "8", pid: 92 }]; // concurrent broker activation
+			if (foreign === "basename") return [{ id: "2", pid: 91, title, app: "Notepad", path: `C:/user/${title}.txt` }];
+			const form = { id: "2", pid: 20, title, app: "PowerShell" };
+			const dialog = { id: "3", pid: switched ? 91 : 20, title: `${title} Save As`, app: switched ? "Notepad" : "PowerShell" };
+			return opened ? [form, dialog] : [form];
+		},
+	});
+	return { actions, events, records };
+}
+
+test("concurrent Calculator activation never launches, presses or closes a user window", async () => {
+	const { actions, events, records } = fixtureCase();
+	await actions.appcontainer();
+	assert.deepEqual(events, []);
+	assert.equal(records[0][2].setup, false);
+	assert.match(records[0][2].note, /ownership unprovable/);
+});
+
+test("matching-basename user tab cannot arm Save As or cleanup", async () => {
+	const { actions, events, records } = fixtureCase("basename");
+	await actions.save_as();
+	assert.equal(records[0][2].setup, false);
+	assert.deepEqual(events, [["launch", "powershell.exe"], ["list"], ["stop", 20]]);
+});
+
+test("a user tab switch before Save cannot submit or clean up the foreign dialog", async () => {
+	const { actions, events } = fixtureCase("switch");
+	await assert.rejects(actions.save_as(), /owned Save As dialog changed before Save/);
+	assert.deepEqual(events.filter(([name]) => name === "element_press" || name === "stop"), [["element_press", { ref: "e1" }], ["stop", 20]]);
+	assert.deepEqual(events.filter(([name]) => name === "element_set_value").map(([, args]) => args.ref), ["e2"]);
 });
 
 test("scorecard keeps failures after dispatch in the score and overwrites a premature pass", () => {
@@ -48,9 +98,30 @@ test("portable scoring ignores latency and fast failed actions earn only legacy 
 	const scoped = row => scoreMetrics([["action", row]]);
 	assert.equal(scoped(pass).portable.raw, scoped(slowPass).portable.raw);
 	assert.equal(scoped(fastFailure).legacy.parts.speed, 15);
-	assert.equal(scoped(fastFailure).localSpeed.score, 0);
+	assert.equal(scoped(fastFailure).localSpeed.score, null);
 	assert.equal(scoped(fastFailure).localSpeed.measuredActions, 0);
+	assert.equal(scoreMetrics([["pass", pass], ["fail", fastFailure]]).localSpeed.score, 100);
 	assert.equal(scoreMetrics([["stale_refs", slowPass]]).localSpeed.score, null);
+});
+
+test("successful internal foreground retries mark verified effects as recovered", () => {
+	const reportedForegroundRetries = successfulForegroundRetries("sent\nWindows refused to bring the window forward 2 times; the retry worked\nVerify the effect");
+	assert.equal(reportedForegroundRetries, 2);
+	assert.equal(recordActivity({ ...startActivity(), reportedForegroundRetries }, { ok: true }).outcome, "recovered");
+});
+
+test("recovery and diagnostic gates require observer cell, text rows and early key-up", () => {
+	const cell = { role: "cell", title: "H3", value: "Bold" };
+	assert.equal(matchesObservedCell([], cell), false);
+	assert.equal(matchesObservedCell([{ ...cell, title: "H2" }], cell), false);
+	assert.equal(matchesObservedCell([{ ...cell, ref: "e8" }], cell), true);
+	const row = '- checkbox "Calibration row 1 with label" [ref=e1]';
+	const expected = seededAxRows([row]);
+	assert.equal(sameAxRows(expected, seededAxRows([row.replace("e1", "e8")])), true);
+	assert.equal(sameAxRows(expected, seededAxRows([row.replace("label", "wrong")])), false);
+	assert.equal(earlyKeyRelease("down 700\nup 1200", 5000), true);
+	assert.equal(earlyKeyRelease("down 700\nup 5700", 5000), false);
+	assert.equal(earlyKeyRelease("down 700", 5000), false);
 });
 
 test("completion cost includes failed attempts, keeps safe refusals separate, and is null with zero completions", () => {

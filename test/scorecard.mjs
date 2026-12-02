@@ -15,12 +15,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 import { pngDimensions } from "../server/blank.mjs";
 import { estimateImageTokens } from "../server/image-cost.mjs";
 import { scorecardV2, V2_BUDGETS } from "./scorecard-v2.mjs";
-import { failureAfterObservation, windowListing } from "./scorecard-checks.mjs";
-import { recordActivity, scoreMetrics, startActivity, summarizeActivity } from "./scorecard-metrics.mjs";
-import { machineMetadata } from "./scorecard-machine.mjs";
+import { failureAfterObservation, matchesObservedCell, windowListing } from "./scorecard-checks.mjs";
+import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
+import { loadedAddonVersion, machineMetadata } from "./scorecard-machine.mjs";
 
 if (process.platform !== "win32" && !process.argv.includes("--rescore")) {
 	console.log("skipped: the scorecard drives Excel on Windows");
@@ -57,8 +58,13 @@ const isTopmost = hwnd =>
 
 // ---------- MCP client ----------
 let measured;
+const loadedAddons = new Set();
 function startServer(root, track = false) {
-	const child = spawn(process.execPath, [path.join(root, "server", "index.mjs")], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+	const child = spawn(process.execPath, [path.join(root, "server", "index.mjs")], { stdio: ["pipe", "pipe", track ? "pipe" : "ignore"], windowsHide: true });
+	if (track) createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", line => {
+		const version = loadedAddonVersion(line);
+		if (version) loadedAddons.add(version);
+	});
 	let buf = "";
 	let next = 1;
 	let disconnected;
@@ -129,6 +135,7 @@ function startServer(root, track = false) {
 				measured.pixels += pixels;
 				measured.requestedTakeovers += Number(args.takeover === true);
 				measured.fallbackTakeoverReplies += Number(/ran in takeover because/.test(text));
+				if (!r.isError) measured.reportedForegroundRetries += successfulForegroundRetries(text);
 			}
 			return { ms: elapsed, isError: !!r.isError, text, content, tokens, timedOut: !!msg.timedOut };
 		},
@@ -230,6 +237,7 @@ async function select(name) {
  * tell a broken build from a fixed one.
  */
 const UNSCORED = {
+	appcontainer: "ownership unprovable on the shared desktop",
 	browser_crowded_close: "crowded tab-strip probe has no pre-fix calibration",
 	ax_frames: "AX image cost and decoder ref recall are report only",
 	multi_monitor_dpi: "requires multiple displays and is report only",
@@ -510,6 +518,8 @@ const actions = {
 	},
 	async uia_stall() {
 		let setup = await closeExtras();
+		const truth = setup && await cell("H3");
+		if (setup && truth?.value !== "Bold") return record("uia_stall", 40_000, { setup: false, note: "observer could not read seeded H3 before the stall" });
 		let dlg;
 		let why = setup ? "" : "could not close earlier dialogs";
 		if (setup) {
@@ -546,10 +556,11 @@ const actions = {
 		}
 		const recoverMs = Date.now() - t0;
 		const blocked = during.ms > 1000 || !parse(during)?.some(w => w.id === xl.id);
-		const call = { ms: tree.ms + recoverMs, isError: blocked || !!after?.isError, timedOut: tree.timedOut || during.timedOut, text: "ax_tree " + tree.ms + " ms; list_windows during " + during.ms + " ms; recovered in " + recoverMs + " ms" };
-		record("uia_stall", 40_000, { call, effect: !blocked && !after?.isError, note: call.text });
+		const recovered = !!after && !after.isError && matchesObservedCell(parse(after), truth);
+		const call = { ms: tree.ms + recoverMs, isError: blocked || !!after?.isError, timedOut: tree.timedOut || during.timedOut, text: "ax_tree " + tree.ms + " ms; list_windows during " + during.ms + " ms; recovery probe " + recoverMs + " ms" };
+		record("uia_stall", 40_000, { call, effect: !blocked && recovered, note: !recovered ? "recovery probe did not return the seeded Bold cell" : call.text });
 		results.uia_stall.detail ??= [];
-		results.uia_stall.detail.push({ axTreeMs: tree.ms, listWindowsDuringMs: during.ms, recoverMs });
+		results.uia_stall.detail.push({ axTreeMs: tree.ms, listWindowsDuringMs: during.ms, recoverMs, matchedObserverCell: recovered });
 		if (tree.timedOut || during.timedOut) await restartUt();
 	},
 };
@@ -641,7 +652,8 @@ function score() {
 // --rescore <file>: recompute the score of a saved result with the current rules, then exit.
 if (opt("rescore")) {
 	const saved = JSON.parse(readFileSync(opt("rescore"), "utf8"));
-	const scored = Object.entries(saved.per).filter(([name, a]) => a.n > 0 && (name === "gpu_blank" ? saved.gpuProxyQualified === true : !UNSCORED[name])).map(([, a]) => a);
+	const scored = Object.entries(saved.per).filter(([name, a]) => a.n > 0 && (name === "gpu_blank" ? saved.gpuProxyQualified === true
+		: name === "appcontainer" ? !saved.reportOnly?.appcontainer : !UNSCORED[name])).map(([, a]) => a);
 	const mean = k => scored.reduce((s, a) => s + a[k], 0) / Math.max(1, scored.length);
 	const total = 60 * mean("correctness") + 25 * mean("reliability") + 15 * mean("speed");
 	console.log(JSON.stringify({ file: opt("rescore"), metric: "legacy 60/25/15 composite", saved: saved.scores?.legacy?.score ?? saved.score, rescored: Math.round(total * 10) / 10,
@@ -657,7 +669,7 @@ const BASE_ORDER = [
 	["type_text_tab_stress", STRESS_TAB],
 ];
 const V2_ORDER = Object.keys(V2_BUDGETS).map(name => [name,
-	name === "escape_gate" ? Number(ESCAPE) : ["multi_monitor_dpi", "ax_frames", "clipboard", "browser_crowded_close"].includes(name) ? 1 : RUNS]);
+	name === "escape_gate" ? Number(ESCAPE) : ["multi_monitor_dpi", "ax_frames", "clipboard", "browser_crowded_close", "appcontainer"].includes(name) ? 1 : RUNS]);
 const ORDER = [...BASE_ORDER, ...V2_ORDER];
 const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6], press_keys_dialog: [2],
 	element_press_modal: [4], set_value_format_type: [5], set_value_dv_source: [5], click_window_frame: [11],
@@ -723,6 +735,7 @@ try {
 }
 const reporting = Object.fromEntries(Object.entries(activity).map(([name, runs]) => [name, summarizeActivity(runs)]));
 const overall = summarizeActivity(Object.entries(activity).filter(([name]) => !UNSCORED[name]).flatMap(([, runs]) => runs));
+if (machine) machine.addonLoadedVersions = [...loadedAddons].sort();
 const out = { label: LABEL, server: serverRoot, commit: opt("build-commit", git("rev-parse", "HEAD")), harnessSha256, started, finished: new Date().toISOString(),
 	runs: RUNS, stallRuns: STALL_RUNS, gpuProxyQualified: !UNSCORED.gpu_blank, issues: Object.fromEntries(Object.keys(results).map(name => [name, ISSUES[name]])),
 	machine, reporting, overall, ...(failure ? { failure } : {}), ...score() };

@@ -13,9 +13,17 @@ export function chromiumPath() {
 
 const quote = file => `'${file.replace(/'/g, "''")}'`;
 
+export function loadedAddonVersion(line) {
+	const loaded = /^\[paotui\] loaded (.+\.node)$/.exec(line)?.[1];
+	if (!loaded) return null;
+	try {
+		const manifest = JSON.parse(readFileSync(path.join(path.dirname(loaded), "package.json"), "utf8"));
+		return manifest.name === `@oh-my-pi/pi-natives-${process.platform}-${process.arch}` && typeof manifest.version === "string" ? manifest.version : null;
+	} catch { return null; }
+}
+
 export function machineMetadata({ excel, displays, serverRoot, harnessSha256 }) {
 	const monitors = Array.isArray(displays) ? displays : null;
-	const notepad = path.join(process.env.SystemRoot ?? "C:/Windows", "System32", "notepad.exe");
 	const browser = chromiumPath();
 	const command = [
 		"Add-Type -AssemblyName System.Windows.Forms",
@@ -25,7 +33,7 @@ export function machineMetadata({ excel, displays, serverRoot, harnessSha256 }) 
 		"$version = Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' -ErrorAction SilentlyContinue",
 		"$scheme = (& powercfg.exe /getactivescheme | Out-String).Trim()",
 		"$build = if ($version.CurrentBuild) { $version.CurrentBuild + '.' + $version.UBR }",
-		`$apps = @{ excel=(Version ${quote(excel)}); chromium=(Version ${browser ? quote(browser) : "$null"}); notepad=(Version ${quote(notepad)}); notepadPackage=(PackageVersion Microsoft.WindowsNotepad); calculator=(PackageVersion Microsoft.WindowsCalculator); winForms=[Environment]::Version.ToString() }`,
+		`$apps = @{ excel=(Version ${quote(excel)}); chromium=(Version ${browser ? quote(browser) : "$null"}); calculator=(PackageVersion Microsoft.WindowsCalculator); winForms=[Environment]::Version.ToString() }`,
 		"[pscustomobject]@{cpu=$processors; powerSource=[Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString(); powerPlan=$scheme; osBuild=$build; apps=$apps} | ConvertTo-Json -Depth 5 -Compress",
 	].join("\n");
 	let details = {}, queryError;
@@ -47,7 +55,7 @@ export function machineMetadata({ excel, displays, serverRoot, harnessSha256 }) 
 		apps: details.apps ?? null,
 		chromium: browser ? path.basename(browser) : null,
 		serverVersion: manifest?.version ?? null,
-		addonVersion: manifest?.optionalDependencies?.[`@oh-my-pi/pi-natives-${process.platform}-${process.arch}`] ?? null,
+		addonRequestedVersion: manifest?.optionalDependencies?.[`@oh-my-pi/pi-natives-${process.platform}-${process.arch}`] ?? null,
 		harnessSha256,
 		...(queryError ? { queryError } : {}),
 	};

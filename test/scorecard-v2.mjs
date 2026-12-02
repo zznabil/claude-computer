@@ -1,11 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { cropScale, decodePng, isUniform } from "../server/blank.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
-import { classifyAxLookup, ownNewWindow, seededTitle } from "./scorecard-checks.mjs";
+import { classifyAxLookup, earlyKeyRelease, sameAxRows, seededAxRows, seededTitle } from "./scorecard-checks.mjs";
 import { chromiumPath } from "./scorecard-machine.mjs";
 
 const formPath = fileURLToPath(new URL("./scorecard-form.ps1", import.meta.url));
@@ -20,13 +20,18 @@ const dimensions = pixels => `${pixels.width}x${pixels.height}`;
 const caps = { maxWidth: 1024, maxHeight: 600 };
 const sign = box => [box.x, box.y, box.width, box.height];
 const equalPixels = (a, b) => a && b && dimensions(a) === dimensions(b) && a.rgba.equals(b.rgba);
+const terminateTree = pid => execFileSync("taskkill.exe", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
+const windowOwner = id => execFileSync("powershell.exe", ["-NoProfile", "-Command",
+	"Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetWindow(IntPtr h,uint cmd);'; " +
+		`[Scorecard.Native]::GetWindow([IntPtr]${Number(id)},4).ToInt64()`], { encoding: "utf8", windowsHide: true }).trim();
 
 export const V2_BUDGETS = {
 	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, appcontainer: 3000,
 	menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
 };
 
-export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard }) {
+export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard,
+	spawnProcess = spawn, stopProcess = terminateTree, rootOwner = windowOwner }) {
 	const children = new Map();
 	const chrome = chromiumPath();
 	let sequence = 0;
@@ -37,21 +42,23 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		const reply = await client("ax_find", { target, title, exact: true, limit: 1 });
 		return { reply, node: parse(reply)?.[0] };
 	};
-	const launch = (exe, args, tracked = true) => {
-		const child = spawn(exe, args, { stdio: "ignore" });
+	const launch = (exe, args) => {
+		const child = spawnProcess(exe, args, { stdio: "ignore" });
 		child.on("error", () => {});
-		if (tracked && child.pid) children.set(child.pid, child);
+		if (child.pid) children.set(child.pid, child);
 		return child;
 	};
 	const stop = child => {
 		if (!child?.pid || !children.delete(child.pid) || child.exitCode !== null || child.signalCode !== null) return;
-		try { execFileSync("taskkill.exe", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore", windowsHide: true }); } catch {}
+		try { stopProcess(child.pid); } catch {}
 	};
 	const ownedWindow = (child, title) => wait(async () => (await windows()).find(w => w.pid === child.pid && w.title === title));
 	const form = async (title, ...options) => {
 		const child = launch("powershell.exe", ["-NoProfile", "-STA", "-File", formPath, "-Title", title, ...options]);
 		return { child, win: await ownedWindow(child, title) };
 	};
+	const hasOwnedWindow = (list, child, win) => child.exitCode === null && child.signalCode === null && list.some(current =>
+		current.id === win.id && current.pid === child.pid && current.title === win.title);
 	const localPoint = (win, node) => ({ x: node.x + node.width / 2 - win.x, y: node.y + node.height / 2 - win.y });
 	const press = (target, keys, client = ob.call) => client("press_keys", { target, keys });
 	const screenshot = (target, options = caps, client = ob.call) => client("screenshot", { target, ...options });
@@ -75,55 +82,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		if (node?.ref) await ob.call("element_focus", { ref: node.ref });
 		return !!await foreground(target);
 	};
-	const isLive = async w => (await windows()).some(current => current.id === w.id && current.pid === w.pid && current.app === w.app);
-	const calculatorPids = () => {
-		// The addon window listing omits minimized and cloaked HWNDs.
-		const list = execFileSync("powershell.exe", ["-NoProfile", "-Command",
-			"Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in 'CalculatorApp','Calculator','calc' } | ForEach-Object { $_.Id }"], { windowsHide: true, encoding: "utf8" }).trim();
-		if (list && !/^\d+(?:\r?\n\d+)*$/.test(list)) throw new Error("Calculator process listing was incomplete");
-		return list ? list.split(/\r?\n/).map(Number) : [];
-	};
-	const axNode = async (ref, client = ob.call) => parse(await client("ax_element", { ref, children: true }));
 	const exactButton = (children, title) => children?.filter(node => node.role === "button" && node.title === title) ?? [];
-	const notepadTabs = async w => {
-		const reply = await ob.call("ax_find", { target: w.id, role: "tab", limit: 100 });
-		const tabs = parse(reply);
-		if (reply.isError || !Array.isArray(tabs)) throw new Error("Observer could not enumerate Notepad tabs");
-		return tabs;
-	};
-	const closeScratchNotepad = async (w, child, names) => {
-		if (!await isLive(w)) return "scratch window already absent";
-		const allTabs = await notepadTabs(w);
-		const tabs = allTabs.filter(tab => names.includes(tab.title));
-		if (tabs.length === 1) {
-			const tab = tabs[0];
-			const item = await axNode(tab.ref);
-			const [button, extra] = exactButton(item?.children, "Close tab");
-			if (item?.node?.ref !== tab.ref || item.node.title !== tab.title || item.node.role !== "tab" || !button?.ref || extra || !await isLive(w))
-				return "cleanup skipped: scratch tab Close control could not be verified";
-			const closed = await ob.call("element_press", { ref: button.ref });
-			if (!await wait(async () => !await isLive(w) || !(await notepadTabs(w)).some(tab => names.includes(tab.title)), 1600))
-				return "cleanup incomplete: verified scratch tab remains";
-			return closed.isError ? "scratch tab disappeared after Close returned an error" : "closed verified scratch tab";
-		}
-		// The separate Windows system32 Notepad is a classic single-document process. No window-level action on packaged Notepad.
-		if (allTabs.length || child.pid !== w.pid || child.exitCode !== null) return "cleanup skipped: scratch tab identity is ambiguous";
-		const classicPath = path.join(process.env.SystemRoot ?? "C:/Windows", "System32", "notepad.exe").toLowerCase();
-		const classicIdentity = execFileSync("powershell.exe", ["-NoProfile", "-Command", "Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h,System.Text.StringBuilder name,int n);'; " +
-			`$name=New-Object Text.StringBuilder 128; [void][Scorecard.Native]::GetClassName([IntPtr]${Number(w.id)},$name,128); $name.ToString(); (Get-Process -Id ${child.pid} -ErrorAction Stop).Path`], { windowsHide: true, encoding: "utf8" }).trim().split(/\r?\n/);
-		if (classicIdentity[0] !== "Notepad" || classicIdentity[1]?.toLowerCase() !== classicPath)
-			return "cleanup skipped: no tab control and the process is not classic Notepad";
-		const own = (await windows()).find(current => current.id === w.id && current.pid === child.pid);
-		if (!own || !names.some(name => own.title === `${name} - Notepad`)) return "cleanup skipped: classic document identity changed";
-		const titlebars = parse(await ob.call("ax_find", { target: w.id, role: "titlebar", limit: 2 }));
-		const titlebar = titlebars?.length === 1 && await axNode(titlebars[0].ref);
-		const [button, extra] = exactButton(titlebar?.children, "Close");
-		if (!button?.ref || extra) return "cleanup skipped: classic document Close control could not be verified";
-		if (!(await windows()).some(current => current.id === own.id && current.pid === own.pid && current.title === own.title))
-			return "cleanup skipped: classic document identity changed before Close";
-		await ob.call("element_press", { ref: button.ref });
-		return await wait(async () => !await isLive(w), 1600) ? "closed verified classic scratch document" : "cleanup incomplete: verified classic document remains";
-	};
 	const positionBrowser = (target, maximize = false) => {
 		const command = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags); [DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr h,int n); [DllImport(\"user32.dll\")] public static extern bool IsZoomed(IntPtr h);'; " +
 			`$h=[IntPtr]${Number(target)}; [void][Scorecard.Native]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,19); ` +
@@ -215,50 +174,42 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 			} finally { stop(native?.child); stop(child); }
 		},
 		async save_as() {
-			const name = tag("notepad");
-			const source = path.join(dir, `${name}.txt`), dest = path.join(dir, `${name}-saved.txt`);
-			const contents = `Scorecard Save As ${name}\r\nsecond line`;
-			writeFileSync(source, contents);
-			const before = await windows();
-			if (!before.length) return skip("save_as", "empty pre-launch window listing cannot establish ownership");
-			const child = launch("notepad.exe", [source], false);
-			child.unref(); // A conservatively skipped cleanup must not hold the scorecard open.
-			const names = [`${name}.txt`, `${name}-saved.txt`];
-			const w = await wait(async () => ownNewWindow(before, await windows(), w => w.title === `${names[0]} - Notepad` && /notepad/i.test(w.app)));
-			if (!w) return skip("save_as", "scratch Notepad document did not open");
-			let dialog;
+			const title = tag("save");
+			const dest = path.join(dir, `${title}.txt`);
+			const contents = `Scorecard WinForms Save As ${title}`;
+			const scratch = await form(title, "-SavePath", dest, "-SaveContents", contents);
 			try {
-				const edit = parse(await ob.call("ax_find", { target: w.id, role: "textfield", limit: 1 }))?.[0];
-				if (edit?.value?.replace(/\r\n/g, "\n").trimEnd() !== contents.replace(/\r\n/g, "\n")) return skip("save_as", "observer could not read the seeded scratch Notepad document");
-				await ob.call("element_focus", { ref: edit.ref });
-				if ((await ob.call("raise_window", { id: w.id })).isError) return skip("save_as", "observer could not raise the scratch Notepad window");
-				const ready = await windows();
-				if (!ready.some(current => current.id === w.id && current.pid === w.pid && current.title === w.title))
-					return skip("save_as", "scratch Notepad document changed before Save As");
-				const existingDialogs = new Set(ready.map(win => win.id));
-				const save = await call("press_keys", { target: w.id, keys: "ctrl+shift+s", takeover: true });
-				const dlg = await wait(async () => (await windows()).find(d => !existingDialogs.has(d.id) && d.pid === w.pid && /^Save As$/i.test(d.title)), 2600);
-				const owner = dlg && execFileSync("powershell.exe", ["-NoProfile", "-Command", "Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetAncestor(IntPtr h,uint flags);'; " +
-					`[Scorecard.Native]::GetAncestor([IntPtr]${Number(dlg.id)},3).ToInt64()`], { encoding: "utf8", windowsHide: true }).trim();
-				if (!dlg || owner !== w.id) return check("save_as", { call: save, effect: false, note: "scratch Notepad did not open an owned Save As dialog" });
-				dialog = dlg;
-				const file = await call("ax_find", { target: dlg.id, role: "textfield", title: "File name:", limit: 1 });
-				const field = parse(file)?.[0];
-				if (!field?.ref) return discoveryFailure("save_as", combine(save, file), "server did not discover the Save As filename field");
-				const set = await call("element_set_value", { ref: field.ref, value: dest });
-				const confirm = await find(dlg.id, "Save", call);
-				if (!confirm.node?.ref) return discoveryFailure("save_as", combine(save, file, set, confirm.reply), "server did not discover the Save button");
+				const w = scratch.win;
+				const label = "Open scratch Save As";
+				const opener = w && (await find(w.id, label)).node;
+				if (opener?.role !== "button") return skip("save_as", "observer did not find the owned Save As fixture");
+				if (!hasOwnedWindow(await windows(), scratch.child, w)) return skip("save_as", "owned Save As fixture disappeared");
+				const discovery = await find(w.id, label, call);
+				if (discovery.node?.role !== "button" || !discovery.node.ref) return discoveryFailure("save_as", discovery.reply, "server did not discover the fixture's Save As button");
+				if (!hasOwnedWindow(await windows(), scratch.child, w)) throw new Error("owned Save As fixture changed before opening");
+				const opened = await call("element_press", { ref: discovery.node.ref });
+				const dialog = await ownedWindow(scratch.child, `${title} Save As`);
+				const sameDialog = async () => {
+					const list = await windows();
+					return dialog && hasOwnedWindow(list, scratch.child, w) && hasOwnedWindow(list, scratch.child, dialog) && rootOwner(dialog.id) === w.id;
+				};
+				if (!await sameDialog()) return discoveryFailure("save_as", combine(discovery.reply, opened), "no Save As dialog owned by the fixture");
+				const field = await call("ax_find", { target: dialog.id, role: "textfield", title: "File name:", limit: 1 });
+				const input = parse(field)?.[0];
+				if (!input?.ref) return discoveryFailure("save_as", combine(discovery.reply, opened, field), "server did not discover the Save As filename field");
+				if (!await sameDialog()) throw new Error("owned Save As dialog changed before setting the filename");
+				const set = await call("element_set_value", { ref: input.ref, value: dest });
+				const confirm = await find(dialog.id, "Save", call);
+				if (confirm.node?.role !== "button" || !confirm.node.ref) return discoveryFailure("save_as", combine(discovery.reply, opened, field, set, confirm.reply), "server did not discover the Save button");
+				if (!await sameDialog()) throw new Error("owned Save As dialog changed before Save");
 				const submit = await call("element_press", { ref: confirm.node.ref });
-				const written = await wait(() => existsSync(dest), 2500);
-				const saved = written && readFileSync(dest, "utf8").replace(/^\uFEFF/, "");
-				check("save_as", { call: combine(save, file, set, confirm.reply, submit), effect: saved === contents, note: written ? "saved file differed from seeded contents" : "output file missing" });
-			} finally {
-				if (dialog && await isLive(dialog)) {
-					const { node } = await find(dialog.id, "Cancel");
-					if (node?.role === "button") await ob.call("element_press", { ref: node.ref });
-				}
-				detail("save_as", { cleanup: await closeScratchNotepad(w, child, names) });
-			}
+				const saved = await wait(() => existsSync(dest) && readFileSync(dest, "utf8") === contents, 2500);
+				check("save_as", { call: combine(discovery.reply, opened, field, set, confirm.reply, submit), effect: !!saved, note: "saved file missing or contents differ" });
+			} finally { stop(scratch.child); }
+		},
+		async appcontainer() {
+			// Calc activation is brokered on this desktop. A same-title window or a new process alone does not establish ownership.
+			skip("appcontainer", "ownership unprovable: no isolated Calculator fixture is available");
 		},
 		async browser_chrome() {
 			if (!chrome) return skip("browser_chrome", "no Chromium binary found");
@@ -338,46 +289,6 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				check(action, { call: combine(discovery, inspected, pressed), effect: !!exactSurvivors, note: pressed.text });
 			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
 		},
-		async appcontainer() {
-			const calculator = w => /^Calculator$/i.test(w.title) && /^(?:Calculator|Application Frame Host)$/i.test(w.app);
-			const beforeWindows = await windows();
-			if (!beforeWindows.length || beforeWindows.some(w => /^Calculator$/i.test(w.title)) || calculatorPids().length)
-				return skip("appcontainer", "empty pre-launch listing or existing Calculator process makes ownership uncertain");
-			const launcher = launch("calc.exe", [], false);
-			launcher.unref();
-			const w = await wait(async () => ownNewWindow(beforeWindows, await windows(), calculator));
-			if (!w) return skip("appcontainer", "Calculator did not open a new scratch window");
-			const app = await wait(() => {
-				const pids = calculatorPids().filter(pid => pid !== launcher.pid || pid === w.pid);
-				return pids.length === 1 && pids[0];
-			}, 1400);
-			if (!app) return skip("appcontainer", "new Calculator window could not be matched to a unique new app process; no cleanup attempted");
-			const stillOwned = async () => await isLive(w) && calculatorPids().includes(app);
-			const readValue = async () => /^\s*- statictext "Display is ([^"\r\n]+)"/im.exec((await ob.call("ax_tree", { target: w.id })).text)?.[1];
-			const seven = (await find(w.id, "Seven")).node;
-			try {
-				if (!seven?.ref || !await stillOwned()) return skip("appcontainer", "observer could not verify the owned Calculator and its Seven button");
-				await ob.call("element_focus", { ref: seven.ref });
-				const before = await readValue();
-				if (!before || before === "7") return skip("appcontainer", "scratch display did not start at a distinct readable value");
-				const { node, reply } = await find(w.id, "Seven", call);
-				if (!node?.ref) return discoveryFailure("appcontainer", reply, "server did not discover Seven");
-				if (!await stillOwned()) throw new Error("owned Calculator disappeared before the press");
-				const press = await call("element_press", { ref: node.ref });
-				const after = await readValue();
-				const refused = press.isError && after === before && /^PermissionDenied: (?:window|button) \d+ cannot receive synthetic input: cannot /.test(press.text)
-					&& /no input was sent/.test(press.text) && /AppContainer/.test(press.text) && /ax_find|ax_tree/.test(press.text);
-				check("appcontainer", { call: combine(reply, press), effect: after === "7", expectedRefusal: refused, note: `display ${before} -> ${after}; ${press.text}` });
-			} finally {
-				if (await stillOwned()) {
-					const digit = (await find(w.id, "Seven")).node;
-					if (digit?.ref) await ob.call("element_focus", { ref: digit.ref });
-					const close = (await find(w.id, "Close Calculator")).node;
-					if (close?.role === "button" && await stillOwned()) await ob.call("element_press", { ref: close.ref });
-					if (!await wait(async () => !await isLive(w), 1800)) throw new Error("scratch Calculator did not close");
-				}
-			}
-		},
 		async menustrip() {
 			const scratch = await form(tag("menu"));
 			try {
@@ -446,11 +357,14 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				const plain = await call("ax_tree", options);
 				const framed = await call("ax_tree", { ...options, format: "frames" });
 				const row = /^\s*-\s+(checkbox) "Calibration row (\d+) with a unique detailed label/;
-				const expected = new Set(observed.text.split("\n").map(line => row.exec(line)?.[2]).filter(Boolean));
+				const expected = seededAxRows(observed.text.split("\n"));
 				const pages = images(framed);
-				const matches = new Map(readAxRows(pages.map(readAxFrame)).flatMap(decoded => {
+				const decodedRows = readAxRows(pages.map(readAxFrame));
+				const plainMatches = sameAxRows(expected, seededAxRows(plain.text.split("\n")));
+				const framesMatch = sameAxRows(expected, seededAxRows(pages.length ? decodedRows.map(row => row.content) : framed.text.split("\n")));
+				const matches = new Map(decodedRows.flatMap(decoded => {
 					const match = row.exec(decoded.content);
-					return decoded.ref && match && expected.has(match[2])
+					return decoded.ref && match && expected?.has(match[2])
 						? [[match[2], { role: match[1], ref: decoded.ref, title: seededTitle(match[2]) }]] : [];
 				}));
 				const recalled = matches.size;
@@ -462,9 +376,10 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 					lookup[classifyAxLookup(reply, parse(reply)?.node, expected)]++;
 				}
 				detail("ax_frames", { pages: pages.length, textTokens: plain.tokens, frameTokens: framed.tokens, ratio: plain.tokens ? framed.tokens / plain.tokens : null,
-					refs: expected.size, recalled, recall: pages.length && expected.size ? recalled / expected.size : null,
+					refs: expected?.size ?? 0, recalled, recall: pages.length && expected?.size ? recalled / expected.size : null, plainMatches, framesMatch,
 					resolvedSample: lookup.resolved, lookupErrors: lookup.lookupError, mismatches: lookup.mismatch, sampleSize: sample.length });
-				check("ax_frames", { call: combine(plain, framed), effect: expected.size > 0 && (pages.length > 0 && recalled > 0 && lookup.resolved === sample.length || /returned text/.test(framed.text)) });
+				check("ax_frames", { call: combine(plain, framed), effect: plainMatches && framesMatch && (pages.length
+					? recalled === expected.size && lookup.resolved === sample.length : /returned text/.test(framed.text)) });
 			} finally { stop(scratch.child); }
 		},
 		async multi_monitor_dpi() {
@@ -531,14 +446,12 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				await ob.call("raise_window", { id: w.id });
 				if (!await foreground(w.id)) return skip("escape_gate", "scratch window could not get focus");
 				console.log("Press Escape now in the scratch window.");
-				const held = await call("hold_keys", { target: w.id, keys: "shift", duration: 5 });
-				const balanced = await wait(() => {
-					const edges = existsSync(keyLog) ? readFileSync(keyLog, "utf8").trim().split(/\r?\n/) : [];
-					return edges[0] === "down" && edges.includes("up") && edges.at(-1) === "up";
-				}, 1000);
+				const duration = 5;
+				const held = await call("hold_keys", { target: w.id, keys: "shift", duration });
+				const released = await wait(() => existsSync(keyLog) && earlyKeyRelease(readFileSync(keyLog, "utf8"), duration * 1000), 1000);
 				const stopped = held.isError && /UserStopped/.test(held.text);
-				check("escape_gate", { call: held, effect: !!balanced && stopped, expectedRefusal: !!balanced && stopped,
-					note: `scratch observed key-down and key-up=${!!balanced}; ${held.text}` });
+				check("escape_gate", { call: held, effect: !!released && stopped, expectedRefusal: !!released && stopped,
+					note: `scratch observed key-down and early key-up=${!!released}; ${held.text}` });
 			} finally { stop(scratch.child); }
 		},
 	};

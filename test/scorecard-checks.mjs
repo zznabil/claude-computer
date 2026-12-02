@@ -9,15 +9,6 @@ export function windowListing(reply, limit) {
 	return windows;
 }
 
-export function ownNewWindow(before, after, matches) {
-	if (before.length === 0) return;
-	const old = new Set(before.map(w => w.id));
-	const candidates = after.filter(matches);
-	if (candidates.length > 1) throw new Error("Scratch window ownership is ambiguous");
-	const [window] = candidates;
-	if (window && !old.has(window.id)) return window;
-}
-
 export function failureAfterObservation({ note, calls, prior }) {
 	if (calls === 0 && !prior?.ok) return { invalid: true, note };
 	return { ...prior, invalid: false, ok: false, postActionFailure: true, note };
@@ -28,4 +19,30 @@ export const seededTitle = index => `Calibration row ${index} with a unique deta
 export function classifyAxLookup(reply, node, { title, role, ref }) {
 	if (reply.isError || !node) return "lookupError";
 	return node.ref === ref && node.role === role && node.title === title ? "resolved" : "mismatch";
+}
+
+export function matchesObservedCell(nodes, truth) {
+	return !!truth && Array.isArray(nodes) && nodes.some(node => node.role === truth.role && node.title === truth.title && node.value === truth.value);
+}
+
+export function seededAxRows(lines) {
+	const rows = new Map();
+	for (const line of lines) {
+		const match = /^\s*-\s+\S+ "Calibration row (\d+)\b/.exec(line);
+		if (!match) continue;
+		if (rows.has(match[1])) return null;
+		rows.set(match[1], line.trim().replace(/\s+\[ref=e\d+\]/g, ""));
+	}
+	return rows;
+}
+
+export function sameAxRows(expected, got) {
+	return !!expected?.size && got?.size === expected.size && [...expected].every(([id, row]) => got.get(id) === row);
+}
+
+export function earlyKeyRelease(log, holdMs, marginMs = 150) {
+	const lines = log.trim().split(/\r?\n/).map(line => /^(down|up) (\d+)$/.exec(line));
+	if (lines.some(line => !line) || lines[0][1] !== "down" || lines.at(-1)[1] !== "up") return false;
+	const duration = Number(lines.at(-1)[2]) - Number(lines[0][2]);
+	return duration >= 0 && duration < holdMs - marginMs;
 }

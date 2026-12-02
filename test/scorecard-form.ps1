@@ -1,4 +1,5 @@
-param([string]$Title, [switch]$WatchClicks, [string]$KeyLog, [string]$MarkerColor, [int]$Left, [int]$Top)
+param([string]$Title, [switch]$WatchClicks, [string]$KeyLog, [string]$MarkerColor, [int]$Left, [int]$Top,
+    [string]$SavePath, [string]$SaveContents)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $form = New-Object Windows.Forms.Form
 $form.Text = $Title
@@ -19,13 +20,40 @@ if ($MarkerColor) {
 }
 
 if ($KeyLog) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $form.KeyPreview = $true
     $form.Add_KeyDown({ param($sender, $eventArgs)
-        if ($eventArgs.KeyCode -eq 'ShiftKey') { [IO.File]::AppendAllText($KeyLog, "down`n") }
+        if ($eventArgs.KeyCode -in 'ShiftKey','LShiftKey','RShiftKey') { [IO.File]::AppendAllText($KeyLog, "down $($clock.ElapsedMilliseconds)`n") }
     })
     $form.Add_KeyUp({ param($sender, $eventArgs)
-        if ($eventArgs.KeyCode -eq 'ShiftKey') { [IO.File]::AppendAllText($KeyLog, "up`n") }
+        if ($eventArgs.KeyCode -in 'ShiftKey','LShiftKey','RShiftKey') { [IO.File]::AppendAllText($KeyLog, "up $($clock.ElapsedMilliseconds)`n") }
     })
+}
+
+if ($SavePath) {
+    $save = New-Object Windows.Forms.Button
+    $save.Text = 'Open scratch Save As'
+    $save.Location = New-Object Drawing.Point(70, 100)
+    $save.Size = New-Object Drawing.Size(200, 45)
+    $save.Add_Click({
+        $dialog = New-Object Windows.Forms.SaveFileDialog
+        $dialog.Title = "$Title Save As"
+        $dialog.InitialDirectory = [IO.Path]::GetDirectoryName($SavePath)
+        $dialog.Filter = 'Text (*.txt)|*.txt'
+        $dialog.RestoreDirectory = $true
+        try {
+            if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK -and $dialog.FileName -ieq $SavePath) {
+                $stream = [IO.File]::Open($SavePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                try {
+                    $bytes = [Text.Encoding]::UTF8.GetBytes($SaveContents)
+                    $stream.Write($bytes, 0, $bytes.Length)
+                } finally { $stream.Dispose() }
+            }
+        } finally { $dialog.Dispose() }
+    })
+    [void]$form.Controls.Add($save)
+    [void]$form.ShowDialog()
+    return
 }
 
 $patch = New-Object Windows.Forms.Button
