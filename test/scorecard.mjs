@@ -10,6 +10,7 @@
 //          [--stress-tab N] (adds N unscored Tab+text runs under UIA load)
 //          [--escape-gate] [--isolated-clipboard]
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,9 @@ import { fileURLToPath } from "node:url";
 import { pngDimensions } from "../server/blank.mjs";
 import { estimateImageTokens } from "../server/image-cost.mjs";
 import { scorecardV2, V2_BUDGETS } from "./scorecard-v2.mjs";
+import { failureAfterObservation, windowListing } from "./scorecard-checks.mjs";
+import { recordActivity, scoreMetrics, startActivity, summarizeActivity } from "./scorecard-metrics.mjs";
+import { machineMetadata } from "./scorecard-machine.mjs";
 
 if (process.platform !== "win32" && !process.argv.includes("--rescore")) {
 	console.log("skipped: the scorecard drives Excel on Windows");
@@ -102,6 +106,7 @@ function startServer(root, track = false) {
 		init: () => request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "scorecard", version: "1" } }),
 		/** Resolves {ms, isError, text, content, timedOut}; never throws. */
 		async call(name, args = {}, ms) {
+			if (track && measured) measured.calls++;
 			const t0 = Date.now();
 			const msg = await request("tools/call", { name, arguments: args }, ms);
 			const elapsed = Date.now() - t0;
@@ -109,13 +114,19 @@ function startServer(root, track = false) {
 			const content = r.content ?? [];
 			const text = msg.timedOut ? "client timeout" : content.filter(c => c.type === "text").map(c => c.text).join("\n");
 			let tokens = Math.ceil((JSON.stringify({ name, arguments: args }).length + text.length) / 4);
-			for (const block of content.filter(c => c.type === "image")) {
+			const images = content.filter(c => c.type === "image");
+			let pixels = 0;
+			for (const block of images) {
 				const size = pngDimensions(Buffer.from(block.data, "base64"));
-				if (size) tokens += estimateImageTokens(size.width * size.height);
+				if (size) {
+					pixels += size.width * size.height;
+					tokens += estimateImageTokens(size.width * size.height);
+				}
 			}
 			if (track && measured) {
 				measured.tokens += tokens;
-				measured.calls++;
+				measured.images += images.length;
+				measured.pixels += pixels;
 				measured.requestedTakeovers += Number(args.takeover === true);
 				measured.fallbackTakeoverReplies += Number(/ran in takeover because/.test(text));
 			}
@@ -140,6 +151,7 @@ const parse = r => {
 let ob; // observer: checks effects and sets up state
 let ut; // the server under test
 async function restartUt() {
+	if (ut && measured) measured.harnessRestarts++;
 	ut?.kill();
 	ut = startServer(serverRoot, true);
 	return ut.init();
@@ -168,7 +180,8 @@ let excelPid;
 let xl; // {id, pid, x, y, width, height}
 
 // ---------- observer helpers ----------
-const windows = async () => parse(await ob.call("list_windows", {})) ?? [];
+const WINDOW_LIMIT = 500;
+const windows = async () => windowListing(await ob.call("list_windows", { limit: WINDOW_LIMIT }), WINDOW_LIMIT);
 async function wait(probe, ms = 5200) {
 	const end = Date.now() + ms;
 	do {
@@ -217,6 +230,7 @@ async function select(name) {
  * tell a broken build from a fixed one.
  */
 const UNSCORED = {
+	browser_crowded_close: "crowded tab-strip probe has no pre-fix calibration",
 	ax_frames: "AX image cost and decoder ref recall are report only",
 	multi_monitor_dpi: "requires multiple displays and is report only",
 	escape_gate: "opt-in physical Escape gate, report only",
@@ -238,7 +252,7 @@ function rec(name, budgetMs) {
  */
 function record(name, budgetMs, { setup = true, call, effect, honest, expectedRefusal, note }) {
 	const r = rec(name, budgetMs);
-	if (!setup) return r.runs.push({ invalid: true, note });
+	if (!setup) return r.runs.push(failureAfterObservation({ note, calls: measured?.calls ?? 0 }));
 	const timedOut = !!call?.timedOut || /^Timeout: /.test(call?.text ?? "");
 	const ok = !timedOut && honest !== false && (expectedRefusal || (!!effect && !call?.isError));
 	r.runs.push({
@@ -246,7 +260,7 @@ function record(name, budgetMs, { setup = true, call, effect, honest, expectedRe
 		ok,
 		expectedRefusal: !!expectedRefusal,
 		falseFailure: !!call?.isError && !!effect && !expectedRefusal,
-		falseSuccess: !call?.isError && !effect,
+		falseSuccess: !call?.isError && !effect && !expectedRefusal,
 		timedOut,
 		reply: (call?.text ?? "").slice(0, 160),
 		note: ok ? undefined : (note ?? call?.text ?? "").slice(0, 240),
@@ -292,9 +306,18 @@ const actions = {
 		record("type_text_tab", 1000, { setup, call, effect, note: "F=" + JSON.stringify(f?.value) + " G=" + JSON.stringify(g?.value) });
 		// #6 follow-up: a value search for text the observer just read in a cell.
 		if (effect) {
-			const find = await ut.call("ax_find", { target: xl.id, value: "Item" + tag, limit: 3 });
-			const n = parse(find);
-			record("ax_find_value_hit", 5000, { call: find, effect: Array.isArray(n) && n.some(x => x.value === "Item" + tag), note: "value search missed a cell that reads it" });
+			const parent = measured;
+			measured = startActivity();
+			try {
+				const find = await ut.call("ax_find", { target: xl.id, value: "Item" + tag, limit: 3 });
+				const n = parse(find);
+				record("ax_find_value_hit", 5000, { call: find, effect: Array.isArray(n) && n.some(x => x.value === "Item" + tag), note: "value search missed a cell that reads it" });
+			} catch (error) {
+				rec("ax_find_value_hit", 5000).runs.push(failureAfterObservation({ note: error.message, calls: measured.calls }));
+			} finally {
+				(activity.ax_find_value_hit ??= []).push(recordActivity(measured, results.ax_find_value_hit.runs.at(-1)));
+				measured = parent;
+			}
 		}
 	},
 	/**
@@ -516,6 +539,7 @@ const actions = {
 		const t0 = Date.now();
 		let after;
 		while (Date.now() - t0 < 30_000) {
+			if (after) measured.scriptedRetries++;
 			after = await ut.call("ax_find", { target: xl.id, value: "Bold", limit: 1 }, 60_000);
 			if (!after.isError) break;
 			if (after.timedOut) await restartUt();
@@ -554,7 +578,7 @@ async function dragRun(name, col, takeover) {
 	const effect = filled === "Apr";
 	// A background drag Excel ignores is still honest when the reply says to rerun it in takeover.
 	const honestMiss = !takeover && !effect && call && !call.isError && /takeover: true/.test(call.text);
-	record(name, 2000, { setup: !!call, call, effect: effect || honestMiss, note: col + "4 reads " + JSON.stringify(filled) + "; " + (call?.text ?? "") });
+	record(name, 2000, { setup: !!call, call, effect, expectedRefusal: honestMiss, note: col + "4 reads " + JSON.stringify(filled) + "; " + (call?.text ?? "") });
 }
 
 // ---------- score ----------
@@ -568,9 +592,12 @@ function score() {
 		const valid = r.runs.filter(x => !x.invalid);
 		const times = valid.filter(x => !x.timedOut && x.ms !== undefined).map(x => x.ms);
 		const p95 = pct(times, 95);
+		const successTimes = valid.filter(x => x.ok && !x.expectedRefusal && x.ms !== undefined).map(x => x.ms);
+		const successP95 = pct(successTimes, 95);
 		per[name] = {
 			n: valid.length,
 			invalid: r.runs.length - valid.length,
+			postActionFailures: valid.filter(x => x.postActionFailure).length,
 			ok: valid.filter(x => x.ok).length,
 			expectedRefusals: valid.filter(x => x.expectedRefusal).length,
 			falseFailures: valid.filter(x => x.falseFailure).length,
@@ -578,6 +605,9 @@ function score() {
 			timeouts: valid.filter(x => x.timedOut).length,
 			p50: pct(times, 50),
 			p95,
+			localSpeed: successP95 === undefined ? null : Math.min(1, r.budgetMs / Math.max(1, successP95)),
+			successP95: successP95 ?? null,
+			verifiedLatencySamples: successTimes.length,
 			budgetMs: r.budgetMs,
 			correctness: valid.length ? valid.filter(x => x.ok).length / valid.length : 0,
 			reliability: valid.length ? 1 - valid.filter(x => x.timedOut).length / valid.length : 0,
@@ -587,12 +617,20 @@ function score() {
 			...(r.detail ? { detail: r.detail } : {}),
 		};
 	}
-	const scored = Object.entries(per).filter(([name, a]) => a.n > 0 && !UNSCORED[name]).map(([, a]) => a);
-	const mean = k => scored.reduce((s, a) => s + a[k], 0) / Math.max(1, scored.length);
-	const parts = { correctness: 60 * mean("correctness"), reliability: 25 * mean("reliability"), speed: 15 * mean("speed") };
+	const scored = Object.entries(per).filter(([name, a]) => a.n > 0 && !UNSCORED[name]);
+	const scores = scoreMetrics(scored);
+	const measuredActions = Object.entries(per).filter(([name]) => !UNSCORED[name]).map(([, action]) => action);
+	const planned = ORDER.filter(([name]) => want(name) && !UNSCORED[name]).reduce((sum, [, n]) => sum + n, 0)
+		+ (want("type_text_tab") ? RUNS : 0); // includes the dependent value-search attempt
 	return {
-		score: Math.round((parts.correctness + parts.reliability + parts.speed) * 10) / 10,
-		parts,
+		score: scores.portable.score,
+		rawScore: scores.portable.raw,
+		scores,
+		coverage: { planned, scored: measuredActions.reduce((sum, action) => sum + action.n, 0),
+			setupSkips: measuredActions.reduce((sum, action) => sum + action.invalid, 0),
+			notRun: planned - measuredActions.reduce((sum, action) => sum + action.n + action.invalid, 0),
+			postActionFailures: measuredActions.reduce((sum, action) => sum + action.postActionFailures, 0) },
+		parts: scores.legacy.parts,
 		per,
 		unscored: Object.keys(per).filter(k => per[k].n === 0),
 		reportOnly: Object.fromEntries(Object.keys(per).filter(k => UNSCORED[k]).map(k => [k, UNSCORED[k]])),
@@ -606,7 +644,8 @@ if (opt("rescore")) {
 	const scored = Object.entries(saved.per).filter(([name, a]) => a.n > 0 && (name === "gpu_blank" ? saved.gpuProxyQualified === true : !UNSCORED[name])).map(([, a]) => a);
 	const mean = k => scored.reduce((s, a) => s + a[k], 0) / Math.max(1, scored.length);
 	const total = 60 * mean("correctness") + 25 * mean("reliability") + 15 * mean("speed");
-	console.log(JSON.stringify({ file: opt("rescore"), saved: saved.score, rescored: Math.round(total * 10) / 10 }));
+	console.log(JSON.stringify({ file: opt("rescore"), metric: "legacy 60/25/15 composite", saved: saved.scores?.legacy?.score ?? saved.score, rescored: Math.round(total * 10) / 10,
+		coverage: saved.coverage ?? { scored: scored.reduce((sum, a) => sum + a.n, 0), planned: null } }));
 	process.exit(0);
 }
 
@@ -618,23 +657,24 @@ const BASE_ORDER = [
 	["type_text_tab_stress", STRESS_TAB],
 ];
 const V2_ORDER = Object.keys(V2_BUDGETS).map(name => [name,
-	name === "escape_gate" ? Number(ESCAPE) : ["multi_monitor_dpi", "ax_frames", "clipboard"].includes(name) ? 1 : RUNS]);
+	name === "escape_gate" ? Number(ESCAPE) : ["multi_monitor_dpi", "ax_frames", "clipboard", "browser_crowded_close"].includes(name) ? 1 : RUNS]);
 const ORDER = [...BASE_ORDER, ...V2_ORDER];
-const ISSUES = {
-	list_windows: [3], capabilities: [3], ax_find_substring: [8], ax_find_exact: [8], ax_find_empty: [9], type_text_tab: [6],
-	ax_find_value_hit: [6], press_keys_dialog: [2], element_press_modal: [4], set_value_format_type: [5], set_value_dv_source: [5],
-	click_window_frame: [11], element_click_covered: [11], drag_background: [7], drag_takeover: [7], aliases: [10], ax_find_within: [9],
-	uia_stall: [3], type_text_tab_stress: [6], delta: [23, 25], gpu_blank: [22], save_as: [2, 5], browser_chrome: [20],
-	appcontainer: [27], menustrip: [9], stale_refs: [10, 11], clipboard: [14], ax_frames: [24], multi_monitor_dpi: [11, 25], escape_gate: [14],
-};
+const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6], press_keys_dialog: [2],
+	element_press_modal: [4], set_value_format_type: [5], set_value_dv_source: [5], click_window_frame: [11],
+	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23] };
 const addDetail = (name, value) => (rec(name, V2_BUDGETS[name]).detail ??= []).push(value);
 const started = new Date().toISOString();
+const harnessHash = createHash("sha256");
+for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs", "scorecard-metrics.mjs", "scorecard-machine.mjs", "scorecard-form.ps1", "scorecard-clipboard.ps1", "ax-frame-ocr.mjs"])
+	harnessHash.update(readFileSync(path.join(here, "test", file), "utf8").replace(/\r\n/g, "\n")).update("\0");
+const harnessSha256 = harnessHash.digest("hex");
 const activity = {};
-let failure, v2;
+let failure, v2, machine;
 try {
 	ob = startServer(here);
 	if (!(await ob.init()).result) throw new Error("observer did not initialize");
 	const initialized = await restartUt();
+	machine = machineMetadata({ excel: EXCEL, displays: parse(await ob.call("list_displays", {})), serverRoot, harnessSha256 });
 	v2 = scorecardV2({ ob, call: (...args) => ut.call(...args), parse, windows, wait, sleep, dir, record, detail: addDetail,
 		isolatedClipboard: argv.includes("--isolated-clipboard") });
 	const useExcel = BASE_ORDER.some(([name, n]) => want(name) && n > 0 && name !== "ax_find_within");
@@ -646,23 +686,24 @@ try {
 		if (!xl) throw new Error("the owned scorecard workbook window did not appear");
 		await sleep(1500);
 	}
-	const foreground = async () => (await windows()).find(w => w.focused)?.id;
+	const foreground = async () => (await windows().catch(() => [])).find(w => w.focused)?.id;
 	for (const [name, n] of ORDER) {
 		if (!want(name) || n === 0) continue;
 		for (let i = 0; i < n; i++) {
 			const first = results[name]?.runs.length ?? 0;
 			const before = await foreground();
-			measured = { tokens: 0, calls: 0, requestedTakeovers: 0, fallbackTakeoverReplies: 0 };
+			measured = startActivity();
 			try {
 				if (initialized.result) await (actions[name] ?? v2.actions[name])(i);
 				else record(name, V2_BUDGETS[name] ?? 0, { call: { isError: true, timedOut: initialized.timedOut }, effect: false,
 					note: "server under test did not initialize: " + (initialized.error?.message ?? "no initialize result") });
 			} catch (error) {
-				rec(name, 0).runs.push({ invalid: true, note: "harness error: " + String(error?.message ?? error).slice(0, 200) });
+				const runs = rec(name, V2_BUDGETS[name] ?? 0).runs;
+				const note = "observer or harness error: " + String(error?.message ?? error).slice(0, 180);
+				runs[first] = failureAfterObservation({ note, calls: measured.calls, prior: runs[first] });
 			} finally {
 				const after = await foreground();
-				const ok = results[name]?.runs.slice(first).some(run => run.ok) ?? false;
-				(activity[name] ??= []).push({ ...measured, ok, foregroundChanged: before && after ? before !== after : null });
+				(activity[name] ??= []).push(recordActivity(measured, results[name]?.runs[first], before && after ? before !== after : null));
 				measured = undefined;
 			}
 		}
@@ -680,22 +721,17 @@ try {
 	await sleep(500);
 	rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
-const reporting = Object.fromEntries(Object.entries(activity).map(([name, runs]) => {
-	const successes = runs.filter(run => run.ok).length;
-	const tokens = runs.reduce((sum, run) => sum + run.tokens, 0);
-	return [name, { tokens, successfulTasks: successes, tokensPerSuccessfulTask: successes ? tokens / successes : null,
-		toolCalls: runs.reduce((sum, run) => sum + run.calls, 0),
-		requestedTakeovers: runs.reduce((sum, run) => sum + run.requestedTakeovers, 0),
-		fallbackTakeoverReplies: runs.reduce((sum, run) => sum + run.fallbackTakeoverReplies, 0),
-		foregroundChanges: runs.filter(run => run.foregroundChanged === true).length,
-		foregroundSamples: runs.filter(run => run.foregroundChanged !== null).length }];
-}));
-const out = { label: LABEL, server: serverRoot, commit: opt("build-commit", git("rev-parse", "HEAD")), started, finished: new Date().toISOString(),
+const reporting = Object.fromEntries(Object.entries(activity).map(([name, runs]) => [name, summarizeActivity(runs)]));
+const overall = summarizeActivity(Object.entries(activity).filter(([name]) => !UNSCORED[name]).flatMap(([, runs]) => runs));
+const out = { label: LABEL, server: serverRoot, commit: opt("build-commit", git("rev-parse", "HEAD")), harnessSha256, started, finished: new Date().toISOString(),
 	runs: RUNS, stallRuns: STALL_RUNS, gpuProxyQualified: !UNSCORED.gpu_blank, issues: Object.fromEntries(Object.keys(results).map(name => [name, ISSUES[name]])),
-	reporting, ...(failure ? { failure } : {}), ...score() };
+	machine, reporting, overall, ...(failure ? { failure } : {}), ...score() };
 mkdirSync(path.dirname(OUT), { recursive: true });
 writeFileSync(OUT, JSON.stringify(out, null, 1) + "\n");
-console.log("score " + out.score + " (correctness " + out.parts.correctness.toFixed(1) + ", reliability " + out.parts.reliability.toFixed(1) + ", speed " + out.parts.speed.toFixed(1) + ")" + (out.unscored.length ? "; unscored: " + out.unscored.join(", ") : ""));
+console.log(`portable score ${out.score} (raw ${out.rawScore.toFixed(6)}); scored coverage ${out.coverage.scored}/${out.coverage.planned}, ${out.coverage.setupSkips} setup skips, ${out.coverage.postActionFailures} post-action failures`);
+const local = out.scores.localSpeed;
+console.log(`local speed ${local.score ?? "n/a"} (same-machine A/B only; raw ${local.raw?.toFixed(6) ?? "n/a"}; ${local.measuredActions}/${local.eligibleActions} actions with verified success latency)`);
+console.log(`legacy 60/25/15 composite ${out.scores.legacy.score} (raw ${out.scores.legacy.raw.toFixed(6)})`);
 console.log("ax_find_value_hit (#6): " + (out.per.ax_find_value_hit ? out.per.ax_find_value_hit.ok + "/" + out.per.ax_find_value_hit.n : "not run"));
 console.log("written " + OUT);
 if (failure) {

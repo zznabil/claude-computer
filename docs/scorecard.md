@@ -1,63 +1,68 @@
 # MCP scorecard
 
-The scorecard gives one number, 0 to 100, for how well a build of this server serves agents on a real Windows desktop. Each round of work MUST keep the score or raise it beyond the noise band.
+The scorecard's headline is a portable score from 0 to 100 for correctness and reliability. It also reports local speed for same-machine comparisons and a legacy composite for historical comparisons.
 
 ## How it measures
 
 - **Two servers.** The server under test performs the measured actions. A separate observer server sets up and checks state. The harness also reopens output files, reads local browser targets and compares decoded pixels where needed.
-- **Own apps only.** The suite uses an Excel `/x` process, disposable WinForms and Chromium windows, a uniquely named Notepad document and a fresh Calculator window. Cleanup uses the current run's process or window identity. It does not search for and terminate older Excel processes by title.
+- **Own apps only.** The suite uses an Excel `/x` process, disposable WinForms and Chromium windows, a uniquely named Notepad document and a fresh Calculator window. Calculator requires a successful nonempty pre-launch window listing, one new HWND and one new app process. It skips an existing Calculator process, including one with a minimized or hidden window. Notepad cleanup uses the matching tab's own AX Close button. On classic single-document Notepad, it verifies the run's PID, executable path, window class and exact document title before using the document window's Close control. Ambiguous cleanup leaves the window or tab alone and records the reason.
 - **Local analysis.** Screenshots and AX frame decoding stay in the harness. No images go to a model.
 - **Runs.** Most actions run five times (`--runs`). `uia_stall` runs twice (`--stall-runs`). The observer probes listing for one second, then closes the owned dialog so the tree read can unwind. The clipboard and AX and display reports run once.
 
 ## Score
 
-| Part | Weight | Per action | What it rewards |
-| :--- | ---: | :--- | :--- |
-| Correctness | 60 | runs with the effect seen, an honest reply and no error, divided by valid runs | doing the right thing and saying so |
-| Reliability | 25 | 1 minus the share of runs that timed out | no stalls or wedged sessions |
-| Speed | 15 | `min(1, budget / p95)` | p95 latency within its budget |
+| Metric | Calculation | Compare |
+| :--- | :--- | :--- |
+| Portable score | `100 × (60 × mean correctness + 25 × mean reliability) / 85` | Across machines with the same checks and coverage |
+| Local speed | `100 × mean(min(1, budget / success p95))` | Same-machine A/B only |
+| Legacy 60/25/15 composite | `60 × mean correctness + 25 × mean reliability + 15 × mean legacy speed` | Historical results and `--rescore` |
 
-Score = 60 × mean correctness + 25 × mean reliability + 15 × mean speed, over scored actions with at least one valid run. Each scored action has equal weight. `node test/scorecard.mjs --rescore <result.json>` recomputes a saved result with the current rules.
+Correctness counts verified effects and expected safe refusals. Reliability deducts timeouts. Each scored action with a valid run has equal weight. Local speed uses only verified successful replies. Failure-only actions earn zero speed credit and supply no latency sample. Exclude stale refs from local speed because refusal is the required outcome. The report shows the number of actions with usable success timing. The legacy calculation still uses p95 across non-timeout replies, including errors, so fast failures can earn legacy speed credit. `node test/scorecard.mjs --rescore <result.json>` recomputes that legacy composite.
+
+Absolute response deadlines still apply, including the one-second `uia_stall` window-list probe. No hardware scale factor is applied. Every run records CPU and core counts, power source and active plan, OS build, display geometry and DPI, and detected app, server, addon and harness versions.
 
 - **False failure:** the reply is an error, but the effect happened.
 - **False success:** the reply is not an error, but the effect is missing.
-- **Invalid run:** the observer could not establish the starting state. A server under test that fails to find a window, control or frame the observer established records a failure.
+- **Invalid run:** setup failed before any request to the server under test. After the first request, observer errors and lost state count as scored failures. A server under test that fails to find a window, control or frame the observer established records a failure.
 - **Expected refusal:** `appcontainer` may pass if the server gives an actionable, explicit refusal and AX verifies that the display stayed unchanged. `stale_refs` requires an error and independently checks that the sibling stayed unchanged.
+
+Every score reports scored attempts versus planned attempts, plus setup skips and post-action failures. Compare runs with the same action set, repetition counts and coverage. Older `--rescore` inputs still work and report an unknown planned count when the historical file lacks it.
 
 ## Actions and budgets
 
 | Action | Issue | Effect the observer checks | p95 budget (ms) |
 | :--- | :--- | :--- | ---: |
-| `list_windows` | #3 | JSON list contains the workbook window | 200 |
-| `capabilities` | #3 | JSON object with a backend | 300 |
+| `list_windows` | — | JSON list contains the workbook window | 200 |
+| `capabilities` | — | JSON object with a backend | 300 |
 | `ax_find_substring` | #8 | `value: "Bold", limit: 1` returns the cell that reads exactly "Bold" (seeded after "ExtraBold" and "Bolder") | 5000 |
 | `ax_find_exact` | #8 | `exact: true` returns only "Bold" | 5000 |
-| `ax_find_empty` | #9 | text of an empty result parses as `[]` | 5000 |
+| `ax_find_empty` | — | text of an empty result parses as `[]` | 5000 |
 | `type_text_tab` | #6 | `"Item…\tPrice…\n"` fills two adjacent cells | 1000 |
-| `ax_find_value_hit` | #6 | a value search finds the text the observer just read in a cell (hit rate) | 5000 |
+| `ax_find_value_hit` | — | a value search finds the text the observer just read in a cell (hit rate) | 5000 |
 | `press_keys_dialog` | #2 | Ctrl+H opens exactly one Find and Replace; the reply is not an error | 1000 |
 | `element_press_modal` | #4 | Replace All opens the message box; the call returns without error | 3000 |
 | `set_value_format_type` | #5 | Format Cells → Custom → Type: reads "dd-mmm-yyyy" | 2000 |
 | `set_value_dv_source` | #5 | Data Validation → Source: reads the new list | 2000 |
 | `click_window_frame` | #11 | after `reset_session`, `frame: "window"` click selects the cell | 1000 |
-| `element_click_covered` | #11 | `element_click` on a cell under a topmost scratch window selects it. Report only, not scored (see round 5). | 1000 |
+| `element_click_covered` | — | Report only. `element_click` on a cell under a topmost scratch window selects it. See round 5. | 1000 |
 | `drag_background` | #7 | fill-handle drag fills to "Apr", or the reply says to rerun with `takeover: true` | 2000 |
-| `drag_takeover` | #7 | the same drag with `takeover: true` fills to "Apr" | 2000 |
+| `drag_takeover` | — | the same drag with `takeover: true` fills to "Apr" | 2000 |
 | `aliases` | #10 | `raise_window({target})` and `target: "window:<id>"` are accepted | 5000 |
-| `ax_find_within` | #9, turn 10 | `within: <group ref>` finds the checkbox "Pick i" in a 6-checkbox group of a 200-button scratch window, at the observer's bounds | 500 |
+| `ax_find_within` | — | `within: <group ref>` finds the checkbox "Pick i" in a 6-checkbox group of a 200-button scratch window, at the observer's bounds | 500 |
 | `uia_stall` | #3 | `ax_tree` on New Formatting Rule: `list_windows` during the stall answers within 1 s, and `ax_find` works again after the dialog closes | 40000 |
-| `delta` | #23, #25 | An unchanged capture has no image. A window-relative click changes the seeded patch. The crop contains the changed pixel, matches the observer's independent PNG at its reported offset, covers under 10% of the full frame, and preserves the input frame. | 3500 |
-| `gpu_blank` | #22 | A temp-profile Chromium data-URL app renders non-flat pixels before and after maximizing to the reserved taskbar edge. Both display selectors keep their input frames. A WinForms capture has no false blank note. Report-only until a pre-#22 build fails the fixture. | 6000 |
-| `save_as` | #2, #5 | After Save As in Notepad, reopening the uniquely named `%TEMP%` output returns the seeded contents. | 4000 |
-| `browser_chrome` | #20 | In a temp profile, the local page loads and its tab closes. The other seeded tab stays open. This exercises browser chrome without reproducing the original crowded tab-strip fault. | 5000 |
-| `appcontainer` | #27 | Calculator AX changes a distinct starting value to exactly `7`, or returns an actionable token-query refusal and leaves the display unchanged. | 3000 |
-| `menustrip` | #9 | The WinForms MenuStrip item changes a fixture label after the menu opens through accessibility. | 2500 |
-| `stale_refs` | #10, #11 | After closing the first of two same-title fixtures, the old button ref returns an error and the sibling's pixels remain unchanged. | 2000 |
-| `clipboard` | #14 | In a dedicated isolated desktop with an empty clipboard, the observer verifies the text round-trip and restores the empty clipboard only if the sequence and marker still match under the Windows clipboard lock. | 1500 |
+| `delta` | #23 | An unchanged capture has no image. A window-relative click changes the seeded patch. The crop contains the changed pixel, matches the observer's independent PNG at its reported offset, covers under 10% of the full frame, and preserves the input frame. | 3500 |
+| `gpu_blank` | — | Report only. A temp-profile Chromium data-URL app renders non-flat pixels at both sizes. Both display selectors keep their input frames. A WinForms capture has no false blank note. | 6000 |
+| `save_as` | — | After Save As in Notepad, reopening the uniquely named `%TEMP%` output returns the seeded contents. | 4000 |
+| `browser_chrome` | — | Browser workflow. A local page loads, Ctrl+W closes its tab, and the other seeded tab stays open. | 5000 |
+| `browser_crowded_close` | — | Report only. Press the Close control of a named inactive tab with 72 tabs open. Verify the exact 71 surviving target IDs and URLs. | 6000 |
+| `appcontainer` | — | Calculator AX workflow. The display changes to exactly `7` or an actionable token-query refusal leaves the display unchanged. The live run exercised the successful AX path. | 3000 |
+| `menustrip` | — | The scratch WinForms MenuStrip selection changes a fixture label. | 2500 |
+| `stale_refs` | — | After closing the first of two same-title fixtures, the old ref returns an error. The observer checks the sibling's pixels and zero click counter. | 2000 |
+| `clipboard` | — | In a dedicated isolated desktop with an empty clipboard, the observer verifies the text round-trip and restores the empty clipboard only if the sequence and marker still match under the Windows clipboard lock. | 1500 |
 
-The report tracks estimated input and output tokens per successful task, including calls from failed attempts and retries the harness makes. Text uses a four-character estimate and PNGs use the server's pixel-area estimate. It excludes native retries with no additional MCP payload.
+The report counts first-pass completions, recovered completions, expected safe refusals, failures and invalid attempts. Recovery includes scripted retries, harness restarts and successful fallbacks reported by the server. Per verified completion, it reports MCP tool calls, scripted retries, harness restarts, images, pixels and estimated tokens. Failed attempts contribute to the cost numerator. With zero verified completions, the per-completion values are `null`. Server-internal retries and restarts are `null` because the protocol exposes no counters. Text uses a four-character estimate and PNGs use the server's pixel-area estimate. The scripted harness makes no model calls.
 
-Foreground changes compare the visible foreground window at task start and end. These samples include fixture setup and can miss intermediate switches. The report counts explicit takeover requests and successful fallback replies separately. The AX report compares frame and text cost, recovers labelled refs from PNGs, and samples live ref resolution. The multi-monitor and DPI report skips a single-display desktop.
+Foreground changes compare the visible foreground window at task start and end. These samples include fixture setup and can miss intermediate switches. The report counts explicit takeover requests and successful fallback replies separately. The AX report resolves sampled refs against their roles and full seeded labels and counts lookup errors separately from mismatches. The multi-monitor and DPI report verifies a distinct colored marker on each display and skips a single-display desktop.
 
 ## Run it
 
@@ -66,15 +71,39 @@ Foreground changes compare the visible foreground window at task start and end. 
 3. Run `node test/scorecard.mjs` from the repo root. It writes `test/scorecard-results/<short sha>.json`.
 4. To score another build, extract it and pass its root: `git archive 2615f5a | tar -x -C %TEMP%/cc-score-v032`, then `node test/scorecard.mjs --server %TEMP%/cc-score-v032 --label 2615f5a`. The addon loads from the shared data folder, so no install is needed.
 5. `--only a,b` runs some actions; a partial run MUST NOT be compared with a full one.
-6. `--escape-gate` adds a report-only check. A human must start the gate and physically press Escape.
+6. `--escape-gate` adds a report-only check. A human must start the gate and physically press Escape. The scratch form must observe Shift go down and up for the gate to pass.
 7. Leave `--isolated-clipboard` off on a shared desktop. Use it only on a dedicated desktop without clipboard sharing or concurrent clipboard activity. The harness skips nonempty clipboards because it cannot restore arbitrary formats.
 
 ## Calibration
 
 - **Broken build:** a copy of the server with one deliberate regression should score below both unchanged runs by more than the noise band. Version 2 calibrates with `changes: true` returning a fresh full image. Earlier rounds removed the #6 Tab fix.
-- **Noise band:** two HEAD runs without changes give the band (`|run A − run B|`). A later round MUST NOT lower the score by more than it.
+- **Noise gate:** use a provisional band of ±0.5 points for both portable and same-machine local comparisons. Keep the full-precision scores and benchmark SHA-256 for two unchanged-harness runs. Scores near 100 compress the observed spread, so two near-ceiling runs alone cannot justify tightening the gate.
 
-## Version 2 results (2026-12-02, Windows)
+## Portable and local calibration (2026-12-02)
+
+All runs used the full action set with `--runs 2 --stall-runs 1`. The benchmark SHA-256 was `f1b5b0df34fa02abf03ce54b401f804955367c94883345402a7dea0b12a02f08`. The machine reported an i5-13600KF with 14 physical and 20 logical cores, AC power on the Ultimate Performance plan, Windows build `26300.10075`, and one 2560×1440 display at 96 DPI. The harness recorded native addon `19.3.0`, Chrome `158.0.8127.37`, Excel `16.0.20625.20142`, classic Notepad `10.0.26100.8457`, and Calculator `11.2607.0.0`.
+
+| Run | Portable, raw | Local speed, raw | Legacy, raw | Scored coverage | Local latency coverage |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Unchanged A, foreground-lock refusals | 93.8618925831202 | 85.49454427810946 | 94.45732774199291 | 45/46 | 19/22 |
+| Unchanged B | 100 | 95.06930923734878 | 99.94472697753265 | 45/46 | 21/22 |
+| Unchanged C | 100 | 94.73523109886746 | 99.89679402722881 | 45/46 | 21/22 |
+| Broken delta | 96.93094629156012 | 90.49586776859505 | 97.33201581027669 | 45/46 | 20/22 |
+
+B and C had identical harness and machine metadata. They differed by zero portable points and 0.334078 local-speed points. The ±0.5 gate stays provisional. Windows refused two drag takeovers and two raises in A, so the full set of unchanged runs exceeded that band. Treat foreground-lock failures as measured outcomes, and report them when judging a comparison.
+
+Unchanged run B recorded 33 first-pass completions, eight recoveries, four safe refusals, zero failures, and one clipboard setup skip. It averaged 2.11 MCP calls, 0.222 images, 97,477 pixels, and 309 estimated tokens per verified completion. It had zero scripted retries and harness restarts. Internal retry and restart counts were unavailable.
+
+The deliberately broken delta build returned a fresh full capture for `changes: true` and failed both delta attempts. The observer confirmed that the patch changed. Delta earned no local speed credit and reported no cost per completion because neither attempt verified a completion.
+
+## Round 2 safety and diagnostic checks
+
+- The two full five-repeat safety sweeps each closed five verified classic Notepad scratch documents and completed five fresh Calculator checks. The tabbed Notepad Close path was not exercised on this machine.
+- A separate probe minimized an owned Calculator window until it disappeared from the native listing. The scorecard detected the still-running process and skipped the action. The restored window's display remained at `0`. The probe then closed its own window.
+- The delta check passed on the current server and failed 0/2 on `b74a7c2`, the parent of the #23 fix. The direct crowded-tab probe stays report-only. It found an inactive zero-size Close control, and the observer rejected the response because the exact surviving tab set did not match.
+- The corrected AX check recovered 150/150 seeded labels. All eight sampled refs resolved against their full seeded titles and roles without lookup errors or mismatches.
+
+## Earlier version 2 legacy composite results (2026-12-02, Windows)
 
 The new action set was calibrated on the v0.8.0 server (`f4f1f15`) and native addon 19.3.0. Earlier scores use a different action set.
 
@@ -84,7 +113,7 @@ The new action set was calibrated on the v0.8.0 server (`f4f1f15`) and native ad
 | Unchanged C (`v2-head-c`) | 99.9 | 60.0 | 25.0 | 14.9 | 5/5 |
 | Delta replaced with full captures (`v2-broken-delta`) | 97.4 | 57.4 | 25.0 | 15.0 | 0/5 |
 
-The two v0.8.0 runs differed by less than 0.01 points before rounding. Run C also verified the Save As dialog's Win32 owner before entering the filename. Save As passed 5/5 in both runs. The broken build painted the patch but returned full screenshots for the comparison calls, and scored 2.5 displayed points below both unchanged runs.
+Run C added a Save As ownership guard after B. Those runs cannot estimate unchanged-harness noise. The broken build painted the patch but returned full screenshots for the comparison calls, and scored 2.5 displayed points below both runs.
 
 ### GPU proxy calibration
 
@@ -109,7 +138,7 @@ Both builds used native addon 19.3.0. The old build showed the seeded blue and y
 | Stale refs | 5/5 | 920 | 120 |
 
 - Delta used a 569×340 input frame. Each crop was 73×34 at `(37, 73)`, or 1.28% of the frame. All five unchanged captures returned no image, and the window-relative click preserved the frame.
-- AX frames cost about 4,000 estimated tokens versus 4,366 for text, a ratio of 0.916. The decoder recovered all 150 seeded labels and their ref strings. None of the eight sampled refs resolved to its matching label through `ax_element`.
+- AX frames cost about 4,000 estimated tokens versus 4,366 for text, a ratio of 0.916. The decoder recovered all 150 seeded labels and their ref strings. The original live-lookup check compared truncated tree labels to full labels and falsely reported 0/8.
 - The observer recorded one foreground change across 118 usable task-boundary samples in B, and zero across 120 in C. Each run had ten explicit takeover requests and 35 successful fallback replies.
 - Clipboard was skipped on the shared desktop. Multi-monitor/DPI was skipped with one display. The human Escape gate was left off.
 - A missing-server smoke test recorded one discovery failure and zero invalid runs. Rescoring `4ea9836.json` still returns 95.5.

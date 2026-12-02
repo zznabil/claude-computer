@@ -5,6 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { cropScale, decodePng, isUniform } from "../server/blank.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
+import { classifyAxLookup, ownNewWindow, seededTitle } from "./scorecard-checks.mjs";
+import { chromiumPath } from "./scorecard-machine.mjs";
 
 const formPath = fileURLToPath(new URL("./scorecard-form.ps1", import.meta.url));
 const clipboardPath = fileURLToPath(new URL("./scorecard-clipboard.ps1", import.meta.url));
@@ -18,20 +20,15 @@ const dimensions = pixels => `${pixels.width}x${pixels.height}`;
 const caps = { maxWidth: 1024, maxHeight: 600 };
 const sign = box => [box.x, box.y, box.width, box.height];
 const equalPixels = (a, b) => a && b && dimensions(a) === dimensions(b) && a.rgba.equals(b.rgba);
-const quote = s => `'${s.replace(/'/g, "''")}'`;
 
 export const V2_BUDGETS = {
-	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, appcontainer: 3000,
+	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, appcontainer: 3000,
 	menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
 };
 
 export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard }) {
 	const children = new Map();
-	const chrome = [process.env.PAOTUI_SCORECARD_CHROMIUM,
-		"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-		"C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-		"C:/Program Files/Google/Chrome/Application/chrome.exe",
-		"C:/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe"].find(file => file && existsSync(file));
+	const chrome = chromiumPath();
 	let sequence = 0;
 	const tag = name => `paotui-${process.pid}-${name}-${++sequence}`;
 	const check = (name, result) => record(name, V2_BUDGETS[name], result);
@@ -67,14 +64,66 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		`--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-background-mode",
 		"--disable-extensions", "--disable-session-crashed-bubble", ...args,
 	]);
+	const browserPages = async port => {
+		const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
+		if (!response.ok) throw new Error("Browser target listing failed");
+		return (await response.json()).filter(t => t.type === "page");
+	};
 	const foreground = target => wait(async () => (await windows()).find(w => w.id === target && w.focused), 2200);
 	const focus = async (target, node) => {
 		if ((await windows()).some(w => w.id === target && w.focused)) return true;
 		if (node?.ref) await ob.call("element_focus", { ref: node.ref });
 		return !!await foreground(target);
 	};
-	const activateTitle = w => execFileSync("powershell.exe", ["-NoProfile", "-Command",
-		`$shell=New-Object -ComObject WScript.Shell; [void]$shell.AppActivate(${quote(w.title)})`], { windowsHide: true, stdio: "ignore" });
+	const isLive = async w => (await windows()).some(current => current.id === w.id && current.pid === w.pid && current.app === w.app);
+	const calculatorPids = () => {
+		// The addon window listing omits minimized and cloaked HWNDs.
+		const list = execFileSync("powershell.exe", ["-NoProfile", "-Command",
+			"Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in 'CalculatorApp','Calculator','calc' } | ForEach-Object { $_.Id }"], { windowsHide: true, encoding: "utf8" }).trim();
+		if (list && !/^\d+(?:\r?\n\d+)*$/.test(list)) throw new Error("Calculator process listing was incomplete");
+		return list ? list.split(/\r?\n/).map(Number) : [];
+	};
+	const axNode = async (ref, client = ob.call) => parse(await client("ax_element", { ref, children: true }));
+	const exactButton = (children, title) => children?.filter(node => node.role === "button" && node.title === title) ?? [];
+	const notepadTabs = async w => {
+		const reply = await ob.call("ax_find", { target: w.id, role: "tab", limit: 100 });
+		const tabs = parse(reply);
+		if (reply.isError || !Array.isArray(tabs)) throw new Error("Observer could not enumerate Notepad tabs");
+		return tabs;
+	};
+	const closeScratchNotepad = async (w, child, names) => {
+		if (!await isLive(w)) return "scratch window already absent";
+		const allTabs = await notepadTabs(w);
+		const tabs = allTabs.filter(tab => names.includes(tab.title));
+		if (tabs.length === 1) {
+			const tab = tabs[0];
+			const item = await axNode(tab.ref);
+			const [button, extra] = exactButton(item?.children, "Close tab");
+			if (item?.node?.ref !== tab.ref || item.node.title !== tab.title || item.node.role !== "tab" || !button?.ref || extra || !await isLive(w))
+				return "cleanup skipped: scratch tab Close control could not be verified";
+			const closed = await ob.call("element_press", { ref: button.ref });
+			if (!await wait(async () => !await isLive(w) || !(await notepadTabs(w)).some(tab => names.includes(tab.title)), 1600))
+				return "cleanup incomplete: verified scratch tab remains";
+			return closed.isError ? "scratch tab disappeared after Close returned an error" : "closed verified scratch tab";
+		}
+		// The separate Windows system32 Notepad is a classic single-document process. No window-level action on packaged Notepad.
+		if (allTabs.length || child.pid !== w.pid || child.exitCode !== null) return "cleanup skipped: scratch tab identity is ambiguous";
+		const classicPath = path.join(process.env.SystemRoot ?? "C:/Windows", "System32", "notepad.exe").toLowerCase();
+		const classicIdentity = execFileSync("powershell.exe", ["-NoProfile", "-Command", "Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h,System.Text.StringBuilder name,int n);'; " +
+			`$name=New-Object Text.StringBuilder 128; [void][Scorecard.Native]::GetClassName([IntPtr]${Number(w.id)},$name,128); $name.ToString(); (Get-Process -Id ${child.pid} -ErrorAction Stop).Path`], { windowsHide: true, encoding: "utf8" }).trim().split(/\r?\n/);
+		if (classicIdentity[0] !== "Notepad" || classicIdentity[1]?.toLowerCase() !== classicPath)
+			return "cleanup skipped: no tab control and the process is not classic Notepad";
+		const own = (await windows()).find(current => current.id === w.id && current.pid === child.pid);
+		if (!own || !names.some(name => own.title === `${name} - Notepad`)) return "cleanup skipped: classic document identity changed";
+		const titlebars = parse(await ob.call("ax_find", { target: w.id, role: "titlebar", limit: 2 }));
+		const titlebar = titlebars?.length === 1 && await axNode(titlebars[0].ref);
+		const [button, extra] = exactButton(titlebar?.children, "Close");
+		if (!button?.ref || extra) return "cleanup skipped: classic document Close control could not be verified";
+		if (!(await windows()).some(current => current.id === own.id && current.pid === own.pid && current.title === own.title))
+			return "cleanup skipped: classic document identity changed before Close";
+		await ob.call("element_press", { ref: button.ref });
+		return await wait(async () => !await isLive(w), 1600) ? "closed verified classic scratch document" : "cleanup incomplete: verified classic document remains";
+	};
 	const positionBrowser = (target, maximize = false) => {
 		const command = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags); [DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr h,int n); [DllImport(\"user32.dll\")] public static extern bool IsZoomed(IntPtr h);'; " +
 			`$h=[IntPtr]${Number(target)}; [void][Scorecard.Native]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,19); ` +
@@ -170,9 +219,12 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 			const source = path.join(dir, `${name}.txt`), dest = path.join(dir, `${name}-saved.txt`);
 			const contents = `Scorecard Save As ${name}\r\nsecond line`;
 			writeFileSync(source, contents);
-			const existing = new Set((await windows()).map(w => w.id));
-			launch("notepad.exe", [source], false);
-			const w = await wait(async () => (await windows()).find(w => w.title.includes(name) && /notepad/i.test(w.app)));
+			const before = await windows();
+			if (!before.length) return skip("save_as", "empty pre-launch window listing cannot establish ownership");
+			const child = launch("notepad.exe", [source], false);
+			child.unref(); // A conservatively skipped cleanup must not hold the scorecard open.
+			const names = [`${name}.txt`, `${name}-saved.txt`];
+			const w = await wait(async () => ownNewWindow(before, await windows(), w => w.title === `${names[0]} - Notepad` && /notepad/i.test(w.app)));
 			if (!w) return skip("save_as", "scratch Notepad document did not open");
 			let dialog;
 			try {
@@ -180,7 +232,10 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				if (edit?.value?.replace(/\r\n/g, "\n").trimEnd() !== contents.replace(/\r\n/g, "\n")) return skip("save_as", "observer could not read the seeded scratch Notepad document");
 				await ob.call("element_focus", { ref: edit.ref });
 				if ((await ob.call("raise_window", { id: w.id })).isError) return skip("save_as", "observer could not raise the scratch Notepad window");
-				const existingDialogs = new Set((await windows()).map(win => win.id));
+				const ready = await windows();
+				if (!ready.some(current => current.id === w.id && current.pid === w.pid && current.title === w.title))
+					return skip("save_as", "scratch Notepad document changed before Save As");
+				const existingDialogs = new Set(ready.map(win => win.id));
 				const save = await call("press_keys", { target: w.id, keys: "ctrl+shift+s", takeover: true });
 				const dlg = await wait(async () => (await windows()).find(d => !existingDialogs.has(d.id) && d.pid === w.pid && /^Save As$/i.test(d.title)), 2600);
 				const owner = dlg && execFileSync("powershell.exe", ["-NoProfile", "-Command", "Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetAncestor(IntPtr h,uint flags);'; " +
@@ -198,21 +253,11 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				const saved = written && readFileSync(dest, "utf8").replace(/^\uFEFF/, "");
 				check("save_as", { call: combine(save, file, set, confirm.reply, submit), effect: saved === contents, note: written ? "saved file differed from seeded contents" : "output file missing" });
 			} finally {
-				const current = (await windows()).find(x => x.id === w.id && x.title.includes(name));
-				if (current) {
-					if (dialog && (await windows()).some(d => d.id === dialog.id && d.pid === dialog.pid && d.title === dialog.title)) await press(dialog.id, "escape");
-					// Notepad can reuse the user's window. Close only the uniquely named scratch tab.
-					activateTitle(current);
-					const edit = parse(await ob.call("ax_find", { target: current.id, role: "textfield", limit: 1 }))?.[0];
-					if (existing.has(current.id)) {
-						if (await focus(current.id, edit)) await press(current.id, "ctrl+w");
-					} else {
-						// WM_CLOSE is scoped to the newly created scratch HWND even when focus moved.
-						execFileSync("powershell.exe", ["-NoProfile", "-Command", "Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);'; " +
-							`[void][Scorecard.Native]::PostMessage([IntPtr]${Number(current.id)},16,[IntPtr]::Zero,[IntPtr]::Zero)`], { windowsHide: true, stdio: "ignore" });
-					}
-					if (!await wait(async () => !(await windows()).some(x => x.id === w.id && x.title.includes(name)), 1600)) throw new Error("scratch Notepad did not close");
+				if (dialog && await isLive(dialog)) {
+					const { node } = await find(dialog.id, "Cancel");
+					if (node?.role === "button") await ob.call("element_press", { ref: node.ref });
 				}
+				detail("save_as", { cleanup: await closeScratchNotepad(w, child, names) });
 			}
 		},
 		async browser_chrome() {
@@ -233,7 +278,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				if (!port || !w) return skip("browser_chrome", "owned Chromium window or its debug port did not appear");
 				const addressBar = (await find(w.id, "Address and search bar")).node;
 				if (!await focus(w.id, addressBar)) return skip("browser_chrome", "observer could not focus the owned Chromium address bar");
-				const pages = async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) })).json()).filter(t => t.type === "page");
+				const pages = () => browserPages(port);
 				const seeded = await wait(async () => { const list = await pages(); return list.length === 2 && list; });
 				if (!seeded) return skip("browser_chrome", "observer did not see both seeded Chromium tabs");
 				const address = await press(w.id, "ctrl+l", call);
@@ -248,30 +293,89 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				check("browser_chrome", { call: combine(address, typing, enter, ...(close ? [close] : [])), effect: !!closed, note: `landed=${!!landed} closed=${!!closed}` });
 			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
 		},
+		async browser_crowded_close() {
+			const action = "browser_crowded_close";
+			if (!chrome) return skip(action, "no Chromium binary found");
+			const name = tag("crowded");
+			const http = createServer((req, res) => {
+				res.setHeader("Content-Type", "text/html; charset=utf-8");
+				res.end(`<title>${name}-${Number(req.url.slice(1))}</title>`);
+			});
+			await new Promise(resolve => http.listen(0, "127.0.0.1", resolve));
+			const base = `http://127.0.0.1:${http.address().port}`;
+			const profile = path.join(dir, name);
+			const portFile = path.join(profile, "DevToolsActivePort");
+			const urls = Array.from({ length: 72 }, (_, i) => `${base}/${i}`);
+			const child = browser(profile, ["--remote-debugging-port=0", "--new-window", "--window-size=1000,650", ...urls]);
+			try {
+				const port = await wait(() => existsSync(portFile) && Number(readFileSync(portFile, "utf8").split("\n")[0]));
+				const w = await wait(async () => (await windows()).find(win => win.pid === child.pid && win.title.includes(name)));
+				if (!port || !w) return skip(action, "owned crowded Chromium fixture did not appear");
+				const addressBar = (await find(w.id, "Address and search bar")).node;
+				if (!await focus(w.id, addressBar)) return skip(action, "observer could not focus the owned crowded Chromium fixture");
+				const seeded = await wait(async () => {
+					const pages = await browserPages(port);
+					return pages.length === urls.length && urls.every(url => pages.some(page => page.url === url)) && pages;
+				}, 15_000);
+				if (!seeded) return skip(action, "observer could not verify all 72 seeded tabs");
+				const query = { target: w.id, role: "tab", title: `${name}-35`, exact: true, limit: 1 };
+				const expected = parse(await ob.call("ax_find", query))?.[0];
+				if (!expected?.ref || expected.selected === true || expected.focused === true || w.title.includes(`${name}-35`))
+					return skip(action, "observer could not verify the seeded inactive tab");
+				const discovery = await call("ax_find", query);
+				const tab = parse(discovery)?.[0];
+				if (!tab?.ref || tab.title !== expected.title) return discoveryFailure(action, discovery, "server did not discover the exact inactive tab");
+				const inspected = await call("ax_element", { ref: tab.ref, children: true });
+				const [button, extra] = exactButton(parse(inspected)?.children, "Close");
+				if (!button?.ref || extra) return discoveryFailure(action, combine(discovery, inspected), "server did not discover the tab's Close button");
+				const pressed = await call("element_press", { ref: button.ref });
+				const surviving = new Map(seeded.filter(page => page.url !== urls[35]).map(page => [page.id, page.url]));
+				const exactSurvivors = await wait(async () => {
+					const pages = await browserPages(port);
+					return pages.length === surviving.size && pages.every(page => surviving.get(page.id) === page.url);
+				}, 2100);
+				detail(action, { tabs: seeded.length, closeBounds: sign(button), exactSurvivors: !!exactSurvivors, reply: pressed.text.slice(0, 400) });
+				check(action, { call: combine(discovery, inspected, pressed), effect: !!exactSurvivors, note: pressed.text });
+			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
+		},
 		async appcontainer() {
-			const existing = new Set((await windows()).map(w => w.id));
-			launch("calc.exe", [], false);
-			const w = await wait(async () => (await windows()).find(w => !existing.has(w.id) && /^Calculator$/i.test(w.title)));
+			const calculator = w => /^Calculator$/i.test(w.title) && /^(?:Calculator|Application Frame Host)$/i.test(w.app);
+			const beforeWindows = await windows();
+			if (!beforeWindows.length || beforeWindows.some(w => /^Calculator$/i.test(w.title)) || calculatorPids().length)
+				return skip("appcontainer", "empty pre-launch listing or existing Calculator process makes ownership uncertain");
+			const launcher = launch("calc.exe", [], false);
+			launcher.unref();
+			const w = await wait(async () => ownNewWindow(beforeWindows, await windows(), calculator));
 			if (!w) return skip("appcontainer", "Calculator did not open a new scratch window");
+			const app = await wait(() => {
+				const pids = calculatorPids().filter(pid => pid !== launcher.pid || pid === w.pid);
+				return pids.length === 1 && pids[0];
+			}, 1400);
+			if (!app) return skip("appcontainer", "new Calculator window could not be matched to a unique new app process; no cleanup attempted");
+			const stillOwned = async () => await isLive(w) && calculatorPids().includes(app);
 			const readValue = async () => /^\s*- statictext "Display is ([^"\r\n]+)"/im.exec((await ob.call("ax_tree", { target: w.id })).text)?.[1];
 			const seven = (await find(w.id, "Seven")).node;
 			try {
-				if (!seven?.ref) return skip("appcontainer", "observer could not find Seven");
+				if (!seven?.ref || !await stillOwned()) return skip("appcontainer", "observer could not verify the owned Calculator and its Seven button");
 				await ob.call("element_focus", { ref: seven.ref });
 				const before = await readValue();
 				if (!before || before === "7") return skip("appcontainer", "scratch display did not start at a distinct readable value");
 				const { node, reply } = await find(w.id, "Seven", call);
 				if (!node?.ref) return discoveryFailure("appcontainer", reply, "server did not discover Seven");
+				if (!await stillOwned()) throw new Error("owned Calculator disappeared before the press");
 				const press = await call("element_press", { ref: node.ref });
 				const after = await readValue();
 				const refused = press.isError && after === before && /^PermissionDenied: (?:window|button) \d+ cannot receive synthetic input: cannot /.test(press.text)
 					&& /no input was sent/.test(press.text) && /AppContainer/.test(press.text) && /ax_find|ax_tree/.test(press.text);
 				check("appcontainer", { call: combine(reply, press), effect: after === "7", expectedRefusal: refused, note: `display ${before} -> ${after}; ${press.text}` });
 			} finally {
-				if (seven?.ref) await ob.call("element_focus", { ref: (await find(w.id, "Seven")).node?.ref });
-				const close = (await find(w.id, "Close Calculator")).node;
-				if (close?.ref) await ob.call("element_press", { ref: close.ref });
-				if (!await wait(async () => !(await windows()).some(x => x.id === w.id), 1800)) throw new Error("scratch Calculator did not close");
+				if (await stillOwned()) {
+					const digit = (await find(w.id, "Seven")).node;
+					if (digit?.ref) await ob.call("element_focus", { ref: digit.ref });
+					const close = (await find(w.id, "Close Calculator")).node;
+					if (close?.role === "button" && await stillOwned()) await ob.call("element_press", { ref: close.ref });
+					if (!await wait(async () => !await isLive(w), 1800)) throw new Error("scratch Calculator did not close");
+				}
 			}
 		},
 		async menustrip() {
@@ -341,45 +445,81 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				const observed = await ob.call("ax_tree", options);
 				const plain = await call("ax_tree", options);
 				const framed = await call("ax_tree", { ...options, format: "frames" });
-				const title = /^\s*-\s+\S+ "(Calibration row [^"]+)"/;
-				const expected = new Set(observed.text.split("\n").map(line => title.exec(line)?.[1]).filter(Boolean));
+				const row = /^\s*-\s+(checkbox) "Calibration row (\d+) with a unique detailed label/;
+				const expected = new Set(observed.text.split("\n").map(line => row.exec(line)?.[2]).filter(Boolean));
 				const pages = images(framed);
-				const matches = new Map(readAxRows(pages.map(readAxFrame)).flatMap(row => {
-					const name = title.exec(row.content)?.[1];
-					return row.ref && expected.has(name) ? [[name, row.ref]] : [];
+				const matches = new Map(readAxRows(pages.map(readAxFrame)).flatMap(decoded => {
+					const match = row.exec(decoded.content);
+					return decoded.ref && match && expected.has(match[2])
+						? [[match[2], { role: match[1], ref: decoded.ref, title: seededTitle(match[2]) }]] : [];
 				}));
 				const recalled = matches.size;
-				const candidates = [...matches];
+				const candidates = [...matches.values()];
 				const sample = candidates.filter((_, i) => i % Math.ceil(candidates.length / 8) === 0);
-				const validated = [];
-				for (const [name, ref] of sample) validated.push(parse(await call("ax_element", { ref }))?.node?.title === name);
+				const lookup = { resolved: 0, lookupError: 0, mismatch: 0 };
+				for (const expected of sample) {
+					const reply = await call("ax_element", { ref: expected.ref });
+					lookup[classifyAxLookup(reply, parse(reply)?.node, expected)]++;
+				}
 				detail("ax_frames", { pages: pages.length, textTokens: plain.tokens, frameTokens: framed.tokens, ratio: plain.tokens ? framed.tokens / plain.tokens : null,
 					refs: expected.size, recalled, recall: pages.length && expected.size ? recalled / expected.size : null,
-					resolvedSample: validated.filter(Boolean).length, sampleSize: sample.length });
-				check("ax_frames", { call: combine(plain, framed), effect: expected.size > 0 && (pages.length > 0 && recalled > 0 && validated.every(Boolean) || /returned text/.test(framed.text)) });
+					resolvedSample: lookup.resolved, lookupErrors: lookup.lookupError, mismatches: lookup.mismatch, sampleSize: sample.length });
+				check("ax_frames", { call: combine(plain, framed), effect: expected.size > 0 && (pages.length > 0 && recalled > 0 && lookup.resolved === sample.length || /returned text/.test(framed.text)) });
 			} finally { stop(scratch.child); }
 		},
 		async multi_monitor_dpi() {
 			const expected = parse(await ob.call("list_displays")) ?? [];
 			if (expected.length < 2) return skip("multi_monitor_dpi", "observer sees fewer than two displays");
-			const listing = await call("list_displays", {});
-			const got = parse(listing) ?? [];
-			const captures = [];
-			for (const display of expected) captures.push(await screenshot(`display:${display.id}`, { maxWidth: 640, maxHeight: 360 }, call));
-			const observed = expected.map((d, i) => ({ id: d.id, logical: sign(d), scale: d.scale, pixel: [d.pixelWidth, d.pixelHeight], frame: frame(captures[i]) }));
-			detail("multi_monitor_dpi", observed);
-			check("multi_monitor_dpi", { call: combine(listing, ...captures), effect: expected.every((d, i) => {
-				const g = got.find(g => g.id === d.id);
-				const img = image(captures[i]);
-				return g && img && frame(captures[i]) === dimensions(img) && img.width <= 640 && img.height <= 360
-					&& d.scale === g.scale && d.pixelWidth === g.pixelWidth && d.pixelHeight === g.pixelHeight && sign(d).every((v, j) => sign(g)[j] === v);
-			}) });
+			const options = { maxWidth: 640, maxHeight: 360 };
+			const samples = [];
+			const markerPresent = (img, { color, win, display }) => {
+				if (!img) return false;
+				const x = Math.floor((win.x - display.x + win.width / 2) * img.width / display.width);
+				const y = Math.floor((win.y - display.y + win.height / 2) * img.height / display.height);
+				if (x < 0 || y < 0 || x >= img.width || y >= img.height) return false;
+				const at = (y * img.width + x) * 4;
+				return color.every((component, channel) => Math.abs(component - img.rgba[at + channel]) < 8);
+			};
+			try {
+				for (const [index, display] of expected.entries()) {
+					const color = Buffer.from([(37 + index * 53) % 256, (211 + index * 97) % 256, (113 + index * 137) % 256]);
+					const scratch = await form(tag("display"), "-MarkerColor", `#${color.toString("hex")}`,
+						"-Left", String(display.x + Math.round(display.width / 3)), "-Top", String(display.y + Math.round(display.height / 3)));
+					const marker = { ...scratch, color, display };
+					samples.push(marker);
+					if (!marker.win) return skip("multi_monitor_dpi", "display marker did not appear");
+				}
+				for (const marker of samples) {
+					const seen = image(await screenshot(`display:${marker.display.id}`, options));
+					if (!markerPresent(seen, marker)) return skip("multi_monitor_dpi", "observer did not see the distinct marker on its intended display");
+				}
+				const listing = await call("list_displays", {});
+				const got = parse(listing) ?? [];
+				const captures = [];
+				const evidence = [];
+				for (const marker of samples) {
+					const d = marker.display;
+					const g = got.find(g => g.id === d.id);
+					const capture = await screenshot(`display:${d.id}`, options, call);
+					captures.push(capture);
+					const img = image(capture);
+					const geometry = g && img && frame(capture) === dimensions(img) && img.width <= options.maxWidth && img.height <= options.maxHeight
+						&& d.scale === g.scale && d.pixelWidth === g.pixelWidth && d.pixelHeight === g.pixelHeight && sign(d).every((v, j) => sign(g)[j] === v);
+					evidence.push({ id: d.id, logical: sign(d), scale: d.scale, pixel: [d.pixelWidth, d.pixelHeight], frame: frame(capture),
+						marker: marker.color.toString("hex"), markerSeen: markerPresent(img, marker), geometry: !!geometry });
+				}
+				detail("multi_monitor_dpi", evidence);
+				check("multi_monitor_dpi", { call: combine(listing, ...captures), effect: evidence.every(d => d.markerSeen && d.geometry) });
+			} finally { for (const marker of samples) stop(marker.child); }
 		},
 		async escape_gate() {
-			const scratch = await form(tag("escape"));
+			if (!process.stdin.isTTY) return skip("escape_gate", "a human and an interactive terminal are required");
+			const name = tag("escape");
+			const keyLog = path.join(dir, `${name}.keys`);
+			const scratch = await form(name, "-KeyLog", keyLog);
 			try {
 				const w = scratch.win;
-				if (!w || !process.stdin.isTTY) return skip("escape_gate", "a human and an interactive terminal are required");
+				if (!w) return skip("escape_gate", "the scratch key observer did not appear");
 				const patch = (await find(w.id, "Change patch")).node;
 				if (!patch) return skip("escape_gate", "scratch patch not found");
 				const reply = await import("node:readline/promises").then(async ({ createInterface }) => {
@@ -392,7 +532,13 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				if (!await foreground(w.id)) return skip("escape_gate", "scratch window could not get focus");
 				console.log("Press Escape now in the scratch window.");
 				const held = await call("hold_keys", { target: w.id, keys: "shift", duration: 5 });
-				check("escape_gate", { call: held, effect: held.isError && /UserStopped/.test(held.text), expectedRefusal: held.isError && /UserStopped/.test(held.text), note: held.text });
+				const balanced = await wait(() => {
+					const edges = existsSync(keyLog) ? readFileSync(keyLog, "utf8").trim().split(/\r?\n/) : [];
+					return edges[0] === "down" && edges.includes("up") && edges.at(-1) === "up";
+				}, 1000);
+				const stopped = held.isError && /UserStopped/.test(held.text);
+				check("escape_gate", { call: held, effect: !!balanced && stopped, expectedRefusal: !!balanced && stopped,
+					note: `scratch observed key-down and key-up=${!!balanced}; ${held.text}` });
 			} finally { stop(scratch.child); }
 		},
 	};

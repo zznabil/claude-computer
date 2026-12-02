@@ -1,4 +1,4 @@
-param([string]$Title, [switch]$WatchClicks)
+param([string]$Title, [switch]$WatchClicks, [string]$KeyLog, [string]$MarkerColor, [int]$Left, [int]$Top)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $form = New-Object Windows.Forms.Form
 $form.Text = $Title
@@ -6,6 +6,27 @@ $form.ClientSize = New-Object Drawing.Size(960, 540)
 $form.StartPosition = 'CenterScreen'
 $form.AutoScaleMode = 'None'
 $form.BackColor = [Drawing.Color]::Navy
+
+if ($MarkerColor) {
+    $form.FormBorderStyle = 'None'
+    $form.StartPosition = 'Manual'
+    $form.Location = New-Object Drawing.Point($Left, $Top)
+    $form.ClientSize = New-Object Drawing.Size(180, 120)
+    $form.TopMost = $true
+    $form.BackColor = [Drawing.ColorTranslator]::FromHtml($MarkerColor)
+    [void]$form.ShowDialog()
+    return
+}
+
+if ($KeyLog) {
+    $form.KeyPreview = $true
+    $form.Add_KeyDown({ param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq 'ShiftKey') { [IO.File]::AppendAllText($KeyLog, "down`n") }
+    })
+    $form.Add_KeyUp({ param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq 'ShiftKey') { [IO.File]::AppendAllText($KeyLog, "up`n") }
+    })
+}
 
 $patch = New-Object Windows.Forms.Button
 $patch.Text = 'Change patch'
