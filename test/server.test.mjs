@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import { decodePng, encodePng } from "../server/blank.mjs";
+import { tidyNativeError } from "../server/mcp.mjs";
 import { describeWindowMiss } from "../server/windows.mjs";
 
 process.env.PAOTUI_CALL_TIMEOUT_MS = "2000";
@@ -56,6 +57,33 @@ beforeEach(async () => {
 	impl = { listWindows: async () => [] };
 	sessions = [];
 	log = [];
+});
+
+test("#27 a native integrity query failure suggests AX and does not retry input", async () => {
+	for (const failure of ["cannot read process 27's integrity token", "cannot inspect process 27's integrity level"]) {
+		const refusal = `PermissionDenied: window 7 cannot receive synthetic input: ${failure}; no input was sent`;
+		impl.keyChord = async () => { throw new Error(refusal); };
+		await assert.rejects(start("press_keys", { target: "7", keys: "7" }), error => {
+			assert.equal(error.message, refusal);
+			const reply = tidyNativeError(error.message);
+			assert.equal(reply.split("\n")[0], refusal);
+			assert.match(reply, /AppContainer.*ax_find.*element_press.*verify.*AX/);
+			assert.match(reply, /Takeover uses the same integrity check/);
+			return true;
+		});
+	}
+	assert.equal(called("keyChord").length, 2);
+});
+
+test("#27 confirmed higher-integrity targets still receive the original refusal", async () => {
+	const refusal = "PermissionDenied: window 7 cannot receive synthetic input: process 27 runs at high integrity, above this process's medium integrity, so Windows UIPI discards input sent to it; run omp at the same integrity level to drive it";
+	impl.keyChord = async () => { throw new Error(refusal); };
+	await assert.rejects(start("press_keys", { target: "7", keys: "7", takeover: true }), error => {
+		assert.equal(error.message, refusal);
+		assert.equal(tidyNativeError(error.message), refusal);
+		return true;
+	});
+	assert.equal(called("keyChord").length, 1);
 });
 
 test("#24 ax_tree defaults to text and renders optional PNG frames with a summary", async () => {

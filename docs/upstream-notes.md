@@ -48,6 +48,16 @@ Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0
 
 **Native fix**: allow takeover without a window to hand focus back to, and report that focus was not handed back.
 
+## Windows: synthetic input is refused when target integrity cannot be read (#27)
+
+**Reported repro**. On Windows 11 build 26300, `press_keys` with `takeover: true` on a focused Hermes desktop window returned `PermissionDenied: … cannot read process … integrity token; no input was sent`. The installer's AppContainer access grant suggests a restricted process. The grant alone does not establish the window owner's token type. [paotui #27](https://github.com/zznabil/paotui/issues/27)
+
+**Native cause**. Win32 `uipi_block` already opens the target with `PROCESS_QUERY_LIMITED_INFORMATION`. It refuses synthetic input when it cannot read the target integrity and separately refuses targets whose integrity is confirmed higher than the caller's. Window input and the native button route use this check. [Pinned addon source](https://github.com/can1357/oh-my-pi/blob/v19.3.0/crates/natives/src/desktop/win32/window.rs#L511-L544)
+
+**Server mitigation**. The token-query refusal names AppContainer as a possibility and points to `ax_find` or `ax_tree`, `element_press`, and AX readback. Some controls require focus before they accept AX actions. Ask the user to perform the action if the AX route is unavailable. Takeover uses the same native check. The Calculator live test verified the AX route after focusing the digit button. It did not reproduce the token-query refusal.
+
+**Native follow-up**. Add actionable guidance for the unreadable-handle and unreadable-token diagnostics. Preserve the higher-integrity refusal and secure desktop checks. [oh-my-pi #21393](https://github.com/can1357/oh-my-pi/issues/21393)
+
 ## WinForms TreeView items have no names (2026-11-30, dogfood turn 8)
 
 **Repro:** a .NET Framework WinForms `TreeView` (class `SysTreeView32`) with nodes `Workspace > src > index.mjs, tools.mjs`, all expanded.
