@@ -15,7 +15,7 @@ const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
  */
 export function tidyNativeError(message) {
 	if (/^PermissionDenied: (?:window|button) \d+ cannot receive synthetic input: cannot (?:read process \d+'s integrity token|inspect process \d+'s integrity level); no input was sent(?=$|[. (])/.test(message))
-		return `${message}\nThe Windows addon could not verify the target's integrity. This can happen with AppContainer or other restricted processes. For an exposed control, find it with ax_find or ax_tree and try element_press, then verify the state with AX. If that route is unavailable, ask the user to perform the action. Takeover uses the same integrity check.`;
+		return `${message}\nThe Windows addon could not verify the target's integrity. This can happen with AppContainer or other restricted processes. Before any retry, read the current state with ax_find or ax_tree. If the action is still needed and the control is exposed, use element_focus (which can bring the window to the front), then try element_press once and verify the result with AX. If that attempt is refused or the AX route is unavailable, ask the user to perform the action manually. Takeover uses the same integrity check.`;
 
 	const why = /UI Automation|^Ax[A-Z]/.test(message)
 		? ": the native layer gave no error code; the control refused the action or is not reachable through UI Automation"

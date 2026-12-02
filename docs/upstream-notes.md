@@ -54,7 +54,7 @@ Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0
 
 **Native cause**. Win32 `uipi_block` already opens the target with `PROCESS_QUERY_LIMITED_INFORMATION`. It refuses synthetic input when it cannot read the target integrity and separately refuses targets whose integrity is confirmed higher than the caller's. Window input and the native button route use this check. [Pinned addon source](https://github.com/can1357/oh-my-pi/blob/v19.3.0/crates/natives/src/desktop/win32/window.rs#L511-L544)
 
-**Server mitigation**. The token-query refusal names AppContainer as a possibility and points to `ax_find` or `ax_tree`, `element_press`, and AX readback. Some controls require focus before they accept AX actions. Ask the user to perform the action if the AX route is unavailable. Takeover uses the same native check. The Calculator live test verified the AX route after focusing the digit button. It did not reproduce the token-query refusal.
+**Server mitigation**. Read the current state with `ax_find` or `ax_tree` before any retry. If the action is still needed, use `element_focus`, which can bring the window to the front. Try `element_press` once and verify the result with AX. Some button presses can hit the same native check. Ask the user to act manually if the attempt is refused or the AX route is unavailable. Takeover uses the same native check. The Calculator live test verified the AX route after focusing the digit button. It did not reproduce the token-query refusal.
 
 **Native follow-up**. Add actionable guidance for the unreadable-handle and unreadable-token diagnostics. Preserve the higher-integrity refusal and secure desktop checks. [oh-my-pi #21393](https://github.com/can1357/oh-my-pi/issues/21393)
 

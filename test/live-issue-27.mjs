@@ -23,6 +23,12 @@ const find = async (target, title) => {
 	assert(button?.ref, `The Calculator ${title} button is unavailable`);
 	return button;
 };
+const displayValue = async target => {
+	const tree = await call("ax_tree", { target });
+	const value = /^\s*- statictext "Display is ([^"\r\n]+)"/im.exec(tree)?.[1];
+	assert(value !== undefined, "The Calculator display value is unavailable through AX");
+	return value;
+};
 let scratch;
 
 try {
@@ -38,10 +44,11 @@ try {
 	const seven = await find(target, "Seven");
 	// UI Automation on ApplicationFrameWindow requires the window to have focus.
 	await call("element_focus", { ref: seven.ref });
+	const before = await displayValue(target);
+	assert.notEqual(before, "7", "The scratch Calculator must start at a value other than 7");
 	await call("element_press", { ref: seven.ref });
-	const display = await call("ax_tree", { target });
-	assert.match(display, /\bDisplay is 7\b/i);
-	console.log("PASS Calculator AX press changed the display to 7");
+	assert.equal(await displayValue(target), "7");
+	console.log(`PASS Calculator AX press changed the display from ${before} to exactly 7`);
 
 	const hermes = (await read("list_windows", { limit: 500 }))
 		.find(window => /^Hermes(?: Agent| Desktop)?$/i.test(window.title) || /^hermes(?:[- ](?:agent|desktop))?(?:\.exe)?$/i.test(window.app));

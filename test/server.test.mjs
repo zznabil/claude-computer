@@ -59,20 +59,30 @@ beforeEach(async () => {
 	log = [];
 });
 
-test("#27 a native integrity query failure suggests AX and does not retry input", async () => {
-	for (const failure of ["cannot read process 27's integrity token", "cannot inspect process 27's integrity level"]) {
-		const refusal = `PermissionDenied: window 7 cannot receive synthetic input: ${failure}; no input was sent`;
-		impl.keyChord = async () => { throw new Error(refusal); };
-		await assert.rejects(start("press_keys", { target: "7", keys: "7" }), error => {
+test("#27 a native integrity query failure suggests one focused AX attempt and does not retry input", async () => {
+	for (const [target, failure] of [
+		["window", "cannot read process 27's integrity token"],
+		["window", "cannot inspect process 27's integrity level"],
+		["button", "cannot read process 27's integrity token"],
+	]) {
+		const refusal = `PermissionDenied: ${target} 7 cannot receive synthetic input: ${failure}; no input was sent`;
+		impl.axPerform = impl.keyChord = async () => { throw new Error(refusal); };
+		const attempt = target === "button"
+			? start("element_press", { ref: "e7" })
+			: start("press_keys", { target: "7", keys: "7" });
+		await assert.rejects(attempt, error => {
 			assert.equal(error.message, refusal);
 			const reply = tidyNativeError(error.message);
 			assert.equal(reply.split("\n")[0], refusal);
-			assert.match(reply, /AppContainer.*ax_find.*element_press.*verify.*AX/);
+			assert.match(reply, /AppContainer.*Before any retry, read the current state with ax_find or ax_tree/);
+			assert.match(reply, /element_focus \(which can bring the window to the front\), then try element_press once and verify the result with AX/);
+			assert.match(reply, /If that attempt is refused .* ask the user to perform the action manually/);
 			assert.match(reply, /Takeover uses the same integrity check/);
 			return true;
 		});
 	}
 	assert.equal(called("keyChord").length, 2);
+	assert.equal(called("axPerform").length, 1);
 });
 
 test("#27 confirmed higher-integrity targets still receive the original refusal", async () => {
