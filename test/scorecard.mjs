@@ -8,7 +8,7 @@
 // Usage: node test/scorecard.mjs [--server <repo root>] [--label <name>]
 //          [--runs 5] [--stall-runs 2] [--only a,b] [--out <file>]
 //          [--stress-tab N] (adds N unscored Tab+text runs under UIA load)
-//          [--escape-gate] [--isolated-clipboard]
+//          [--escape-gate] [--isolated-clipboard] [--desktop quiet|contention|diagnostic]
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { pngDimensions } from "../server/blank.mjs";
 import { estimateImageTokens } from "../server/image-cost.mjs";
-import { EXCEL_OPEN_DIALOG_TIMEOUT_MS, excelCommand, excelOwnership } from "./scorecard-excel.mjs";
+import { excelCommand, excelOwnership } from "./scorecard-excel.mjs";
 import { scorecardV2, V2_BUDGETS } from "./scorecard-v2.mjs";
 import { failureAfterObservation, matchesObservedCell, refusalNote, scorecardNotes, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
@@ -40,7 +40,10 @@ const RUNS = Number(opt("runs", 5));
 const STALL_RUNS = Number(opt("stall-runs", 2));
 const STRESS_TAB = Number(opt("stress-tab", 0));
 const ESCAPE = argv.includes("--escape-gate");
-const ONLY = opt("only") ? new Set(opt("only").split(",")) : null;
+const desktopMode = opt("desktop", "diagnostic");
+if (!["quiet", "contention", "diagnostic"].includes(desktopMode)) throw new Error("Unknown desktop scenario");
+const ONLY = desktopMode === "contention" ? new Set(["press_keys_dialog"]) : opt("only") ? new Set(opt("only").split(",")) : null;
+const ownedPids = new Set();
 const git = (...a) => {
 	try {
 		return execFileSync("git", a, { cwd: serverRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -203,13 +206,7 @@ async function fixtureExcelDialog(title, control, ...args) {
 	const expected = await excel.expectDialog(title);
 	if (!expected) return undefined;
 	// Excel can block ExecuteMso until a modal closes, so observe its HWND concurrently.
-	let openingError;
-	void excelFixtureCommand("OpenDialog", "-Control", control, ...args).catch(error => { openingError = error; });
-	const dialog = await excel.waitDialog(expected, EXCEL_OPEN_DIALOG_TIMEOUT_MS, () => !!openingError);
-	if (!dialog && openingError) {
-		console.log(`Excel fixture could not open ${control}. ${openingError.message.slice(0, 180)}`);
-	}
-	return dialog;
+	return excel.dispatchDialog(expected, () => excelFixtureCommand("OpenDialog", "-Control", control, ...args));
 }
 async function select(name) {
 	const c = await cell(name);
@@ -446,6 +443,7 @@ const actions = {
 			const top = Math.round(target.y + target.height / 2 - 30);
 			cover = spawn("powershell.exe", ["-NoProfile", "-Command",
 				"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = '" + title + "'; $f.StartPosition = 'Manual'; $f.Location = New-Object System.Drawing.Point(" + left + "," + top + "); $f.Size = New-Object System.Drawing.Size(120,60); $f.TopMost = $true; $f.FormBorderStyle = 'None'; $f.Add_Shown({ $f.TopMost = $false; $f.TopMost = $true }); [void]$f.ShowDialog()"], { stdio: "ignore", windowsHide: false });
+			if (cover.pid) ownedPids.add(cover.pid);
 			const end = Date.now() + 5000;
 			while (Date.now() < end && !(coverWin = (await windows()).find(w => w.title === title))) await sleep(100);
 			// Shown re-applies TopMost: set before the form is shown, it is lost when Excel holds the foreground (round 6, J).
@@ -469,6 +467,7 @@ const actions = {
 				"$g = New-Object System.Windows.Forms.GroupBox; $g.Text = 'cc-score-panel'; $g.AccessibleName = 'cc-score-panel'; $g.Left = 580; $g.Top = 10; $g.Width = 280; $g.Height = 300; " +
 				"for ($i = 0; $i -lt 6; $i++) { $c = New-Object System.Windows.Forms.CheckBox; $c.Text = 'Pick ' + $i; $c.Left = 10; $c.Top = 20 + $i * 25; $g.Controls.Add($c) }; " +
 				"$f.Controls.Add($g); [void]$f.ShowDialog()"], { stdio: "ignore" });
+			if (panel.pid) ownedPids.add(panel.pid);
 			panelWin = parse(await ob.call("list_windows", { title, wait: 10000 }))?.[0];
 		}
 		const groupQuery = { title: "cc-score-panel", exact: true };
@@ -662,20 +661,52 @@ for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs",
 	harnessHash.update(readFileSync(path.join(here, "test", file), "utf8").replace(/\r\n/g, "\n")).update("\0");
 const harnessSha256 = harnessHash.digest("hex");
 const activity = {};
-let failure, v2, machine;
+const desktop = { mode: desktopMode, disruptions: [] };
+const census = async (args = []) => {
+	const value = await excelCommand("Inventory", args);
+	if (value.status !== "inventory" || !Array.isArray(value.processes)) throw new Error(value.reason ?? "Process inventory unavailable");
+	return value.processes;
+};
+const processKey = process => `${process.pid}:${process.started}`;
+const counts = processes => Object.fromEntries(["excel", "chromium"].map(kind => [kind, processes.filter(p => p.kind === kind).length]));
+const describeHolder = holder => holder ? { id: holder.id, pid: holder.pid, title: holder.title, app: holder.app } : null;
+let failure, v2, machine, beforeProcesses, leakCheck, excelBirth, desktopWindow;
+console.log(`Desktop scenario declared: ${desktopMode}`);
 try {
+	beforeProcesses = await census();
+	console.log(`Scorecard processes before: ${JSON.stringify(counts(beforeProcesses))}`);
 	ob = startServer(here);
 	if (!(await ob.init()).result) throw new Error("observer did not initialize");
 	const initialized = await restartUt();
 	machine = machineMetadata({ excel: EXCEL, displays: parse(await ob.call("list_displays", {})), serverRoot, harnessSha256 });
 	v2 = scorecardV2({ ob, call: (...args) => ut.call(...args), parse, windows, wait, sleep, dir, record, detail: addDetail,
 		isolatedClipboard: argv.includes("--isolated-clipboard") });
+	if (desktopMode !== "diagnostic") {
+		desktop.inputAtStart = await excelCommand("Desktop", []);
+		if (desktop.inputAtStart.name !== "Default") throw new Error("The input desktop is locked or unavailable");
+	}
+	const prepareDesktop = async contention => {
+		const win = await v2.desktopProbe(contention);
+		if (!win) throw new Error("Owned desktop control window did not appear");
+		desktopWindow = win;
+		const isActive = async () => (await windows()).find(w => w.id === win.id && w.focused);
+		let active = await isActive();
+		if (!active) {
+			await ob.call("raise_window", { id: win.id });
+			active = await wait(isActive, 2000);
+		}
+		desktop.initialHolder = describeHolder(active ?? (await windows()).find(w => w.focused));
+		if (!active) desktop.disruptions.push({ phase: "control", holder: desktop.initialHolder });
+	};
+	if (desktopMode === "quiet") await prepareDesktop(false);
 	const useExcel = BASE_ORDER.some(([name, n]) => want(name) && n > 0 && name !== "ax_find_within");
 	if (initialized.result && useExcel) {
 		excelCreated = { status: "left-open", reason: "Excel startup identity could not be verified" };
 		const created = await excelCommand("Create", ["-Workbook", wbPath, "-ExcelPath", EXCEL]);
 		excelCreated = created;
 		if (created.status !== "created") throw new Error(created.reason);
+		excelBirth = created;
+		ownedPids.add(created.pid);
 		excelCreated = { status: "left-open", reason: "The scorecard workbook HWND could not be verified" };
 		xl = await wait(async () => (await windows()).find(w => w.pid === created.pid && w.title === `${wbName} - Excel`), 10_000);
 		if (!xl) throw new Error(excelCreated.reason);
@@ -690,16 +721,25 @@ try {
 		excelFixtureCommand = command;
 		excel = excelOwnership({ id: xl.id, title: xl.title,
 			inspect: checkBook => command(checkBook ? "InspectBook" : "Inspect"),
-			closeDialog: (id, dialogs) => command("CloseDialog", "-Dialog", id, "-Dialogs", Buffer.from(JSON.stringify(dialogs)).toString("base64")),
+			closeDialog: (id, dialogs, directOnly) => command("CloseDialog", "-Dialog", id, "-Dialogs", Buffer.from(JSON.stringify(dialogs)).toString("base64"),
+				...(directOnly ? ["-DirectDialogOnly"] : [])),
 			closeWorkbook: () => command("CloseWorkbook"), wait, sleep });
 		await sleep(1500);
 	}
-	const foreground = async () => (await windows().catch(() => [])).find(w => w.focused)?.id;
+	if (desktopMode === "contention") await prepareDesktop(true);
+	const foreground = async () => (await windows().catch(() => [])).find(w => w.focused);
+	const sample = (name, attempt, phase, holder) => {
+		if (desktopMode === "diagnostic") return;
+		const controlled = desktopMode === "contention" ? holder?.id === desktopWindow?.id
+			: holder && (ownedPids.has(holder.pid) || v2.ownedPids.has(holder.pid));
+		if (!controlled || desktopMode === "contention") desktop.disruptions.push({ action: name, attempt, phase, controlled: !!controlled, holder: describeHolder(holder) });
+	};
 	for (const [name, n] of ORDER) {
 		if (!want(name) || n === 0) continue;
 		for (let i = 0; i < n; i++) {
 			const first = results[name]?.runs.length ?? 0;
 			const before = await foreground();
+			sample(name, i + 1, "before", before);
 			measured = startActivity();
 			try {
 				if (initialized.result && excel && name in actions && !["ax_find_within", "capabilities"].includes(name) && !await excel.ensure()) {
@@ -713,7 +753,8 @@ try {
 				runs[first] = failureAfterObservation({ note, calls: measured.calls, prior: runs[first] });
 			} finally {
 				const after = await foreground();
-				(activity[name] ??= []).push(recordActivity(measured, results[name]?.runs[first], before && after ? before !== after : null));
+				sample(name, i + 1, "after", after);
+				(activity[name] ??= []).push(recordActivity(measured, results[name]?.runs[first], before && after ? before.id !== after.id : null));
 				measured = undefined;
 			}
 		}
@@ -723,14 +764,36 @@ try {
 } catch (error) {
 	failure = String(error?.stack ?? error);
 } finally {
+	if (desktopMode !== "diagnostic") {
+		desktop.inputAtEnd = await excelCommand("Desktop", []).catch(error => ({ error: error.message }));
+	}
 	v2?.cleanup();
 	if (panel) try { execFileSync("taskkill", ["/T", "/F", "/PID", String(panel.pid)], { stdio: "ignore" }); } catch {}
 	ob?.kill();
 	ut?.kill();
 	excelCleanup = excel ? await excel.cleanup() : excelCreated;
-	if (excelCleanup?.status === "left-open") {
+	try {
+		const args = excelBirth ? ["-ExcelPid", String(excelBirth.pid), "-Started", excelBirth.started] : [];
+		const baseline = new Set((beforeProcesses ?? []).map(processKey));
+		let after, residual;
+		await wait(async () => {
+			after = await census(args);
+			residual = after.filter(candidate => !baseline.has(processKey(candidate)));
+			return residual.length === 0;
+		}, 3500);
+		leakCheck = { before: beforeProcesses ? counts(beforeProcesses) : null, after: counts(after), failureToClean: residual };
+		console.log(`Scorecard processes after: ${JSON.stringify(leakCheck.after)}`);
+		for (const entry of residual) console.error(`Failure to clean ${entry.kind} PID ${entry.pid}: ${JSON.stringify(entry.titles)}`);
+	} catch (error) {
+		leakCheck = { before: beforeProcesses ? counts(beforeProcesses) : null, error: error.message };
+		console.error(`Failure to verify process cleanup: ${error.message}`);
+	}
+	desktop.qualified = desktopMode === "quiet" && desktop.inputAtStart?.name === "Default" &&
+		desktop.inputAtEnd?.name === "Default" && desktop.disruptions.length === 0 &&
+		leakCheck.after?.excel === 0 && leakCheck.after?.chromium === 0;
+	if (excelCleanup?.status === "left-open" || leakCheck.error || leakCheck.failureToClean?.length) {
 		retainedTemp = dir;
-	console.log(`Excel left open: ${excelCleanup.reason}. Temporary files retained at ${dir}`);
+		console.log(`${excelCleanup?.reason ?? "Process cleanup incomplete"}. Temporary files retained at ${dir}`);
 	} else if (excelCleanup?.status === "scratch-closed" &&
 		(excelCleanup.remainingWorkbooks !== 0 || excelCleanup.remainingProtectedViews !== 0)) {
 		retainedTemp = dir;
@@ -752,7 +815,7 @@ const overall = summarizeActivity(Object.entries(activity).filter(([name]) => !U
 if (machine) machine.addonLoadedVersions = [...loadedAddons].sort();
 const out = { label: LABEL, server: serverRoot, commit: opt("build-commit", git("rev-parse", "HEAD")), harnessSha256, started, finished: new Date().toISOString(),
 	runs: RUNS, stallRuns: STALL_RUNS, gpuProxyQualified: !UNSCORED.gpu_blank, issues: Object.fromEntries(Object.keys(results).map(name => [name, ISSUES[name]])),
-	machine, reporting, overall, ...(excelCleanup ? { excelCleanup } : {}), ...(retainedTemp ? { retainedTemp } : {}),
+	machine, reporting, overall, desktop, leakCheck, ...(excelCleanup ? { excelCleanup } : {}), ...(retainedTemp ? { retainedTemp } : {}),
 	...(failure ? { failure } : {}), ...score() };
 mkdirSync(path.dirname(OUT), { recursive: true });
 writeFileSync(OUT, JSON.stringify(out, null, 1) + "\n");
@@ -766,3 +829,5 @@ if (failure) {
 	console.error(failure);
 	process.exit(1);
 }
+if (leakCheck.error || leakCheck.failureToClean?.length || excelCleanup?.status === "left-open" ||
+	(desktopMode === "quiet" && !desktop.qualified)) process.exitCode = 1;

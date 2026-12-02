@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Create','Inspect','InspectBook','OpenDialog','CloseDialog','CloseWorkbook')][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet('Create','Inspect','InspectBook','OpenDialog','CloseDialog','CloseWorkbook','Inventory','Desktop')][string]$Mode,
     [string]$Workbook,
     [string]$ExcelPath,
     [int]$ExcelPid,
@@ -9,6 +9,7 @@ param(
     [string]$Proxy,
     [string]$Dialogs,
     [long]$Dialog,
+    [switch]$DirectDialogOnly,
     [ValidateSet('ReplaceDialog','FormatCellsNumberDialog','DataValidation')][string]$Control,
     [ValidateSet('A1','A12')][string]$Cell
 )
@@ -21,6 +22,20 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public static class ScorecardExcel {
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder name, int length, out int needed);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+
+    public static string InputDesktop() {
+        var desktop = OpenInputDesktop(0, false, 1);
+        if (desktop == IntPtr.Zero) return null;
+        try {
+            var name = new StringBuilder(256);
+            int needed;
+            return GetUserObjectInformation(desktop, 2, name, name.Capacity * 2, out needed) ? name.ToString() : null;
+        } finally { CloseDesktop(desktop); }
+    }
     public delegate bool Visit(IntPtr hwnd, IntPtr data);
     [DllImport("user32.dll")] public static extern bool EnumWindows(Visit visit, IntPtr data);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, Visit visit, IntPtr data);
@@ -121,20 +136,21 @@ function DialogProxy($all, $root) {
     if ($proxy.Count -eq 1) { $proxy[0].id }
 }
 
-function CheckWindows($allowed) {
+function CheckWindows($allowed, [switch]$DirectOnly) {
     $all = @(InstanceWindows)
     $root = @($all | Where-Object { $_.id -eq "$Hwnd" -and $_.kind -eq 'XLMAIN' -and $_.owner -eq '0' -and $_.title -ceq $Title })
     if ($root.Count -ne 1) { throw 'Scratch workbook HWND is missing or changed' }
     $proxyId = DialogProxy $all $root[0]
-    if ($Proxy -ne "$proxyId") { throw 'Excel dialog owner identity changed' }
+    if (!$DirectOnly -and $Proxy -ne "$proxyId") { throw 'Excel dialog owner identity changed' }
     $current = @(RelevantWindows $all $proxyId $root[0])
     foreach ($w in $current) {
         if ($w.id -eq "$Hwnd") { continue }
+        if ($DirectOnly -and $w.id -ne "$Dialog") { continue }
         $known = @($allowed | Where-Object {
             $_.id -eq $w.id -and $_.owner -eq $w.owner -and $_.kind -ceq $w.kind -and
                 $_.thread -eq $w.thread -and $_.title -ceq $w.title -and
                 ($_.owners -join ',') -eq ($w.owners -join ',') -and
-                ($w.owners -contains "$Hwnd" -or ($proxyId -and $_.proxy -eq $proxyId -and $w.owners -contains $proxyId))
+                ($w.owners -contains "$Hwnd" -or (!$DirectOnly -and $proxyId -and $_.proxy -eq $proxyId -and $w.owners -contains $proxyId))
         })
         if ($known.Count -ne 1) { throw "Unknown Excel window in scratch process (HWND $($w.id), class $($w.kind), owner $($w.owner))" }
     }
@@ -219,6 +235,30 @@ function WriteScratchWorkbook {
 
 try {
     switch ($Mode) {
+        'Desktop' {
+            @{status='desktop'; name=[ScorecardExcel]::InputDesktop(); foreground=[ScorecardExcel]::GetForegroundWindow().ToInt64().ToString()} |
+                ConvertTo-Json -Compress
+        }
+        'Inventory' {
+            $processes = @(Get-CimInstance Win32_Process -Filter "Name='EXCEL.EXE' OR Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe' OR Name='chromium.exe'")
+            $fixtures = foreach ($candidate in $processes) {
+                $excel = $candidate.Name -ieq 'EXCEL.EXE'
+                $trackedExcel = $excel -and $ExcelPid -eq $candidate.ProcessId -and "$($candidate.CreationDate.ToUniversalTime().Ticks)" -eq $Started
+                $marked = if ($excel) {
+                    $candidate.CommandLine -match '(?i)[\\/]cc-scorecard-[^\\/"\s]+[\\/]scorecard-\d+\.xlsx(?:["\s]|$)'
+                } else {
+                    $candidate.CommandLine -match '(?i)--user-data-dir=.*?[\\/]cc-scorecard-[^\\/"\s]+[\\/]'
+                }
+                if (!$trackedExcel -and !$marked) { continue }
+                @{
+                    pid=$candidate.ProcessId
+                    started=$candidate.CreationDate.ToUniversalTime().Ticks.ToString()
+                    kind=$(if ($excel) { 'excel' } else { 'chromium' })
+                    titles=@([ScorecardExcel]::Windows($candidate.ProcessId) | Where-Object { $_.visible -or ($_.kind -eq 'XLMAIN' -and $_.title) } | ForEach-Object { $_.title } | Sort-Object -Unique)
+                }
+            }
+            @{status='inventory'; processes=@($fixtures | Where-Object { $null -ne $_ })} | ConvertTo-Json -Depth 4 -Compress
+        }
         'Create' {
             WriteScratchWorkbook
             $process = Start-Process -FilePath $ExcelPath -ArgumentList '/x', ("`"$Workbook`"") -PassThru
@@ -249,7 +289,7 @@ try {
         }
         'CloseDialog' {
             $allowed = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Dialogs)))
-            $current = @(CheckWindows $allowed)
+            $current = @(CheckWindows $allowed -DirectOnly:$DirectDialogOnly)
             $dialogId = $Dialog.ToString()
             if ($Dialog -eq $Hwnd -or $dialogId -notin $allowed.id) { throw 'Dialog was not tracked' }
             if ($dialogId -notin $current.id) { Result 'absent' ''; break }
@@ -272,11 +312,13 @@ try {
 } finally {
     foreach ($reference in @($book, $document, $app)) {
         if ($null -ne $reference -and [Runtime.InteropServices.Marshal]::IsComObject($reference)) {
-            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($reference)
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($reference)
         }
     }
     # Release temporary COM wrappers from chained property calls as well.
     $book = $document = $app = $reference = $null
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }

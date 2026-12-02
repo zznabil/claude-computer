@@ -68,16 +68,52 @@ Foreground changes compare the visible foreground window at task start and end. 
 
 1. Unlock the screen; the suite needs a foreground window for takeover.
 2. Close nothing. The suite closes only its verified scratch workbook. An instance with other workbooks stays running.
-3. Run `node test/scorecard.mjs` from the repo root. It writes `test/scorecard-results/<short sha>.json`.
+3. For a gate run, predeclare an unlocked and quiet desktop with `node test/scorecard.mjs --desktop quiet --runs 2`. Leave input to the harness while it runs. It verifies the input desktop at both ends, samples owned foreground windows around attempts, and requires zero fixture processes after cleanup. The default mode is diagnostic.
 4. To score another build, extract it and pass its root: `git archive 2615f5a | tar -x -C %TEMP%/cc-score-v032`, then `node test/scorecard.mjs --server %TEMP%/cc-score-v032 --label 2615f5a`. The addon loads from the shared data folder, so no install is needed.
 5. `--only a,b` runs some actions; a partial run MUST NOT be compared with a full one.
 6. `--escape-gate` adds a report-only check. A human must start the gate and physically press Escape. The scratch form must observe Shift go down and go up at least 150 ms before the five-second hold would have completed.
 7. Leave `--isolated-clipboard` off on a shared desktop. Use it only on a dedicated desktop without clipboard sharing or concurrent clipboard activity. The harness skips nonempty clipboards because it cannot restore arbitrary formats.
 
+8. Run `node test/scorecard.mjs --desktop contention --runs 1` separately. An owned fixture holds the foreground during the scored Ctrl+H probe. The JSON retains its identity and the tool's refusal, if any.
+
 ## Calibration
 
 - **Broken build:** a copy of the server with one deliberate regression should score below both unchanged runs in the portable metric. Version 2 calibrates with `changes: true` returning a fresh full image. For local speed, compare only matched success-latency coverage. A failed action contributes no latency sample. Earlier rounds removed the #6 Tab fix.
 - **Noise gate:** use provisional bands of ±0.5 portable points and ±0.75 same-machine local-speed points. Repeat the noise-bound measurements across sessions before treating either band as established. Keep the full-precision scores and benchmark SHA-256 for two unchanged-harness runs. Scores near 100 compress the observed spread, so two near-ceiling runs alone cannot justify tightening the gate.
+
+## Round 6 desktop and cleanup verification
+
+The harness inventories scorecard Excel and Chromium processes before and after each run. It reports newly remaining PIDs and window titles as cleanup failures. The focused cleanup probe closed the scratch workbook and released the COM references, then found an empty Excel window still running. The shared-desktop harness leaves that process open because a new workbook can arrive between a zero-workbook read and an application-wide quit.
+
+An uncertain Excel dispatch stops later Excel actions. The reconciliation window keeps the original owner, title and dispatch timestamps. Cleanup can cancel the observed dialog through the verified HWND. Browser results record active targets, surviving target IDs and URLs, foreground windows, the full Ctrl+W reply and any keydown events delivered to the scratch page.
+
+| Run | Portable | Scored coverage | Excel before → after | Chromium before → after | New cleanup failure |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Focused workbook close | 100 | 1/1 | 0 → 1 | 0 → 0 | PID 9892, Excel |
+| Quiet declared, full `--runs 2` | 88.235294 | 42/45 | 1 → 2 | 0 → 0 | PID 40348, Excel |
+| Deliberate contention | 29.411765 | 1/1 | 2 → 3 | 0 → 0 | PID 36232, Excel |
+| Browser diagnostic, before selecting the start tab | 29.411765 | 2/2 | 3 → 3 | 0 → 0 | None |
+| Browser diagnostic, verified start tab | 29.411765 | 2/2 | 3 → 3 | 0 → 0 | None |
+
+The full-action harness SHA-256 was `813a5850438a123afbb8bb1f7bb5e1b0f4522e1928682510c9b63b14cf05d3ba`. The focused browser recheck and the final three unit suites ran after the final reconciliation and tab-selection changes.
+
+The full run was on the unlocked Default input desktop, but Brave and Orca held the foreground during several attempts. The owned competing window held foreground at the start of the contention attempt. Orca held it when Ctrl+H was refused. Neither run qualified as a quiet gate.
+
+| Run | Action | Failure or setup skip |
+| :--- | :--- | :--- |
+| Full | `ax_find_substring` | One result ranked ExtraBold above Bold. |
+| Full | `press_keys_dialog` | Brave held foreground when Windows refused activation. |
+| Full | `drag_takeover` | Orca and Brave held foreground on the two refusals. |
+| Full | `aliases` | Orca held foreground when Windows refused the raise. |
+| Full | `gpu_blank` | The owned Chromium app window did not appear. |
+| Full | `browser_chrome` | The owned Chromium window or debugging port did not appear. |
+| Full | `browser_crowded_close` | The owned crowded-tab fixture did not appear. |
+| Full | `appcontainer` | The harness could not establish Calculator ownership. |
+| Full | `clipboard` | The shared desktop did not meet the isolation requirement. |
+| Full | `multi_monitor_dpi` | The observer saw one display. |
+| Contention | `press_keys_dialog` | The owned fixture lost foreground to Orca before Windows refused Ctrl+H. |
+| Browser diagnostic | `browser_chrome` | Brave initially selected keep. Navigation replaced that tab. Ctrl+W reported a takeover send while both target IDs stayed open. |
+| Browser diagnostic, verified start tab | `browser_chrome` | The start target navigated and remained active. The keep and landed targets both survived a reported Ctrl+W send with the owned window in foreground. The scratch page reported no keydown. The native delivery failure remains unconfirmed. |
 
 ## Round 5 workbook-only cleanup (2026-12-02)
 
@@ -90,7 +126,7 @@ The scorecard regressions use fake adapters and no wall-clock waits. The server 
 | Full action set | Portable, raw | Local speed, raw | Legacy, raw | Scored coverage | Local latency coverage |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Two attempts per action before fixture watch adjustment | 87.16577540106952 | 95.35381983353273 | 87.89606582207777 | 43/44 | 16/21 |
-| Final, one attempt per action | 87.5432525951557 | 95.47501874448825 | 88.39149986924716 | 17/23 | 12/16 |
+| Diagnostic, one attempt per action | 87.5432525951557 | 95.47501874448825 | 88.39149986924716 | 17/23 | 12/16 |
 
 The two-attempt run closed the scratch workbook and reported zero remaining workbooks. Its Ctrl+H refusal named Brave as the foreground holder. The final run named Orca. Data Validation appeared after the fixture watch ended in the final run, so the guard left the Excel instance and temporary files in place. A focused recheck on the final harness closed the scratch workbook and reported zero remaining workbooks.
 

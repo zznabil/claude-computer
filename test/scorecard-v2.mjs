@@ -33,6 +33,7 @@ export const V2_BUDGETS = {
 export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard,
 	spawnProcess = spawn, stopProcess = terminateTree, rootOwner = windowOwner }) {
 	const children = new Map();
+	const ownedPids = new Set();
 	const chrome = chromiumPath();
 	let sequence = 0;
 	const tag = name => `paotui-${process.pid}-${name}-${++sequence}`;
@@ -45,7 +46,10 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 	const launch = (exe, args) => {
 		const child = spawnProcess(exe, args, { stdio: "ignore" });
 		child.on("error", () => {});
-		if (child.pid) children.set(child.pid, child);
+		if (child.pid) {
+			children.set(child.pid, child);
+			ownedPids.add(child.pid);
+		}
 		return child;
 	};
 	const stop = child => {
@@ -222,9 +226,30 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		async browser_chrome() {
 			if (!chrome) return skip("browser_chrome", "no Chromium binary found");
 			const name = tag("tabs");
+			const visibility = new Map();
+			const keys = [];
 			const http = createServer((req, res) => {
+				const request = new URL(req.url, "http://localhost");
+				if (request.pathname === "/visibility") {
+					visibility.set(request.searchParams.get("page"), request.searchParams.get("visible") === "true");
+					res.writeHead(204).end();
+					return;
+				}
+				if (request.pathname === "/key") {
+					keys.push(Object.fromEntries(request.searchParams));
+					res.writeHead(204).end();
+					return;
+				}
 				res.setHeader("Content-Type", "text/html; charset=utf-8");
-				res.end(`<title>${name}-${req.url.slice(1)}</title><h1>${name}-${req.url.slice(1)}</h1>`);
+				res.end(`<title>${name}-${request.pathname.slice(1)}</title><h1>${name}-${request.pathname.slice(1)}</h1>
+					<script>
+					const report = () => fetch('/visibility?' + new URLSearchParams({ page: location.pathname, visible: !document.hidden }), { keepalive: true }).catch(() => {});
+					document.addEventListener('visibilitychange', report);
+					document.addEventListener('keydown', event => {
+						fetch('/key?' + new URLSearchParams({ page: location.pathname, key: event.key, ctrl: event.ctrlKey }), { keepalive: true }).catch(() => {});
+					});
+					report();
+					</script>`);
 			});
 			await new Promise(resolve => http.listen(0, "127.0.0.1", resolve));
 			const url = `http://127.0.0.1:${http.address().port}`;
@@ -235,21 +260,46 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				const port = await wait(() => existsSync(portFile) && Number(readFileSync(portFile, "utf8").split("\n")[0]));
 				const w = await wait(async () => (await windows()).find(w => w.pid === child.pid && w.title.includes(name)));
 				if (!port || !w) return skip("browser_chrome", "owned Chromium window or its debug port did not appear");
-				const addressBar = (await find(w.id, "Address and search bar")).node;
-				if (!await focus(w.id, addressBar)) return skip("browser_chrome", "observer could not focus the owned Chromium address bar");
 				const pages = () => browserPages(port);
 				const seeded = await wait(async () => { const list = await pages(); return list.length === 2 && list; });
 				if (!seeded) return skip("browser_chrome", "observer did not see both seeded Chromium tabs");
+				const start = seeded.find(t => t.url === `${url}/start`);
+				const keep = seeded.find(t => t.url === `${url}/keep`);
+				if (!start || !keep) return skip("browser_chrome", "observer could not identify the seeded start and keep targets");
+				const activated = await fetch(`http://127.0.0.1:${port}/json/activate/${encodeURIComponent(start.id)}`, { signal: AbortSignal.timeout(1500) });
+				await activated.text();
+				const selected = activated.ok && await wait(async () => (await windows()).some(win => win.id === w.id && win.pid === child.pid && win.title.startsWith(start.title)), 2200);
+				const addressBar = selected && (await find(w.id, "Address and search bar")).node;
+				if (!selected || !await focus(w.id, addressBar)) return skip("browser_chrome", "observer could not select and focus the owned start tab");
 				const address = await press(w.id, "ctrl+l", call);
 				const typing = await call("type_text", { target: w.id, text: `${url}/landed` });
 				const enter = await press(w.id, "enter", call);
 				const landed = await wait(async () => (await pages()).find(t => t.url === `${url}/landed` && t.title === `${name}-landed`), 2700);
+				const active = (list, window) => list.filter(tab => tab.url.startsWith(`${url}/`) &&
+					(window?.title?.startsWith(tab.title + " - ") || visibility.get(new URL(tab.url).pathname)))
+					.map(({ id, url }) => ({ id, url }));
+				const identify = window => window && ({ id: window.id, pid: window.pid, app: window.app, title: window.title });
+				const tabsBefore = await pages();
+				const beforeWindows = await windows();
+				const activeBefore = active(tabsBefore, beforeWindows.find(win => win.id === w.id));
+				const foregroundBefore = identify(beforeWindows.find(w => w.focused));
+				const keyOffset = keys.length;
 				const close = landed ? await press(w.id, "ctrl+w", call) : undefined;
 				const closed = landed && await wait(async () => {
 					const list = await pages();
-					return list.length === 1 && !list.some(t => t.id === landed.id) && seeded.some(t => t.id === list[0].id);
+					return list.length === 1 && list[0].id === keep.id && list[0].url === keep.url;
 				}, 2500);
-				check("browser_chrome", { call: combine(address, typing, enter, ...(close ? [close] : [])), effect: !!closed, note: `landed=${!!landed} closed=${!!closed}` });
+				const survivors = await pages();
+				const afterWindows = await windows();
+				const foregroundAfter = identify(afterWindows.find(w => w.focused));
+				detail("browser_chrome", { window: identify(w), landed: landed?.id, expectedNavigation: start.id, expectedSurvivor: keep.id, activeBefore,
+					activeAfter: active(survivors, afterWindows.find(win => win.id === w.id)), survivors: survivors.map(({ id, url }) => ({ id, url })),
+					foregroundBefore, foregroundAfter, closeReply: close?.text, pageKeys: keys.slice(keyOffset) });
+				const cause = !landed ? "navigation was not observed" : landed.id !== start.id ? "navigation changed the wrong seeded target"
+					: !closed && survivors.some(t => t.id === landed.id)
+					? "Ctrl+W left the landed target open" : !closed ? "Ctrl+W did not leave the original keep tab" : "";
+				check("browser_chrome", { call: combine(address, typing, enter, ...(close ? [close] : [])), effect: !!closed && landed.id === start.id,
+					note: cause + (close ? ` | ${close.text}` : "") });
 			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
 		},
 		async browser_crowded_close() {
@@ -463,5 +513,9 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 			} finally { stop(scratch.child); }
 		},
 	};
-	return { actions, cleanup: () => { for (const child of children.values()) stop(child); } };
+	const desktopProbe = async contention => {
+		const scratch = await form(tag(contention ? "foreground-contention" : "quiet-desktop"), "-DesktopProbe", ...(contention ? ["-HoldForeground"] : []));
+		return scratch.win;
+	};
+	return { actions, ownedPids, desktopProbe, cleanup: () => { for (const child of children.values()) stop(child); } };
 }

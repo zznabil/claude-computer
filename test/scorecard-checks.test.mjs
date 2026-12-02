@@ -95,7 +95,7 @@ test("a foreign Excel workbook in the scratch PID stops all dialog and instance 
 	assert.deepEqual(operations, []);
 	windows = [scratch, dialog];
 	assert.deepEqual(await excel.cleanup(), { status: "left-open", reason: "Unknown Excel window in scratch process (HWND 4, class XLMAIN, owner 0)" });
-	assert.deepEqual(operations, []);
+	assert.deepEqual(operations, [["close", "3"]]);
 });
 
 test("Excel closes a tracked modal before its parent on the verified hidden owner", async () => {
@@ -124,6 +124,30 @@ test("Excel closes a tracked modal before its parent on the verified hidden owne
 	assert.deepEqual(await excel.waitDialog(box, 10), modal);
 	assert.deepEqual(await excel.cleanup(), { status: "scratch-closed" });
 	assert.deepEqual(operations, ["4", "3", "closeWorkbook"]);
+});
+
+test("an uncertain Excel dispatch stops actions and reconciles only its late owned dialog", async () => {
+	const root = { id: "2", owner: "0", kind: "XLMAIN", title: "scratch", thread: 12 };
+	const dialog = { id: "3", owner: "5", owners: ["5"], kind: "bosa_sdm_XL9", title: "Data Validation", thread: 12 };
+	const operations = [];
+	let windows = [root];
+	let watches = 0;
+	const excel = excelOwnership({
+		id: root.id, title: root.title, inspect: async () => ({ windows, proxy: "5" }),
+		wait: probe => { if (++watches === 2) windows.push(dialog); return probe(); }, sleep: async () => {},
+		closeDialog: async id => { operations.push(id); windows = [root]; },
+		closeWorkbook: async () => ({ status: "scratch-closed" }),
+	});
+	const expected = await excel.expectDialog(/^Data Validation$/);
+	assert.equal(await excel.dispatchDialog(expected, async () => {}), undefined);
+	assert.equal(await excel.ensure(), false);
+	assert.match(excel.reason(), /dispatch uncertain/);
+	const result = await excel.cleanup();
+	assert.equal(result.status, "scratch-closed");
+	assert.deepEqual(operations, ["3"]);
+	assert.equal(result.dispatches[0].owner, "2");
+	assert.equal(result.dispatches[0].reconciledDialog, "3");
+	assert.ok(result.dispatches[0].dispatchedAt && result.dispatches[0].reconciledAt);
 });
 
 test("a workbook arriving after the Excel ownership checks stays open", { skip: process.platform !== "win32" }, () => {

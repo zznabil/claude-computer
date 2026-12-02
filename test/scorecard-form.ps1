@@ -1,5 +1,5 @@
 param([string]$Title, [switch]$WatchClicks, [string]$KeyLog, [string]$MarkerColor, [int]$Left, [int]$Top,
-    [string]$SavePath, [string]$SaveContents)
+    [string]$SavePath, [string]$SaveContents, [switch]$DesktopProbe, [switch]$HoldForeground)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $form = New-Object Windows.Forms.Form
 $form.Text = $Title
@@ -7,6 +7,19 @@ $form.ClientSize = New-Object Drawing.Size(960, 540)
 $form.StartPosition = 'CenterScreen'
 $form.AutoScaleMode = 'None'
 $form.BackColor = [Drawing.Color]::Navy
+
+if ($DesktopProbe) {
+    $form.ClientSize = New-Object Drawing.Size(340, 100)
+    $form.StartPosition = 'Manual'
+    $form.Location = New-Object Drawing.Point(10, 10)
+    if ($HoldForeground) {
+        Add-Type -Name Foreground -Namespace Scorecard -MemberDefinition '[DllImport("user32.dll")] public static extern bool LockSetForegroundWindow(uint value);'
+        $form.Add_Activated({ [void][Scorecard.Foreground]::LockSetForegroundWindow(1) })
+        $form.Add_FormClosed({ [void][Scorecard.Foreground]::LockSetForegroundWindow(2) })
+    }
+    [void]$form.ShowDialog()
+    return
+}
 
 if ($MarkerColor) {
     $form.FormBorderStyle = 'None'
