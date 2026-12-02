@@ -487,21 +487,22 @@ function cropOrigin(preferred, visibleStart, visibleSize, sourceSize) {
  * windows such as Electron apps). When nothing covers that window, the frame is
  * rebuilt from display pixels at its bounds, read on the probe session so the
  * main session's display input frames stay as they were. Otherwise the result
- * says why the frame is blank. Input coordinates stay those of the window frame.
+ * marks the result blank-uncertain and explains why. Input coordinates stay
+ * those of the window frame.
  */
 export async function unblank(openProbe, target, frame) {
 	const id = String(target).replace(/^window:/, "");
-	if (!/^\d+$/.test(id) || frame.screenLocked || frame.covered) return { frame };
+	const usable = { frame, usability: "usable" };
+	const uncertain = note => ({ frame, usability: "blank-uncertain", note });
+	if (!/^\d+$/.test(id) || frame.screenLocked || frame.covered) return usable;
 	let img;
 	try {
 		img = decodePng(frame.data);
-	} catch {
-		return { frame, note: "The window image could not be decoded to check for a blank capture." };
-	}
-	if (!img) return { frame, note: "The window image could not be decoded to check for a blank capture." };
-	if (!isUniform(img)) return { frame };
+	} catch {} // A corrupt PNG can throw during decompression.
+	if (!img) return uncertain("The window image could not be decoded to check for a blank capture.");
+	if (!isUniform(img)) return usable;
 	const hint = "blank: window capture returned one flat colour, which GPU-drawn windows (Electron, Chromium) often do";
-	const keep = reason => ({ frame, note: `${hint}. ${reason}` });
+	const keep = reason => uncertain(`${hint}. ${reason}`);
 	try {
 		const probe = await openProbe();
 		const windows = await probe.listWindows();
@@ -573,6 +574,7 @@ export async function unblank(openProbe, target, frame) {
 			return keep("The screen crop is one flat colour at the requested size, so this is the original frame.");
 		return {
 			frame: { ...frame, data: encodePng(out) },
+			usability: "usable",
 			note: `${hint}, so this image uses screen pixels from display ${d.id} at the window's bounds. Anything drawn over the window during the read would show. Input coordinates are still this window's frame.`,
 		};
 	} catch (error) {
@@ -667,18 +669,22 @@ function rememberScreenshot(session, frame, options, id) {
 	}
 }
 
-async function fullImageContent(session, ctx, target, state, frame, options, note) {
+async function fullImageContent(session, ctx, target, state, options, { frame, usability, note }, reason) {
 	const title = await captionTitle(ctx, target);
 	if (ctx.over) return [];
 	const count = (fullFrameCounts.get(target) ?? 0) + 1;
 	fullFrameCounts.set(target, count);
 	const id = `f${count}`;
-	const status = captionStatus(frame);
+	const blank = usability === "blank-uncertain";
+	const status = blank ? " (blank-uncertain)" : captionStatus(frame);
 	const supersedes = status ? undefined : state.lastUsableId;
 	if (!status) state.lastUsableId = id;
-	state.frame.id = id;
-	rememberScreenshot(session, frame, options, id);
-	return imageContent(frame, "screenshot", note,
+	// Keep tracking the native input geometry, but do not replace the last usable pixels.
+	if (!blank) {
+		state.frame.id = id;
+		rememberScreenshot(session, frame, options, id);
+	}
+	return imageContent(frame, "screenshot", [reason, note].filter(Boolean).join("\n"),
 		frameCaption(target, title, frame.width, frame.height, `full${status}`, { id, supersedes }));
 }
 
@@ -687,9 +693,8 @@ async function fullScreenshot(session, ctx, target, options, reason) {
 	state.requestedCaps = options;
 	const capture = await session.capture(target, options);
 	rememberInputFrame(state, capture, options);
-	screenshotBaselines.get(session)?.delete(capture.target);
-	const { frame, note } = await unblank(() => getProbe(ctx), target, capture);
-	return fullImageContent(session, ctx, target, state, frame, options, [reason, note].filter(Boolean).join("\n"));
+	const result = await unblank(() => getProbe(ctx), target, capture);
+	return fullImageContent(session, ctx, target, state, options, result, reason);
 }
 
 async function changesScreenshot(session, ctx, args) {
@@ -703,9 +708,11 @@ async function changesScreenshot(session, ctx, args) {
 	// A full capture updates the native input frame of its session. Compare on the
 	// probe, and only refresh the main frame when returning a full image.
 	const probe = await getProbe(ctx);
-	const { frame, note } = await unblank(() => probe, target, await probe.capture(target, options));
+	const { frame, usability, note } = await unblank(() => probe, target, await probe.capture(target, options));
 	if (frame.screenLocked || frame.covered)
 		return full("The comparison frame is locked or covered. Returning a full screenshot.");
+	if (usability === "blank-uncertain")
+		return full("The comparison frame was blank-uncertain. Returning a full screenshot.");
 	if (baseline.geometry !== screenshotGeometry(frame) || baseline.geometry !== state.frame?.geometry)
 		return full("The target size, scale, or display layout changed. Returning a full screenshot.");
 	const delta = screenshotDelta(baseline.data, frame.data, frame.coordinateWidth, frame.coordinateHeight);
@@ -970,10 +977,9 @@ const TOOLS = [
 			state.requestedCaps = options;
 			const o = await s.observe(a.target, options, axOpts(a));
 			rememberInputFrame(state, o.capture, options);
-			screenshotBaselines.get(s)?.delete(o.capture.target);
 			noteTree(a.target, o.accessibility);
-			const { frame, note } = await unblank(() => getProbe(ctx), a.target, o.capture);
-			return [...await fullImageContent(s, ctx, a.target, state, frame, options, note), treeContent(o.accessibility)];
+			const result = await unblank(() => getProbe(ctx), a.target, o.capture);
+			return [...await fullImageContent(s, ctx, a.target, state, options, result), treeContent(o.accessibility)];
 		},
 	),
 	tool(

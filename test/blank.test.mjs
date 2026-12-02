@@ -64,6 +64,7 @@ const win7 = { id: "7", app: "Electron", title: "E", x: 10, y: 10, width: 20, he
 
 test("unblank: a blank window nothing covers is rebuilt from screen pixels", async () => {
 	const r = await unblank(probe([win7]), "7", white);
+	assert.equal(r.usability, "usable");
 	assert.match(r.note, /uses screen pixels from display 1/);
 	assert.match(r.note, /Anything drawn over the window during the read would show/);
 	const img = decodePng(r.frame.data);
@@ -75,6 +76,7 @@ test("unblank: a covered window keeps its frame and names what covers it", async
 	const cover = { id: "9", app: "Task Manager", title: "TM", x: 15, y: 12, width: 1, height: 1 };
 	const r = await unblank(probe([cover, win7]), "7", white);
 	assert.equal(r.frame, white);
+	assert.equal(r.usability, "blank-uncertain");
 	assert.match(r.note, /Task Manager/);
 });
 

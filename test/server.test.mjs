@@ -864,6 +864,32 @@ test("#26 full screenshots and observe increment frame ids per target and supers
 	assert.equal(captionOf(await shot("2601")), 'Caption: 2601 "Example Editor" 100x80 full; frame: f4; supersedes: none');
 });
 
+test("#26 a partially occluded blank keeps the previous usable frame as the delta baseline", async () => {
+	const target = "2604";
+	const window = { id: target, title: "Editor", x: 10, y: 10, width: 100, height: 80 };
+	const cover = { id: "2605", title: "Overlay", x: 20, y: 20, width: 10, height: 10 };
+	const display = { id: "1", x: 0, y: 0, width: 120, height: 100 };
+	let occluded = false;
+	impl.listWindows = async () => occluded ? [cover, window] : [window];
+	impl.listDisplays = async () => [display];
+	impl.capture = async id => {
+		if (id === "display:1") return deltaFrame(id, display);
+		return deltaFrame(id, { paint: occluded ? rgba => rgba.fill(255) : undefined });
+	};
+	const shot = options => start("screenshot", { target, ...options });
+	assert.match(captionOf(await shot()), /full; frame: f1; supersedes: none$/);
+	occluded = true;
+	const blank = await shot();
+	assert.match(textOf(blank), /Other windows cover part of it.*Overlay/);
+	assert.match(captionOf(blank), /full \(blank-uncertain\); frame: f2; supersedes: none$/);
+	const uncertain = await shot({ changes: true });
+	assert.doesNotMatch(textOf(uncertain), /^no change/);
+	assert.match(captionOf(uncertain), /full \(blank-uncertain\); frame: f3; supersedes: none$/);
+	occluded = false;
+	assert.match(captionOf(await shot({ changes: true })), /no change; base: f1; supersedes: none$/);
+	assert.match(captionOf(await shot()), /full; frame: f4; supersedes: f1$/);
+});
+
 test("#26 zoom, changes and no change captions retain the full frame id", async () => {
 	const target = "2603";
 	const region = { x: 4, y: 6, width: 20, height: 10 };
