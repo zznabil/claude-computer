@@ -4,6 +4,14 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
+### Added
+- Every image result carries a short caption a host can keep after dropping the image: target, title, size, view (full, zoom, changes or no change), a per-target frame id and which frame it supersedes (#26). The README has a "Screenshot cost" section with advice per host.
+
+### Fixed
+- A blank capture that could not be rebuilt (#22) is captioned `blank-uncertain` and never supersedes the last usable frame or becomes the `changes: true` baseline.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added
