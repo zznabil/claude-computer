@@ -4,10 +4,10 @@ The scorecard gives one number, 0 to 100, for how well a build of this server se
 
 ## How it measures
 
-- **Two servers.** The server under test performs each measured action. A separate observer server (always this repo's code) sets up state and checks the effect through accessibility. A check never trusts the reply text of the server under test.
-- **Own apps only.** The suite opens its own Excel with `/x` on a throwaway workbook in `%TEMP%` and a scratch WinForms window. It closes both when it ends. It never touches other windows.
-- **No images for a model.** `drag` needs a screenshot frame for its coordinates; the script reads only the frame size from that reply.
-- **Runs.** Each action runs 5 times (`--runs`); `uia_stall` runs 2 times (`--stall-runs`), because one stall costs up to 130 s on v0.3.2.
+- **Two servers.** The server under test performs the measured actions. A separate observer server sets up and checks state. The harness also reopens output files, reads local browser targets and compares decoded pixels where needed.
+- **Own apps only.** The suite uses an Excel `/x` process, disposable WinForms and Chromium windows, a uniquely named Notepad document and a fresh Calculator window. Cleanup uses the current run's process or window identity. It does not search for and terminate older Excel processes by title.
+- **Local analysis.** Screenshots and AX frame decoding stay in the harness. No images go to a model.
+- **Runs.** Most actions run five times (`--runs`). `uia_stall` runs twice (`--stall-runs`). The observer probes listing for one second, then closes the owned dialog so the tree read can unwind. The clipboard and AX and display reports run once.
 
 ## Score
 
@@ -21,14 +21,15 @@ Score = 60 × mean correctness + 25 × mean reliability + 15 × mean speed, over
 
 - **False failure:** the reply is an error, but the effect happened.
 - **False success:** the reply is not an error, but the effect is missing.
-- **Invalid run:** the observer could not set up the state (for example a dialog did not open). It counts in `invalid`, not against the server.
+- **Invalid run:** the observer could not establish the starting state. A server under test that fails to find a window, control or frame the observer established records a failure.
+- **Expected refusal:** `appcontainer` may pass if the server gives an actionable, explicit refusal and AX verifies that the display stayed unchanged. `stale_refs` requires an error and independently checks that the sibling stayed unchanged.
 
 ## Actions and budgets
 
 | Action | Issue | Effect the observer checks | p95 budget (ms) |
 | :--- | :--- | :--- | ---: |
 | `list_windows` | #3 | JSON list contains the workbook window | 200 |
-| `capabilities` | | JSON object with a backend | 300 |
+| `capabilities` | #3 | JSON object with a backend | 300 |
 | `ax_find_substring` | #8 | `value: "Bold", limit: 1` returns the cell that reads exactly "Bold" (seeded after "ExtraBold" and "Bolder") | 5000 |
 | `ax_find_exact` | #8 | `exact: true` returns only "Bold" | 5000 |
 | `ax_find_empty` | #9 | text of an empty result parses as `[]` | 5000 |
@@ -43,8 +44,20 @@ Score = 60 × mean correctness + 25 × mean reliability + 15 × mean speed, over
 | `drag_background` | #7 | fill-handle drag fills to "Apr", or the reply says to rerun with `takeover: true` | 2000 |
 | `drag_takeover` | #7 | the same drag with `takeover: true` fills to "Apr" | 2000 |
 | `aliases` | #10 | `raise_window({target})` and `target: "window:<id>"` are accepted | 5000 |
-| `ax_find_within` | turn 10 | `within: <group ref>` finds the checkbox "Pick i" in a 6-checkbox group of a 200-button scratch window, at the observer's bounds | 500 |
+| `ax_find_within` | #9, turn 10 | `within: <group ref>` finds the checkbox "Pick i" in a 6-checkbox group of a 200-button scratch window, at the observer's bounds | 500 |
 | `uia_stall` | #3 | `ax_tree` on New Formatting Rule: `list_windows` during the stall answers within 1 s, and `ax_find` works again after the dialog closes | 40000 |
+| `delta` | #23, #25 | An unchanged capture has no image. A window-relative click changes the seeded patch. The crop contains the changed pixel, matches the observer's independent PNG at its reported offset, covers under 10% of the full frame, and preserves the input frame. | 3500 |
+| `gpu_blank` | #22 | A temp-profile Chromium data-URL app renders non-flat pixels before and after maximizing to the reserved taskbar edge. Both display selectors keep their input frames. A WinForms capture has no false blank note. Report-only until a pre-#22 build fails the fixture. | 6000 |
+| `save_as` | #2, #5 | After Save As in Notepad, reopening the uniquely named `%TEMP%` output returns the seeded contents. | 4000 |
+| `browser_chrome` | #20 | In a temp profile, the local page loads and its tab closes. The other seeded tab stays open. This exercises browser chrome without reproducing the original crowded tab-strip fault. | 5000 |
+| `appcontainer` | #27 | Calculator AX changes a distinct starting value to exactly `7`, or returns an actionable token-query refusal and leaves the display unchanged. | 3000 |
+| `menustrip` | #9 | The WinForms MenuStrip item changes a fixture label after the menu opens through accessibility. | 2500 |
+| `stale_refs` | #10, #11 | After closing the first of two same-title fixtures, the old button ref returns an error and the sibling's pixels remain unchanged. | 2000 |
+| `clipboard` | #14 | In a dedicated isolated desktop with an empty clipboard, the observer verifies the text round-trip and restores the empty clipboard only if the sequence and marker still match under the Windows clipboard lock. | 1500 |
+
+The report tracks estimated input and output tokens per successful task, including calls from failed attempts and retries the harness makes. Text uses a four-character estimate and PNGs use the server's pixel-area estimate. It excludes native retries with no additional MCP payload.
+
+Foreground changes compare the visible foreground window at task start and end. These samples include fixture setup and can miss intermediate switches. The report counts explicit takeover requests and successful fallback replies separately. The AX report compares frame and text cost, recovers labelled refs from PNGs, and samples live ref resolution. The multi-monitor and DPI report skips a single-display desktop.
 
 ## Run it
 
@@ -53,11 +66,53 @@ Score = 60 × mean correctness + 25 × mean reliability + 15 × mean speed, over
 3. Run `node test/scorecard.mjs` from the repo root. It writes `test/scorecard-results/<short sha>.json`.
 4. To score another build, extract it and pass its root: `git archive 2615f5a | tar -x -C %TEMP%/cc-score-v032`, then `node test/scorecard.mjs --server %TEMP%/cc-score-v032 --label 2615f5a`. The addon loads from the shared data folder, so no install is needed.
 5. `--only a,b` runs some actions; a partial run MUST NOT be compared with a full one.
+6. `--escape-gate` adds a report-only check. A human must start the gate and physically press Escape.
+7. Leave `--isolated-clipboard` off on a shared desktop. Use it only on a dedicated desktop without clipboard sharing or concurrent clipboard activity. The harness skips nonempty clipboards because it cannot restore arbitrary formats.
 
 ## Calibration
 
-- **Broken build:** a copy of HEAD with the #6 fix removed (`type_text` sends `\t` as text) MUST score lower than HEAD by more than the noise band.
+- **Broken build:** a copy of the server with one deliberate regression should score below both unchanged runs by more than the noise band. Version 2 calibrates with `changes: true` returning a fresh full image. Earlier rounds removed the #6 Tab fix.
 - **Noise band:** two HEAD runs without changes give the band (`|run A − run B|`). A later round MUST NOT lower the score by more than it.
+
+## Version 2 results (2026-12-02, Windows)
+
+The new action set was calibrated on the v0.8.0 server (`f4f1f15`) and native addon 19.3.0. Earlier scores use a different action set.
+
+| Full run | Score | Correctness | Reliability | Speed | Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Unchanged B (`v2-head-b`) | 99.9 | 60.0 | 25.0 | 14.9 | 5/5 |
+| Unchanged C (`v2-head-c`) | 99.9 | 60.0 | 25.0 | 14.9 | 5/5 |
+| Delta replaced with full captures (`v2-broken-delta`) | 97.4 | 57.4 | 25.0 | 15.0 | 0/5 |
+
+The two v0.8.0 runs differed by less than 0.01 points before rounding. Run C also verified the Save As dialog's Win32 owner before entering the filename. Save As passed 5/5 in both runs. The broken build painted the patch but returned full screenshots for the comparison calls, and scored 2.5 displayed points below both unchanged runs.
+
+### GPU proxy calibration
+
+| Server | Chromium app | Passed |
+| :--- | :--- | ---: |
+| v0.8.0 `f4f1f15` | Chrome | 10/10 across B and C |
+| Before #22 `2f39ce3` | Chrome | 2/2 |
+| Before #22 `2f39ce3` | Brave | 2/2 |
+
+Both builds used native addon 19.3.0. The old build showed the seeded blue and yellow pixels at both sizes, kept both display frames, and produced no false blank warning on the WinForms control. Neither old-browser run exercised screen-pixel recovery. The fixture stays report-only and does not qualify as an Electron proxy on this machine.
+
+### New actions and observations
+
+| Action | Unchanged run B | p95 (ms) | Estimated tokens per successful task |
+| :--- | ---: | ---: | ---: |
+| Delta | 5/5 | 272 | 617 |
+| GPU capture, report only | 5/5 | 772 | 5,092 |
+| Save As | 5/5 | 1,314 | 293 |
+| Browser chrome | 5/5 | 297 | 367 |
+| Calculator AX | 5/5 | 147 | 116 |
+| WinForms MenuStrip | 5/5 | 1,945 | 244 |
+| Stale refs | 5/5 | 920 | 120 |
+
+- Delta used a 569×340 input frame. Each crop was 73×34 at `(37, 73)`, or 1.28% of the frame. All five unchanged captures returned no image, and the window-relative click preserved the frame.
+- AX frames cost about 4,000 estimated tokens versus 4,366 for text, a ratio of 0.916. The decoder recovered all 150 seeded labels and their ref strings. None of the eight sampled refs resolved to its matching label through `ax_element`.
+- The observer recorded one foreground change across 118 usable task-boundary samples in B, and zero across 120 in C. Each run had ten explicit takeover requests and 35 successful fallback replies.
+- Clipboard was skipped on the shared desktop. Multi-monitor/DPI was skipped with one display. The human Escape gate was left off.
+- A missing-server smoke test recorded one discovery failure and zero invalid runs. Rescoring `4ea9836.json` still returns 95.5.
 
 ## Results (2026-11-30, scorecard script `4ea9836`)
 
