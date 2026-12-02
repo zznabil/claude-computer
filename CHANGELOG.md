@@ -4,6 +4,11 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-03
+
+### Fixed
+- The Antigravity desktop app found no `plugin.json` at the plugin root and skipped paotui's manifest (#38). The Antigravity manifest now lives at the root; `.antigravity-plugin/plugin.json` is removed, because agy prefers a nested copy and strict validation fails when both exist.
+
 ### Fixed
 
 - Antigravity desktop and the agy CLI now read the same root `plugin.json`. This fixes desktop manifest loading and passes agy strict validation (#38).
