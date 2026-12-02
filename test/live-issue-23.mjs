@@ -1,0 +1,174 @@
+// Windows live check with a uniquely named scratch Notepad document.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { decodePng } from "../server/blank.mjs";
+import { startServer, textOf } from "./client.mjs";
+
+if (process.platform !== "win32") {
+	console.log("SKIP: requires Windows Notepad");
+	process.exit(2);
+}
+
+const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-delta-"));
+const name = "p23-" + process.pid + ".txt";
+const file = path.join(dir, name);
+writeFileSync(file, "");
+const server = startServer();
+const call = async (tool, args) => {
+	const reply = await server.call(tool, args);
+	assert(!reply.isError, tool + ": " + textOf(reply));
+	return reply;
+};
+const read = async (tool, args) => JSON.parse(textOf(await call(tool, args)));
+const image = reply => {
+	const block = reply.content.find(c => c.type === "image");
+	if (!block) return;
+	const png = Buffer.from(block.data, "base64");
+	return { bytes: png.length, ...decodePng(png) };
+};
+// https://platform.claude.com/docs/en/build-with-claude/vision
+const tokens = ({ width, height }) => Math.ceil(width / 28) * Math.ceil(height / 28);
+const caps = { maxWidth: 1366, maxHeight: 768 };
+const windows = (wait = 0) => read("list_windows", { title: name, wait });
+let existingWindows = new Set();
+
+function powerShell(command, extraEnv) {
+	const child = spawn("powershell.exe", ["-NoProfile", "-Command", command], {
+		env: { ...process.env, ...extraEnv }, stdio: "ignore",
+	});
+	return new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", code => code === 0 ? resolve() : reject(new Error("PowerShell exited " + code)));
+	});
+}
+
+async function closeScratch() {
+	const [w] = await windows();
+	if (!w) return;
+	if (existingWindows.has(w.id)) {
+		// Ctrl+W closes only the scratch tab when Windows reused a Notepad window.
+		await call("press_keys", { target: w.id, keys: "ctrl+w" });
+	} else {
+		await call("menu_select", { target: w.id, path: ["File", "Exit"] });
+	}
+	for (let i = 0; i < 30; i++) {
+		if (!(await windows()).length) return;
+		const reply = await server.call("ax_find", { target: w.id, role: "button", title: "Don't Save", exact: true });
+		const discard = reply.isError ? undefined : JSON.parse(textOf(reply))[0];
+		if (discard) {
+			const pressed = await server.call("element_press", { ref: discard.ref });
+			if (pressed.isError) await call("element_click", { ref: discard.ref });
+		}
+		await sleep(150);
+	}
+	throw new Error("The scratch document did not close");
+}
+
+try {
+	await server.init();
+	existingWindows = new Set((await read("list_windows", {})).map(w => w.id));
+	await powerShell("Start-Process notepad.exe -ArgumentList ('\"' + $env:PAOTUI_DELTA_SCRATCH_FILE + '\"')", {
+		PAOTUI_DELTA_SCRATCH_FILE: file,
+	});
+	let [w] = await windows(9000);
+	assert(w, "The scratch document did not open");
+	const target = w.id;
+	if (!w.focused) {
+		// A shell-launched Notepad can open behind the desktop's current foreground app.
+		console.log("Waiting for the scratch Notepad window to gain focus: " + name);
+		await powerShell("$shell = New-Object -ComObject WScript.Shell; [void]$shell.AppActivate($env:PAOTUI_DELTA_SCRATCH_TITLE)", {
+			PAOTUI_DELTA_SCRATCH_TITLE: w.title,
+		});
+		for (let i = 0; i < 60 && !w.focused; i++) {
+			await sleep(150);
+			w = (await windows()).find(window => window.id === target) ?? w;
+		}
+	}
+	const shot = (options = {}) => call("screenshot", { target, ...options });
+	const field = async () => {
+		const [edit] = await read("ax_find", { target, role: "textfield", limit: 1 });
+		assert(edit?.ref, "Notepad's edit field is unavailable");
+		return edit;
+	};
+	const input = async (tool, args) => {
+		const reply = await server.call(tool, args);
+		if (!reply.isError) return;
+		assert(/refused to activate the exact target window.*no input was sent/.test(textOf(reply)), textOf(reply));
+		await call("element_focus", { ref: (await field()).ref });
+		await call(tool, args);
+	};
+
+	// Make the dirty-tab marker stable before the baseline.
+	const before = "beforetest";
+	const typed = "screenshot";
+	await input("element_type", { ref: (await field()).ref, text: before });
+	await sleep(500);
+	assert.equal((await field()).value.trimEnd(), before);
+	const baseline = image(await shot(caps));
+	assert(baseline?.width, "Missing baseline PNG");
+	let unchanged;
+	for (let i = 0; i < 8 && !unchanged; i++) {
+		const reply = await shot({ changes: true });
+		if (/^no change\b/.test(textOf(reply))) unchanged = reply;
+		else await sleep(60);
+	}
+	assert(unchanged && !image(unchanged), "A stable frame must say no change without an image");
+	console.log("PASS unchanged screenshot has no image");
+
+	// Replace an equal-length word so Notepad's character count and column stay fixed.
+	await input("press_keys", { target, keys: "ctrl+a" });
+	await input("element_type", { ref: (await field()).ref, text: typed });
+	await sleep(300);
+	const edit = await field();
+	assert.equal(edit.value.trimEnd(), typed);
+	const reply = await shot({ changes: true });
+	const diff = image(reply);
+	const status = textOf(reply);
+	const match = /^changes \S+ (\{[^\n]+\}); input coordinate frame (\d+)x(\d+)/.exec(status);
+	assert(match && diff?.width, "Expected a delta crop. " + status);
+	const box = JSON.parse(match[1]);
+	assert.deepEqual([Number(match[2]), Number(match[3])], [baseline.width, baseline.height]);
+	assert.deepEqual([diff.width, diff.height], [box.width, box.height]);
+	const area = diff.width * diff.height / (baseline.width * baseline.height);
+	assert(area < 0.10, "The crop " + JSON.stringify(box) + " covered " + (area * 100).toFixed(2) + "% of the full frame");
+	assert(Number.isFinite(edit.x) && Number.isFinite(edit.y), "The Notepad edit field has no accessible bounds");
+	const editorX = (edit.x - w.x) * baseline.width / w.width;
+	const editorY = (edit.y - w.y) * baseline.height / w.height;
+	assert(box.x + box.width > editorX && box.x < editorX + 175
+		&& box.y + box.height > editorY && box.y < editorY + 55,
+		"The crop missed the edit field's first line. " + JSON.stringify({ box, editorX, editorY }));
+	console.log("PASS typed text verified by AX, crop over first line " + JSON.stringify(box) +
+		" (" + (area * 100).toFixed(2) + "% of frame area)");
+
+	const zoom = await shot({ region: { x: box.x, y: box.y, width: 8, height: 8 } });
+	assert(textOf(zoom).includes("input coordinate frame " + baseline.width + "x" + baseline.height));
+	console.log("PASS delta preserved the full input frame");
+
+	const full = image(await shot(caps));
+	assert(full?.width, "Missing full PNG for the post-typing state");
+	const size = img => [img.width + "x" + img.height, img.bytes + " bytes", "~" + tokens(img) + " Claude visual tokens"].join(", ");
+	console.log("Full PNG: " + size(full));
+	console.log("Delta PNG: " + size(diff));
+	console.log("Savings: " + (100 * (1 - diff.bytes / full.bytes)).toFixed(1) + "% PNG bytes, " +
+		(100 * (1 - tokens(diff) / tokens(full))).toFixed(1) + "% estimated visual tokens");
+} catch (error) {
+	console.error("FAIL " + error.message);
+	process.exitCode = 1;
+} finally {
+	try {
+		await closeScratch();
+		assert.equal(readFileSync(file, "utf8"), "");
+		console.log("PASS scratch Notepad closed without saving");
+		rmSync(file);
+		rmdirSync(dir);
+	} catch (error) {
+		console.error("FAIL cleanup: " + error.message);
+		process.exitCode = 1;
+	} finally {
+		server.close();
+	}
+}

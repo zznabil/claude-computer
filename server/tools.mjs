@@ -8,6 +8,7 @@ import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from
 import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapshotWindows } from "./windows.mjs";
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 import { cropScale, decodePng, encodePng, isUniform } from "./blank.mjs";
+import { screenshotDelta } from "./delta.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
@@ -94,6 +95,8 @@ async function getProbe(ctx) {
 
 /** Window each element ref was read from, to tell which process an action on it belongs to. */
 const refTargets = new Map();
+// Tie the baselines to their native input frames. A recycled main session has no baselines.
+const screenshotBaselines = new WeakMap();
 onMainDropped(() => refTargets.clear());
 const noteRefs = (target, refs) => {
 	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
@@ -387,7 +390,7 @@ async function input(ctx, s, method, target, opts, send) {
 	if (result?.unconfirmed) notes.push(`text was sent but not confirmed read: ${result.unconfirmed}`);
 	const selection = result && "text" in result && "start" in result ? result : result?.selection;
 	if (selection) notes.push(`selection: ${JSON.stringify(selection)}`);
-	return [text([`${method}: sent`, ...notes].join("\n") + "\nVerify the effect with a fresh screenshot or ax_tree.")];
+	return [text([`${method}: sent`, ...notes].join("\n") + "\nVerify the effect with screenshot changes: true or ax_tree.")];
 }
 
 /**
@@ -430,6 +433,7 @@ async function framePoints(s, ctx, a, points) {
 		if (!(p.x >= 0 && p.y >= 0 && p.x < win.width && p.y < win.height))
 			throw new Error(`InvalidArguments: point (${p.x}, ${p.y}) is outside window ${a.target} (${win.width}x${win.height}); nothing was sent`);
 	const f = await s.capture(a.target, caps({}));
+	screenshotBaselines.get(s)?.delete(f.target);
 	const sx = f.coordinateWidth / win.width;
 	const sy = f.coordinateHeight / win.height;
 	return points.map(p => ({ x: p.x * sx, y: p.y * sy }));
@@ -583,6 +587,71 @@ function imageContent(frame, label, note) {
 	];
 }
 
+function screenshotGeometry(frame) {
+	const { target, width, height, sourceWidth, sourceHeight, coordinateWidth, coordinateHeight, displays = [] } = frame;
+	return JSON.stringify([
+		target, width, height, sourceWidth, sourceHeight, coordinateWidth, coordinateHeight,
+		displays.map(d => [
+			d.id, d.width, d.height, d.scale, d.pixelWidth, d.pixelHeight,
+			...(isScreen(target) ? [d.x, d.y, d.pixelX, d.pixelY] : []),
+		]),
+	]);
+}
+
+function rememberScreenshot(session, frame, options) {
+	let entries = screenshotBaselines.get(session);
+	if (!entries) screenshotBaselines.set(session, entries = new Map());
+	entries.delete(frame.target);
+	if (frame.screenLocked || frame.covered) return;
+	entries.set(frame.target, { data: frame.data, geometry: screenshotGeometry(frame), options });
+	// Keep recent compressed baselines bounded in long-running sessions.
+	let remainingBytes = 64 * 1024 * 1024;
+	let remainingFrames = 32;
+	for (const [target, entry] of [...entries].reverse()) {
+		remainingBytes -= entry.data.byteLength;
+		if (remainingBytes < 0 || --remainingFrames < 0) entries.delete(target);
+	}
+}
+
+async function fullScreenshot(session, ctx, target, options, reason) {
+	const capture = await session.capture(target, options);
+	screenshotBaselines.get(session)?.delete(capture.target);
+	const { frame, note } = await unblank(() => getProbe(ctx), target, capture);
+	rememberScreenshot(session, frame, options);
+	return imageContent(frame, "screenshot", [reason, note].filter(Boolean).join("\n"));
+}
+
+async function changesScreenshot(session, ctx, args) {
+	const { target } = args;
+	const baseline = screenshotBaselines.get(session)?.get(target);
+	const options = {
+		maxWidth: args.maxWidth ?? baseline?.options.maxWidth ?? MAX_W,
+		maxHeight: args.maxHeight ?? baseline?.options.maxHeight ?? MAX_H,
+	};
+	const full = reason => fullScreenshot(session, ctx, target, options, reason);
+	if (!baseline) return full("No earlier full frame for this target. Returning a full screenshot.");
+
+	// A full capture updates the native input frame of its session. Compare on the
+	// probe, and only refresh the main frame when returning a full image.
+	const probe = await getProbe(ctx);
+	const { frame, note } = await unblank(() => probe, target, await probe.capture(target, options));
+	if (frame.screenLocked || frame.covered)
+		return full("The comparison frame is locked or covered. Returning a full screenshot.");
+	if (baseline.geometry !== screenshotGeometry(frame))
+		return full("The target size, scale, or display layout changed. Returning a full screenshot.");
+	const delta = screenshotDelta(baseline.data, frame.data, frame.coordinateWidth, frame.coordinateHeight);
+	if (delta.unreadable) return full("A frame could not be compared. Returning a full screenshot.");
+	if (delta.full) return full("The changed region covers most of the frame. Returning a full screenshot.");
+	const input = `input coordinate frame ${frame.coordinateWidth}x${frame.coordinateHeight}`;
+	const summary = delta.rect
+		? `changes ${target} ${JSON.stringify(delta.rect)}; ${input}\nAdd the crop's x,y to points in the image for input.`
+		: `no change for ${target}; ${input}`;
+	return [
+		text([summary, note].filter(Boolean).join("\n")),
+		...(delta.data ? [{ type: "image", data: delta.data.toString("base64"), mimeType: "image/png" }] : []),
+	];
+}
+
 function treeContent(snap) {
 	const lines = [snap.text || "(empty tree)"];
 	lines.push(`nodes=${snap.nodeCount ?? "?"}${snap.truncated ? " (truncated: raise maxNodes/maxDepth or use ax_find)" : ""}`);
@@ -728,14 +797,15 @@ const TOOLS = [
 	tool(
 		"screenshot",
 		"Screenshot",
-		"Capture a window or display as PNG. Pointer x,y for input tools are pixels of the latest FULL screenshot of the same target. With region, returns a zoomed detail view that does not change that input frame.",
-		obj({ target: TARGET, region: obj({ x: numb("x in the full screenshot frame"), y: numb("y"), width: numb("width"), height: numb("height") }, ["x", "y", "width", "height"]), ...CAPS_PROPS }, ["target"]),
+		"Capture a window or display as PNG. Pointer x,y for input tools are pixels of the latest FULL screenshot of the same target. With region, returns a zoomed detail view. Use changes: true to verify against the last full screenshot of this target. It returns a crop with its position, or no image if unchanged. Zoom and delta crops preserve the full input frame. A missing baseline, changed size or scale, or large change returns a new full screenshot.",
+		obj({ target: TARGET, region: obj({ x: numb("x in the full screenshot frame"), y: numb("y"), width: numb("width"), height: numb("height") }, ["x", "y", "width", "height"]), changes: bool("Compare with the previous full frame. Cannot be combined with region."), ...CAPS_PROPS }, ["target"]),
 		RO,
 		async (a, ctx) => {
+			if (a.region && a.changes) throw new Error("InvalidArguments: changes and region cannot be combined");
 			const s = await getSession(ctx);
 			if (a.region) return imageContent(await s.captureRegion(a.target, a.region, caps(a)), "zoom");
-			const { frame, note } = await unblank(() => getProbe(ctx), a.target, await s.capture(a.target, caps(a)));
-			return imageContent(frame, "screenshot", note);
+			if (a.changes) return changesScreenshot(s, ctx, a);
+			return fullScreenshot(s, ctx, a.target, caps(a));
 		},
 	),
 	tool(
@@ -757,9 +827,13 @@ const TOOLS = [
 		obj({ target: TARGET, ...CAPS_PROPS, ...AX_PROPS }, ["target"]),
 		RO,
 		async (a, ctx) => {
-			const o = await (await getSession(ctx)).observe(a.target, caps(a), axOpts(a));
+			const s = await getSession(ctx);
+			const options = caps(a);
+			const o = await s.observe(a.target, options, axOpts(a));
+			screenshotBaselines.get(s)?.delete(o.capture.target);
 			noteTree(a.target, o.accessibility);
 			const { frame, note } = await unblank(() => getProbe(ctx), a.target, o.capture);
+			rememberScreenshot(s, frame, options);
 			return [...imageContent(frame, "screenshot", note), treeContent(o.accessibility)];
 		},
 	),
