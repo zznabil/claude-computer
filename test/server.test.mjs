@@ -43,7 +43,7 @@ class FakeSession {
 		return impl.close ? impl.close() : Promise.resolve();
 	}
 }
-useNative({ DesktopSession: FakeSession });
+useNative({ DesktopSession: FakeSession, readImageFromClipboard: () => impl.readImageFromClipboard() });
 
 let nextId = 0;
 const start = (name, args = {}, requestId = ++nextId) => callTool(name, args, { requestId });
@@ -59,9 +59,9 @@ beforeEach(async () => {
 });
 
 test("#24 ax_tree defaults to text and renders optional PNG frames with a summary", async () => {
-	const snapshot = Array.from({ length: 10 }, (_, i) => '- button "OK" [ref=e' + (101 + i) + "]").join("\n");
+	const snapshot = Array.from({ length: 20 }, (_, i) => '- button "OK" [ref=e' + (101 + i) + "]").join("\n");
 	impl.axSnapshot = async () => ({
-		text: snapshot, nodeCount: 10, truncated: true, covered: true,
+		text: snapshot, nodeCount: 20, truncated: true, covered: true,
 	});
 	const plain = await start("ax_tree", { target: "7" });
 	assert.match(textOf(plain), /^- button "OK" \[ref=e101\]/);
@@ -69,7 +69,8 @@ test("#24 ax_tree defaults to text and renders optional PNG frames with a summar
 
 	const framed = await start("ax_tree", { target: "7", format: "frames", maxNodes: 5 });
 	assert.deepEqual(framed.content.map(block => block.type), ["text", "image"]);
-	assert.match(textOf(framed), /nodes=10 refs=10 frames=1/);
+	assert.match(textOf(framed), /nodes=20 refs=20 frames=1/);
+	assert.match(textOf(framed), /Page 1: ≈\d+ tokens .*Claude-style estimate/);
 	assert.match(textOf(framed), /ax_find/);
 	assert.match(textOf(framed), /truncated/);
 	assert.match(textOf(framed), /covered/);
@@ -834,6 +835,68 @@ const pngOf = reply => {
 	const data = reply.content.find(item => item.type === "image")?.data;
 	return data && decodePng(Buffer.from(data, "base64"));
 };
+
+test("#25 screenshot, zoom, changes, observe and clipboard report delivered image cost", async () => {
+	let paint;
+	impl.capture = async target => deltaFrame(target, { paint });
+	impl.captureRegion = async target => ({ ...deltaFrame(target, { width: 30, height: 20 }), coordinateWidth: 100, coordinateHeight: 80 });
+	impl.observe = async target => ({ capture: deltaFrame(target), accessibility: { text: "- window" } });
+	impl.readImageFromClipboard = async () => ({ data: deltaFrame("clipboard").data, mimeType: "image/png" });
+	assert.match(await run("screenshot", { target: "7", detail: "low" }), /≈11 tokens \(100×80/);
+	assert.deepEqual(called("capture").at(-1)[2], { maxWidth: 1024, maxHeight: 576 });
+	assert.doesNotMatch(await run("screenshot", { target: "7", changes: true }), /estimate/);
+	assert.deepEqual(called("capture").at(-1)[2], { maxWidth: 1024, maxHeight: 576 });
+	paint = rgba => { rgba[(20 * 100 + 33) * 4] = 1; };
+	assert.match(await run("screenshot", { target: "7", changes: true }), /≈1 token \(9×9/);
+	assert.match(await run("screenshot", { target: "7", region: { x: 4, y: 4, width: 20, height: 10 }, detail: "low" }),
+		/input coordinate frame 100x80[\s\S]*≈1 token \(30×20/);
+	assert.match(await run("observe", { target: "7", detail: "low" }), /≈11 tokens \(100×80/);
+	assert.deepEqual(called("observe").at(-1)[2], { maxWidth: 1024, maxHeight: 576 });
+	assert.match(await run("clipboard_read", { image: true }), /≈11 tokens \(100×80/);
+	await assert.rejects(start("screenshot", { target: "7", detail: "tiny" }), /detail must be/);
+});
+
+test("#25 low screenshot and window-coordinate click keep the input frame and delta baseline", async () => {
+	impl.listWindows = async () => [{ ...win1, id: "7", width: 200, height: 80 }];
+	let paint;
+	impl.capture = async target => deltaFrame(target, { sourceWidth: 200, paint });
+	impl.click = async () => { paint = rgba => { rgba[(20 * 100 + 33) * 4] = 0; }; };
+	await start("screenshot", { target: "7", detail: "low" });
+	await start("click", { target: "window:7", frame: "window", x: 80, y: 10 });
+	assert.deepEqual(called("click")[0].slice(1, 4), ["7", 40, 10]);
+	assert.equal(called("capture").length, 1, "window input reuses the existing frame");
+	const changes = await start("screenshot", { target: "7", changes: true });
+	assert.match(textOf(changes), /^changes 7 .*input coordinate frame 100x80/);
+	assert.equal(pngOf(changes).width, 9);
+	assert.deepEqual(called("capture").map(call => call[2]), [
+		{ maxWidth: 1024, maxHeight: 576 }, { maxWidth: 1024, maxHeight: 576 },
+	]);
+});
+
+test("#25 a window resize refreshes the input frame with its existing custom caps", async () => {
+	let width = 200;
+	impl.listWindows = async () => [{ ...win1, id: "7", width, height: 80 }];
+	impl.capture = async target => deltaFrame(target, { sourceWidth: width });
+	impl.click = async () => ({});
+	const options = { maxWidth: 420, maxHeight: 230 };
+	await start("screenshot", { target: "7", ...options });
+	width = 240;
+	await start("click", { target: "7", frame: "window", x: 120, y: 40 });
+	assert.deepEqual(called("click")[0].slice(1, 4), ["7", 50, 40]);
+	assert.deepEqual(called("capture")[1][2], options);
+	assert.match(await run("screenshot", { target: "7", changes: true }), /size, scale, or display layout changed/);
+});
+
+test("#25 window input without a frame uses the last requested caps", async () => {
+	impl.listWindows = async () => [win1];
+	impl.capture = async () => { throw new Error("CaptureFailed: test"); };
+	const options = { maxWidth: 460, maxHeight: 240 };
+	await assert.rejects(start("screenshot", { target: "1", ...options }), /CaptureFailed/);
+	impl.capture = async () => halfFrame;
+	impl.click = async () => ({});
+	await start("click", { target: "1", frame: "window", x: 50, y: 10 });
+	assert.deepEqual(called("capture")[1][2], options);
+});
 
 test("#23 an unchanged frame returns no image even with noise within tolerance", async () => {
 	let paint;

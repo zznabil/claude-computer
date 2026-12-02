@@ -34,7 +34,8 @@
       "env": {
         "PAOTUI_TAKEOVER": "${user_config.takeover}",
         "PAOTUI_MAX_WIDTH": "${user_config.max_width}",
-        "PAOTUI_MAX_HEIGHT": "${user_config.max_height}"
+        "PAOTUI_MAX_HEIGHT": "${user_config.max_height}",
+        "PAOTUI_IMAGE_MAX_EDGE": "${user_config.image_max_edge}"
       }
     }
   },
@@ -64,6 +65,14 @@
       "default": 768,
       "min": 240,
       "max": 2400
+    },
+    "image_max_edge": {
+      "type": "number",
+      "title": "Image maximum edge",
+      "description": "Optional maximum image edge in pixels. Set to 0 to disable.",
+      "default": 0,
+      "min": 0,
+      "max": 3840
     }
   }
 }

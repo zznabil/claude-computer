@@ -8,13 +8,15 @@ import { createHash } from "node:crypto";
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
 import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapshotWindows } from "./windows.mjs";
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
-import { cropScale, decodePng, encodePng, isUniform } from "./blank.mjs";
+import { cropScale, decodePng, encodePng, isUniform, pngDimensions } from "./blank.mjs";
+import { captureCaps, estimateImageTokens, imageCostLine } from "./image-cost.mjs";
 import { screenshotDelta } from "./delta.mjs";
 import { layoutAxFrames, renderAxFrame } from "./ax-frames.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
 const MAX_H = SETTINGS.max_height;
+const IMAGE_MAX_EDGE = SETTINGS.image_max_edge || undefined;
 const CALL_MS = SETTINGS.call_timeout_ms;
 const AX_MS = Math.min(SETTINGS.ax_timeout_ms, CALL_MS);
 /** Calls that wait on another app's UI Automation provider: a shorter deadline, because a hung one never returns. */
@@ -41,7 +43,7 @@ const TARGET = str(
 const REF = str('Element ref from ax_tree/ax_find, e.g. "e12".');
 const X = numb('x in pixels of the most recent FULL screenshot of the same target (not zoom pixels, not AX coordinates); with frame: "window", pixels from the window\'s top-left corner.');
 const FRAME = str(
-	'"screenshot" (default): x,y are pixels of the latest full screenshot of this target. "window": x,y are logical pixels from the window\'s top-left corner (list_windows width/height; an ax_find bound minus the window x,y); needs no screenshot. It takes a silent screenshot at the default size, which becomes this target\'s input frame.',
+	'"screenshot" (default): x,y are pixels of the latest full screenshot of this target. "window": x,y are logical pixels from the window\'s top-left corner (list_windows width/height; an ax_find bound minus the window x,y). It keeps the target\'s capture sizing and changes baseline. If a frame is needed, the server uses the last requested bounds or the defaults.',
 );
 const Y = numb("y in the same frame as x.");
 const TAKEOVER_OPT = bool(
@@ -99,6 +101,7 @@ async function getProbe(ctx) {
 const refTargets = new Map();
 // Tie the baselines to their native input frames. A recycled main session has no baselines.
 const screenshotBaselines = new WeakMap();
+const inputFrames = new WeakMap();
 onMainDropped(() => refTargets.clear());
 const noteRefs = (target, refs) => {
 	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
@@ -434,8 +437,13 @@ async function framePoints(s, ctx, a, points) {
 	for (const p of points)
 		if (!(p.x >= 0 && p.y >= 0 && p.x < win.width && p.y < win.height))
 			throw new Error(`InvalidArguments: point (${p.x}, ${p.y}) is outside window ${a.target} (${win.width}x${win.height}); nothing was sent`);
-	const f = await s.capture(a.target, caps({}));
-	screenshotBaselines.get(s)?.delete(f.target);
+	const state = inputFrameState(s, a.target);
+	let f = state.frame;
+	if (!f || f.windowWidth !== win.width || f.windowHeight !== win.height) {
+		const options = f?.options ?? state.requestedCaps ?? caps({});
+		const capture = await s.capture(a.target, options);
+		f = rememberInputFrame(state, capture, options, win);
+	}
 	const sx = f.coordinateWidth / win.width;
 	const sy = f.coordinateHeight / win.height;
 	return points.map(p => ({ x: p.x * sx, y: p.y * sy }));
@@ -583,6 +591,7 @@ function imageContent(frame, label, note) {
 	if (frame.screenLocked) lines.push(LOCKED_NOTE);
 	if (frame.covered) lines.push("covered: the window was fully covered; the frame may be stale, do not verify changes from it");
 	if (note) lines.push(note);
+	lines.push(imageCostLine(frame.width, frame.height));
 	return [
 		text(lines.join("\n")),
 		{ type: "image", data: Buffer.from(frame.data).toString("base64"), mimeType: "image/png" },
@@ -598,6 +607,27 @@ function screenshotGeometry(frame) {
 			...(isScreen(target) ? [d.x, d.y, d.pixelX, d.pixelY] : []),
 		]),
 	]);
+}
+
+function inputFrameState(session, target) {
+	let frames = inputFrames.get(session);
+	if (!frames) inputFrames.set(session, frames = new Map());
+	let state = frames.get(target);
+	if (!state) frames.set(target, state = {});
+	return state;
+}
+
+function rememberInputFrame(state, frame, options, window) {
+	const bounds = window ?? frame.displays?.find(display => String(display.id) === String(frame.target));
+	state.frame = {
+		coordinateWidth: frame.coordinateWidth,
+		coordinateHeight: frame.coordinateHeight,
+		windowWidth: bounds?.width ?? frame.sourceWidth,
+		windowHeight: bounds?.height ?? frame.sourceHeight,
+		options,
+		geometry: screenshotGeometry(frame),
+	};
+	return state.frame;
 }
 
 function rememberScreenshot(session, frame, options) {
@@ -616,7 +646,10 @@ function rememberScreenshot(session, frame, options) {
 }
 
 async function fullScreenshot(session, ctx, target, options, reason) {
+	const state = inputFrameState(session, target);
+	state.requestedCaps = options;
 	const capture = await session.capture(target, options);
+	rememberInputFrame(state, capture, options);
 	screenshotBaselines.get(session)?.delete(capture.target);
 	const { frame, note } = await unblank(() => getProbe(ctx), target, capture);
 	rememberScreenshot(session, frame, options);
@@ -626,10 +659,8 @@ async function fullScreenshot(session, ctx, target, options, reason) {
 async function changesScreenshot(session, ctx, args) {
 	const { target } = args;
 	const baseline = screenshotBaselines.get(session)?.get(target);
-	const options = {
-		maxWidth: args.maxWidth ?? baseline?.options.maxWidth ?? MAX_W,
-		maxHeight: args.maxHeight ?? baseline?.options.maxHeight ?? MAX_H,
-	};
+	const state = inputFrameState(session, target);
+	const options = caps(args, baseline?.options ?? state.frame?.options ?? state.requestedCaps);
 	const full = reason => fullScreenshot(session, ctx, target, options, reason);
 	if (!baseline) return full("No earlier full frame for this target. Returning a full screenshot.");
 
@@ -639,7 +670,7 @@ async function changesScreenshot(session, ctx, args) {
 	const { frame, note } = await unblank(() => probe, target, await probe.capture(target, options));
 	if (frame.screenLocked || frame.covered)
 		return full("The comparison frame is locked or covered. Returning a full screenshot.");
-	if (baseline.geometry !== screenshotGeometry(frame))
+	if (baseline.geometry !== screenshotGeometry(frame) || baseline.geometry !== state.frame?.geometry)
 		return full("The target size, scale, or display layout changed. Returning a full screenshot.");
 	const delta = screenshotDelta(baseline.data, frame.data, frame.coordinateWidth, frame.coordinateHeight);
 	if (delta.unreadable) return full("A frame could not be compared. Returning a full screenshot.");
@@ -649,7 +680,7 @@ async function changesScreenshot(session, ctx, args) {
 		? `changes ${target} ${JSON.stringify(delta.rect)}; ${input}\nAdd the crop's x,y to points in the image for input.`
 		: `no change for ${target}; ${input}`;
 	return [
-		text([summary, note].filter(Boolean).join("\n")),
+		text([summary, note, delta.rect && imageCostLine(delta.rect.width, delta.rect.height)].filter(Boolean).join("\n")),
 		...(delta.data ? [{ type: "image", data: delta.data.toString("base64"), mimeType: "image/png" }] : []),
 	];
 }
@@ -663,8 +694,11 @@ function treeContent(snap) {
 
 export function treeFrames(snap) {
 	const plain = treeContent(snap);
-	const { pages, refCount, totalRefCount, pageCount, totalPixels, shownTextChars } = layoutAxFrames(snap.text || "(empty tree)");
-	const summaryFor = (refs, count) => {
+	const layout = layoutAxFrames(snap.text || "(empty tree)", IMAGE_MAX_EDGE);
+	if (!layout) return [text(plain.text + "\nThe configured image max edge is too small for AX frames; returned text.")];
+	const { pages, pageSizes, refCount, totalRefCount, pageCount, totalPixels, shownTextChars } = layout;
+	const summaryFor = (refs, sizes) => {
+		const count = sizes.length;
 		const lines = [
 			["nodes=" + (snap.nodeCount ?? "?"), "refs=" + refs, "frames=" + count].join(" "),
 			"Use ax_find to confirm exact refs before acting. Use format: text for exact text or Unicode labels.",
@@ -674,18 +708,20 @@ export function treeFrames(snap) {
 				" pages. Use format: text for the rest, raise maxNodes if truncated, or query a subtree with ax_find within.");
 		if (snap.truncated) lines.push("truncated: raise maxNodes/maxDepth or use ax_find");
 		if (snap.covered) lines.push("covered: the window was fully covered; the tree may be stale");
+		for (const [index, size] of sizes.entries())
+			lines.push("Page " + (index + 1) + ": " + imageCostLine(size.width, size.height));
 		return lines.join("\n");
 	};
 	const textTokens = value => Array.from(value).length / 4;
 	const fallback = (frames, plainTokens, shownOnly = false) =>
 		[text(plain.text + "\nFrames would cost ≈" + Math.ceil(frames) + " tokens vs ≈" +
 			Math.ceil(plainTokens) + " as text" + (shownOnly ? " for the shown nodes" : "") + "; returned text.")];
-	const fullFrameTokens = totalPixels / 750 + textTokens(summaryFor(totalRefCount, pageCount));
+	const fullFrameTokens = estimateImageTokens(totalPixels) + textTokens(summaryFor(totalRefCount, pageSizes));
 	const fullTextTokens = textTokens(plain.text);
 	if (fullFrameTokens >= fullTextTokens) return fallback(fullFrameTokens, fullTextTokens);
-	const summary = summaryFor(refCount, pages.length);
+	const summary = summaryFor(refCount, pages);
 	if (pages.length < pageCount) {
-		const shownFrameTokens = pages.reduce((sum, page) => sum + page.width * page.height / 750, 0) + textTokens(summary);
+		const shownFrameTokens = estimateImageTokens(pages.reduce((sum, page) => sum + page.width * page.height, 0)) + textTokens(summary);
 		if (shownFrameTokens >= shownTextChars / 4) return fallback(shownFrameTokens, shownTextChars / 4, true);
 	}
 	return [
@@ -761,9 +797,18 @@ async function siblingWindows(ctx, target) {
 
 const noteTree = (target, snap) => noteRefs(target, Array.from(String(snap.text ?? "").matchAll(/\[ref=(e\d+)\]/g), m => m[1]));
 
-const caps = a => ({ maxWidth: a.maxWidth ?? MAX_W, maxHeight: a.maxHeight ?? MAX_H });
+const defaultCaps = { maxWidth: MAX_W, maxHeight: MAX_H };
+const caps = (a, previous) => {
+	if (a.detail !== undefined && a.detail !== "full" && a.detail !== "low")
+		throw new Error('InvalidArguments: detail must be "full" or "low"');
+	return captureCaps(a, defaultCaps, previous, IMAGE_MAX_EDGE);
+};
 const axOpts = a => pick(a, ["maxDepth", "maxNodes", "all"]);
-const CAPS_PROPS = { maxWidth: int(`Max delivered width (default ${MAX_W}).`), maxHeight: int(`Max delivered height (default ${MAX_H}).`) };
+const CAPS_PROPS = {
+	maxWidth: int(`Max delivered width (default ${MAX_W}).`),
+	maxHeight: int(`Max delivered height (default ${MAX_H}).`),
+	detail: { ...str("Use low for verification images bounded by 1024×576 or full for the normal bounds. The configured image max edge also applies."), enum: ["full", "low"] },
+};
 const AX_PROPS = {
 	maxDepth: int("Maximum tree depth."),
 	maxNodes: int("Maximum node count."),
@@ -832,13 +877,17 @@ const TOOLS = [
 	tool(
 		"screenshot",
 		"Screenshot",
-		"Capture a window or display as PNG. Pointer x,y for input tools are pixels of the latest FULL screenshot of the same target. With region, returns a zoomed detail view. Use changes: true to verify against the last full screenshot of this target. It returns a crop with its position, or no image if unchanged. Zoom and delta crops preserve the full input frame. A missing baseline, changed size or scale, or large change returns a new full screenshot.",
+		"Capture a window or display as PNG with an estimated image token cost. Use detail: low for cheaper verification. Pointer x,y for input tools are pixels of the latest FULL screenshot of the same target. With region, returns a zoomed detail view. Use changes: true to verify against the last full screenshot of this target. It returns a crop with its position, or no image if unchanged. Zoom and delta crops preserve the full input frame. A missing baseline, changed size or scale, or large change returns a new full screenshot.",
 		obj({ target: TARGET, region: obj({ x: numb("x in the full screenshot frame"), y: numb("y"), width: numb("width"), height: numb("height") }, ["x", "y", "width", "height"]), changes: bool("Compare with the previous full frame. Cannot be combined with region."), ...CAPS_PROPS }, ["target"]),
 		RO,
 		async (a, ctx) => {
 			if (a.region && a.changes) throw new Error("InvalidArguments: changes and region cannot be combined");
 			const s = await getSession(ctx);
-			if (a.region) return imageContent(await s.captureRegion(a.target, a.region, caps(a)), "zoom");
+			if (a.region) {
+				const options = caps(a);
+				inputFrameState(s, a.target).requestedCaps = options;
+				return imageContent(await s.captureRegion(a.target, a.region, options), "zoom");
+			}
 			if (a.changes) return changesScreenshot(s, ctx, a);
 			return fullScreenshot(s, ctx, a.target, caps(a));
 		},
@@ -846,7 +895,7 @@ const TOOLS = [
 	tool(
 		"ax_tree",
 		"Accessibility tree",
-		'OS accessibility tree of a window. Default format is text, one node per line: `- role "label" [ref=eN]: "value"` plus states. With format: "frames", returns up to 12 PNG pages with refs first and non-ASCII shown as \\u{…} escapes. If frames are not cheaper, returns text. Confirm exact refs using ax_find. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
+		'OS accessibility tree of a window. Default format is text, one node per line: `- role "label" [ref=eN]: "value"` plus states. With format: "frames", returns up to 12 PNG pages with per-page token estimates, refs first, and non-ASCII shown as \\u{…} escapes. If frames are not cheaper, returns text. Confirm exact refs using ax_find. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
 		obj({ target: TARGET, ...AX_PROPS, format: { ...str("Tree output: text (default) or PNG frames."), enum: ["text", "frames"] } }, ["target"]),
 		RO,
 		async (a, ctx) => {
@@ -860,13 +909,16 @@ const TOOLS = [
 	tool(
 		"observe",
 		"Screenshot + accessibility tree",
-		"Screenshot and AX tree of one target in one call.",
+		"Screenshot and AX tree of one target in one call. The image includes an estimated token cost. Use detail: low for a smaller screenshot.",
 		obj({ target: TARGET, ...CAPS_PROPS, ...AX_PROPS }, ["target"]),
 		RO,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const options = caps(a);
+			const state = inputFrameState(s, a.target);
+			state.requestedCaps = options;
 			const o = await s.observe(a.target, options, axOpts(a));
+			rememberInputFrame(state, o.capture, options);
 			screenshotBaselines.get(s)?.delete(o.capture.target);
 			noteTree(a.target, o.accessibility);
 			const { frame, note } = await unblank(() => getProbe(ctx), a.target, o.capture);
@@ -950,14 +1002,27 @@ const TOOLS = [
 	tool(
 		"clipboard_read",
 		"Read clipboard",
-		"Read clipboard text; with image: true, the clipboard image as PNG instead.",
+		"Read clipboard text; with image: true, the clipboard image as PNG with an estimated token cost.",
 		obj({ image: bool("Read an image instead of text.") }),
 		RO,
 		async a => {
 			const native = await getNative();
 			if (a.image) {
 				const img = await native.readImageFromClipboard();
-				return img ? [{ type: "image", data: Buffer.from(img.data).toString("base64"), mimeType: img.mimeType }] : [text("(no image on clipboard)")];
+				if (!img) return [text("(no image on clipboard)")];
+				const size = pngDimensions(img.data);
+				if (!size) throw new Error("CaptureFailed: Clipboard image has no readable PNG dimensions");
+				let { width, height } = size;
+				let data = Buffer.from(img.data);
+				const edge = Math.max(width, height);
+				if (IMAGE_MAX_EDGE && edge > IMAGE_MAX_EDGE) {
+					const decoded = decodePng(data);
+					if (!decoded) throw new Error("CaptureFailed: Clipboard PNG could not be resized");
+					width = Math.max(1, Math.round(width * IMAGE_MAX_EDGE / edge));
+					height = Math.max(1, Math.round(height * IMAGE_MAX_EDGE / edge));
+					data = encodePng(cropScale(decoded, { x: 0, y: 0, ...size }, width, height));
+				}
+				return [text(imageCostLine(width, height)), { type: "image", data: data.toString("base64"), mimeType: img.mimeType }];
 			}
 			const t = await native.readTextFromClipboard();
 			return [text(t ?? "(no text on clipboard)")];
