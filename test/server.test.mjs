@@ -13,6 +13,11 @@ const { callTool, cancelRequest, shutdown, useNative } = await import("../server
 
 const never = () => new Promise(() => {});
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const deferred = () => {
+	let resolve;
+	const promise = new Promise(done => { resolve = done; });
+	return { promise, resolve };
+};
 
 /** What the fake sessions do; each test overrides the methods it needs. */
 let impl;
@@ -183,38 +188,55 @@ test("#3 a hung accessibility read times out at the AX deadline and the next cal
 });
 
 test("#3 list_windows answers while another call is stuck", async () => {
-	impl.axQuery = never;
+	const entered = deferred();
+	const ax = deferred();
+	impl.axQuery = () => {
+		entered.resolve();
+		return ax.promise;
+	};
 	impl.listWindows = async () => [{ id: "7", app: "a", title: "t" }];
 	const stuck = start("ax_find", { target: "1" });
 	stuck.catch(() => {});
-	const t0 = Date.now();
-	assert.match(await run("list_windows"), /"id": "7"/);
-	assert.ok(Date.now() - t0 < 100, "did not wait for the stuck call");
-	await assert.rejects(stuck, /Timeout: ax_find/);
+	await entered.promise;
+	try {
+		assert.match(await run("list_windows"), /"id": "7"/);
+		assert.equal(sessions[0].closed, false, "listed before recycling the stuck AX session");
+	} finally {
+		ax.resolve([]);
+		await stuck;
+	}
 });
 
 test("#3 reset_session succeeds at once when the old worker will not close, and fails the stuck call", async () => {
-	impl.axQuery = never;
+	const entered = deferred();
+	impl.axQuery = () => {
+		entered.resolve();
+		return never();
+	};
 	impl.close = async () => {
 		throw new Error("Timeout: timed out closing native desktop worker");
 	};
 	const stuck = start("ax_find", { target: "1" });
 	const failed = assert.rejects(stuck, /Cancelled: ax_find: reset_session closed the session/);
-	await sleep(20);
+	await entered.promise;
 	const reply = await run("reset_session");
 	assert.match(reply, /^session closed\nwarning: .*abandoned.*timed out closing/);
 	await failed;
 });
 
 test("#3 a client cancel frees the queue even when the native call ignores it", async () => {
-	impl.typeText = never;
+	const entered = deferred();
+	impl.typeText = () => {
+		entered.resolve();
+		return never();
+	};
 	impl.listDisplays = async () => [];
 	impl.axFocused = async () => null;
 	const stuck = start("type_text", { target: "1", text: "x" }, "req-a");
 	const skipped = start("type_text", { target: "1", text: "y" }, "req-b");
 	const first = assert.rejects(stuck, /Cancelled: type_text: the client cancelled/);
 	const second = assert.rejects(skipped, /cancelled before it started; nothing was sent/);
-	await sleep(20);
+	await entered.promise;
 	cancelRequest("req-b");
 	cancelRequest("req-a");
 	await first;
@@ -314,14 +336,18 @@ test("#6 a takeover rerun after a tab goes on from the step that sent nothing", 
 	);
 });
 
-test("I type_text waits after a Tab that text follows, not after a trailing or doubled Tab", async () => {
+test("I type_text waits after a Tab that text follows, not after a trailing or doubled Tab", async t => {
 	const at = [];
-	impl.typeText = async (target, t) => void at.push(["text", t, Date.now()]);
-	impl.keyChord = async () => void at.push(["tab", "", Date.now()]);
+	const setTimeout = globalThis.setTimeout;
+	t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+		if (ms !== 100) return setTimeout(callback, ms, ...args);
+		at.push("settle");
+		return setTimeout(callback, 0, ...args);
+	});
+	impl.typeText = async (target, text) => void at.push("text" + text);
+	impl.keyChord = async () => void at.push("tab");
 	await run("type_text", { target: "1", text: "a\t\tb\t" });
-	assert.deepEqual(at.map(([k, t]) => k + t), ["texta", "tab", "tab", "textb", "tab"]);
-	assert.ok(at[1][2] - at[0][2] < 90, "no wait before the second Tab of a doubled Tab");
-	assert.ok(at[3][2] - at[2][2] >= 90, "the Tab before text settles first");
+	assert.deepEqual(at, ["texta", "tab", "tab", "settle", "textb", "tab"]);
 });
 
 // ---------- #8: exact matches in ax_find ----------
