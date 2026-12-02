@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { decodePng } from "../server/blank.mjs";
+import { estimateImageTokens, imageCostLine } from "../server/image-cost.mjs";
 import { startServer, textOf } from "./client.mjs";
 
 if (process.platform !== "win32") {
@@ -30,11 +31,12 @@ const image = reply => {
 	const png = Buffer.from(block.data, "base64");
 	return { bytes: png.length, ...decodePng(png) };
 };
-// https://platform.claude.com/docs/en/build-with-claude/vision
-const tokens = ({ width, height }) => Math.ceil(width / 28) * Math.ceil(height / 28);
+const tokens = ({ width, height }) => estimateImageTokens(width * height);
 const caps = { maxWidth: 1366, maxHeight: 768 };
+const checkCosts = process.argv.includes("--cost-aware");
 const windows = (wait = 0) => read("list_windows", { title: name, wait });
 let existingWindows = new Set();
+let restoreSize = false;
 
 function powerShell(command, extraEnv) {
 	const child = spawn("powershell.exe", ["-NoProfile", "-Command", command], {
@@ -49,6 +51,10 @@ function powerShell(command, extraEnv) {
 async function closeScratch() {
 	const [w] = await windows();
 	if (!w) return;
+	if (restoreSize) {
+		const [restore] = await read("ax_find", { target: w.id, role: "button", title: "Restore" });
+		if (restore) await call("element_press", { ref: restore.ref });
+	}
 	if (existingWindows.has(w.id)) {
 		// Ctrl+W closes only the scratch tab when Windows reused a Notepad window.
 		await call("press_keys", { target: w.id, keys: "ctrl+w" });
@@ -102,6 +108,21 @@ try {
 		await call(tool, args);
 	};
 
+	if (checkCosts) {
+		assert(!existingWindows.has(target), "Cost check needs an isolated scratch Notepad window");
+		if (w.width <= 1366) {
+			const [maximize] = await read("ax_find", { target, role: "button", title: "Maximize", exact: true });
+			assert(maximize, "The scratch Notepad window cannot be maximized");
+			await call("element_press", { ref: maximize.ref });
+			restoreSize = true;
+			for (let i = 0; i < 20 && w.width <= 1366; i++) {
+				await sleep(100);
+				w = (await windows()).find(window => window.id === target) ?? w;
+			}
+		}
+		assert(w.width > 1366, "Cost check needs Notepad wider than 1366 pixels");
+	}
+
 	// Make the dirty-tab marker stable before the baseline.
 	const before = "beforetest";
 	const typed = "screenshot";
@@ -130,6 +151,7 @@ try {
 	const status = textOf(reply);
 	const match = /^changes \S+ (\{[^\n]+\}); input coordinate frame (\d+)x(\d+)/.exec(status);
 	assert(match && diff?.width, "Expected a delta crop. " + status);
+	assert(status.includes(imageCostLine(diff.width, diff.height)));
 	const box = JSON.parse(match[1]);
 	assert.deepEqual([Number(match[2]), Number(match[3])], [baseline.width, baseline.height]);
 	assert.deepEqual([diff.width, diff.height], [box.width, box.height]);
@@ -148,10 +170,29 @@ try {
 	assert(textOf(zoom).includes("input coordinate frame " + baseline.width + "x" + baseline.height));
 	console.log("PASS delta preserved the full input frame");
 
-	const full = image(await shot(caps));
+	const fullReply = await shot(caps);
+	const full = image(fullReply);
 	assert(full?.width, "Missing full PNG for the post-typing state");
-	const size = img => [img.width + "x" + img.height, img.bytes + " bytes", "~" + tokens(img) + " Claude visual tokens"].join(", ");
+	assert(textOf(fullReply).includes(imageCostLine(full.width, full.height)));
+	const size = img => [img.width + "x" + img.height, img.bytes + " bytes", imageCostLine(img.width, img.height)].join(", ");
 	console.log("Full PNG: " + size(full));
+	if (checkCosts) {
+		const lowReply = await shot({ detail: "low" });
+		const low = image(lowReply);
+		assert(low?.width && low.width <= 1024 && low.height <= 576 && tokens(low) < tokens(full));
+		assert(textOf(lowReply).includes(imageCostLine(low.width, low.height)));
+		console.log("Low preset PNG: " + size(low));
+		const localX = edit.x - w.x + 2;
+		const localY = edit.y - w.y + 9;
+		await input("click", { target, x: Math.round(localX * low.width / w.width), y: Math.round(localY * low.height / w.height) });
+		await input("element_type", { ref: (await field()).ref, text: "X" });
+		assert.equal((await field()).value.trimEnd(), "X" + typed);
+		console.log("PASS preset-frame click reached the start of the edit line");
+		await input("click", { target, frame: "window", x: localX, y: localY });
+		await input("element_type", { ref: (await field()).ref, text: "Y" });
+		assert.equal((await field()).value.trimEnd(), "YX" + typed);
+		console.log("PASS frame: window click reached the same position after the preset");
+	}
 	console.log("Delta PNG: " + size(diff));
 	console.log("Savings: " + (100 * (1 - diff.bytes / full.bytes)).toFixed(1) + "% PNG bytes, " +
 		(100 * (1 - tokens(diff) / tokens(full))).toFixed(1) + "% estimated visual tokens");

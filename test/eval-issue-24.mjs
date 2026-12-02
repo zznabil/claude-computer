@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { randomInt } from "node:crypto";
 import { layoutAxFrames, renderAxFrame } from "../server/ax-frames.mjs";
+import { SETTINGS } from "../server/config.mjs";
+import { estimateImageTokens } from "../server/image-cost.mjs";
 import { treeFrames } from "../server/tools.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
 import { startServer, textOf } from "./client.mjs";
@@ -35,7 +37,8 @@ try {
 	});
 	const summary = textOf({ content });
 	const images = content.filter(block => block.type === "image");
-	const layout = layoutAxFrames(raw);
+	const layout = layoutAxFrames(raw, SETTINGS.image_max_edge || undefined);
+	assert(layout, "The configured image max edge is too small for this AX frame eval");
 	const fallback = images.length === 0;
 	const decision = /Frames would cost .* as text(?: for the shown nodes)?; returned text\.$/;
 	if (fallback) assert.match(summary, decision);
@@ -62,7 +65,7 @@ try {
 	const picked = candidates.slice(0, 20);
 	const wrong = picked.filter(ref => expected.get(ref) !== actual.get(ref));
 	const chars = Array.from(original).length;
-	const imageTokens = frames.reduce((tokens, frame) => tokens + frame.width * frame.height / 750, 0);
+	const imageTokens = estimateImageTokens(frames.reduce((pixels, frame) => pixels + frame.width * frame.height, 0));
 	console.log(window.app + " AX tree: nodes=" + metadata[1] + ", refs shown=" + actual.size);
 	console.log("Text: " + chars + " chars, ~" + (chars / 4).toFixed(1) + " tokens");
 	console.log("Frames: " + frames.map(frame => frame.width + "x" + frame.height).join(", ") +

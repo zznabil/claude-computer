@@ -3,7 +3,7 @@
 // guard fails with a native error instead of acting.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -275,6 +275,24 @@ test("config: host, data dir and settings precedence", () => {
 		assert.deepEqual([alone.settings.takeover, alone.settings.max_width], ["fallback", 1366]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("config: image max edge is opt-in, with environment precedence and integer validation", () => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-edge-"));
+	const file = path.join(dir, "settings.json");
+	try {
+		const env = { PLUGIN_DATA: dir };
+		assert.equal(loadConfig(env).settings.image_max_edge, 0);
+		writeFileSync(file, JSON.stringify({ image_max_edge: 1024 }));
+		assert.equal(loadConfig(env).settings.image_max_edge, 1024);
+		assert.equal(loadConfig({ ...env, PAOTUI_IMAGE_MAX_EDGE: "512.5" }).settings.image_max_edge, 1024);
+		const disabled = loadConfig({ ...env, PAOTUI_IMAGE_MAX_EDGE: "0" });
+		assert.equal(disabled.settings.image_max_edge, 0);
+		assert.equal(disabled.sources.image_max_edge, "env PAOTUI_IMAGE_MAX_EDGE");
+	} finally {
+		rmSync(file, { force: true });
+		rmdirSync(dir);
 	}
 });
 

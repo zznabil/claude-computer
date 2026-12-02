@@ -80,6 +80,7 @@ On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0
 
 - **Targets**: a window `id` from `list_windows`, `"desktop"`, or `"display:<id>"`, `"display:active"`, `"display:all"`.
 - **Verify changes** with `screenshot { target, changes: true }` after a full screenshot of that target. It returns only the changed crop with its x,y offset, or no image if unchanged. A missing baseline, different size or scale, or large change returns a new full screenshot.
+- **Image cost** appears with each image as an area-based Claude-style estimate (`width × height / 750`). Actual billing varies by model. For a smaller verification frame, use `detail: "low"` on `screenshot` or `observe`. It bounds the image to 1024×576 and preserves its aspect ratio. Follow a low-detail full frame with `changes: true` to reuse its size. Use `detail: "full"` to restore normal bounds.
 - **Coordinates**: pointer `x,y` are pixels in the **latest full screenshot of the same target**. Zoom (`region`) never changes that frame. AX bounds and `ax_element_at` use global desktop coordinates. Do not mix the two. To click without a screenshot, pass `frame: "window"` with pixels from the window's top-left corner (an `ax_find` bound minus the window's `x,y`); the server takes a silent capture to map them.
 - **Small conveniences**: a `target` may be written `window:<id>`; `raise_window` takes `target` as well as `id`; `type_text` presses Tab for `\t` and Enter for `\n`; `ax_find` lists exact title/value matches first, and `exact: true` keeps only those.
 
@@ -156,6 +157,7 @@ To update in `agy`, close running `agy` sessions first on Windows (so the open s
 | --- | --- | --- |
 | `takeover` | `fallback` | `fallback`: briefly takes over when an app rejects background input, then hands focus back. `refuse`: never steals focus; refuses `takeover: true`, desktop/display input, `raise_window`, raise AX actions, `open_application` with `activate`/`reveal`, off-macOS `element_focus`, and (macOS) menu-opening calls. |
 | `max_width` / `max_height` | `1366` / `768` | Maximum screenshot dimensions sent to the agent; input coordinates follow the delivered image. |
+| `image_max_edge` | `0` (off) | Env `PAOTUI_IMAGE_MAX_EDGE`. Caps either side of a delivered image, including explicit screenshot dimensions. AX pages reflow to fit, or return text when the cap is too small. |
 | `call_timeout_ms` | `120000` | Env: `PAOTUI_CALL_TIMEOUT_MS`. Cancels calls past deadline (`Timeout`). |
 | `install_timeout_ms` | `600000` | Env: `PAOTUI_INSTALL_TIMEOUT_MS`. Kills hung first-run `npm install`. |
 

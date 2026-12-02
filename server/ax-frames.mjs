@@ -7,7 +7,8 @@ export const CELL_WIDTH = 9;
 export const CELL_HEIGHT = 10;
 export const MAX_COLUMNS = 100;
 export const MAX_PAGES = 12;
-const ROWS = Math.floor((MAX_EDGE - 2 * MARGIN) / CELL_HEIGHT);
+// Longest supported ref prefix (e + 20 digits + delimiter) plus one content cell.
+export const MIN_FRAME_EDGE = 2 * MARGIN + 24 * CELL_WIDTH;
 
 function nodeRef(line) {
 	// Skip quoted labels, including labels that themselves contain [ref=eN].
@@ -44,14 +45,21 @@ export function renderAxFrame({ rows, width, height }) {
 	return encodePng({ width, height, rgba });
 }
 
-export function layoutAxFrames(tree) {
+export function layoutAxFrames(tree, maxEdge = MAX_EDGE) {
+	const edge = Math.min(maxEdge, MAX_EDGE);
+	if (edge < MIN_FRAME_EDGE) return undefined;
+	const maxColumns = Math.min(MAX_COLUMNS, Math.floor((edge - 2 * MARGIN) / CELL_WIDTH));
+	const maxRows = Math.floor((edge - 2 * MARGIN) / CELL_HEIGHT);
 	const pages = [], refs = new Set(), shownRefs = new Set();
+	const pageSizes = [];
 	let pageCount = 0, rowCount = 0, cols = 0, rows = [];
 	let totalPixels = 0, shownTextChars = 0, shownLines = 0;
 	const widthFor = count => 2 * MARGIN + CELL_WIDTH * count;
 	const heightFor = count => 2 * MARGIN + CELL_HEIGHT * count;
 	const finishPage = () => {
-		totalPixels += widthFor(cols) * heightFor(rowCount);
+		const size = { width: widthFor(cols), height: heightFor(rowCount) };
+		pageSizes.push(size);
+		totalPixels += size.width * size.height;
 		if (rows.length) {
 			pages.push({ rows, width: widthFor(Math.max(...rows.map(row => row.length))), height: heightFor(rows.length) });
 		}
@@ -62,7 +70,7 @@ export function layoutAxFrames(tree) {
 	const write = (row, show) => {
 		cols = Math.max(cols, row.length);
 		if (show) rows.push(row);
-		if (++rowCount === ROWS) finishPage();
+		if (++rowCount === maxRows) finishPage();
 	};
 	for (const original of tree.split(/\r?\n/)) {
 		let line = original;
@@ -74,11 +82,11 @@ export function layoutAxFrames(tree) {
 		}
 		const content = ascii(line);
 		let prefix = ref ? ref + ": " : "  ";
-		const lineWidth = MAX_COLUMNS - prefix.length;
+		const lineWidth = maxColumns - prefix.length;
 		const lineRows = Math.max(1, Math.ceil(content.length / lineWidth));
 		// Keep complete source lines so the capped images and text being compared
 		// cover the same nodes, including at the final page boundary.
-		const show = pageCount * ROWS + rowCount + lineRows <= MAX_PAGES * ROWS;
+		const show = pageCount * maxRows + rowCount + lineRows <= MAX_PAGES * maxRows;
 		if (show) {
 			shownTextChars += Array.from(original).length + (shownLines ? 1 : 0);
 			shownLines++;
@@ -93,5 +101,5 @@ export function layoutAxFrames(tree) {
 		} while (offset < content.length);
 	}
 	if (rowCount) finishPage();
-	return { pages, refCount: shownRefs.size, totalRefCount: refs.size, pageCount, totalPixels, shownTextChars };
+	return { pages, pageSizes, refCount: shownRefs.size, totalRefCount: refs.size, pageCount, totalPixels, shownTextChars };
 }
