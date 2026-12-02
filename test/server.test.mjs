@@ -59,18 +59,11 @@ beforeEach(async () => {
 	log = [];
 });
 
-test("#27 a native integrity query failure suggests one focused AX attempt and does not retry input", async () => {
-	for (const [target, failure] of [
-		["window", "cannot read process 27's integrity token"],
-		["window", "cannot inspect process 27's integrity level"],
-		["button", "cannot read process 27's integrity token"],
-	]) {
-		const refusal = `PermissionDenied: ${target} 7 cannot receive synthetic input: ${failure}; no input was sent`;
-		impl.axPerform = impl.keyChord = async () => { throw new Error(refusal); };
-		const attempt = target === "button"
-			? start("element_press", { ref: "e7" })
-			: start("press_keys", { target: "7", keys: "7" });
-		await assert.rejects(attempt, error => {
+test("#27 a window integrity query failure suggests one focused AX attempt and does not retry input", async () => {
+	for (const failure of ["cannot read process 27's integrity token", "cannot inspect process 27's integrity level"]) {
+		const refusal = `PermissionDenied: window 7 cannot receive synthetic input: ${failure}; no input was sent`;
+		impl.keyChord = async () => { throw new Error(refusal); };
+		await assert.rejects(start("press_keys", { target: "7", keys: "7" }), error => {
 			assert.equal(error.message, refusal);
 			const reply = tidyNativeError(error.message);
 			assert.equal(reply.split("\n")[0], refusal);
@@ -82,6 +75,20 @@ test("#27 a native integrity query failure suggests one focused AX attempt and d
 		});
 	}
 	assert.equal(called("keyChord").length, 2);
+	assert.equal(called("axPerform").length, 0);
+});
+
+test("#27 a refused AX button press advises readback and manual action without another press", async () => {
+	const refusal = "PermissionDenied: button 7 cannot receive synthetic input: cannot read process 27's integrity token; no input was sent";
+	impl.axPerform = async () => { throw new Error(refusal); };
+	await assert.rejects(start("element_press", { ref: "e7" }), error => {
+		assert.equal(error.message, refusal);
+		const reply = tidyNativeError(error.message);
+		assert.equal(reply.split("\n")[0], refusal);
+		assert.match(reply, /AppContainer.*ax_find or ax_tree.*took effect.*ask the user.*manually/);
+		assert.doesNotMatch(reply, /element_focus|element_press/);
+		return true;
+	});
 	assert.equal(called("axPerform").length, 1);
 });
 
