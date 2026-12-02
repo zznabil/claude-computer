@@ -15,18 +15,18 @@ const exists = rel => existsSync(path.join(root, rel));
 const pkg = read("package.json");
 const claude = read(".claude-plugin/plugin.json");
 const market = read(".claude-plugin/marketplace.json");
-const agy = read(".antigravity-plugin/plugin.json");
+const agy = read("plugin.json");
 const agyMcp = read("mcp_config.json");
 const semver = /^\d+\.\d+\.\d+$/;
 
 // Versions: one version everywhere, and the release tag must match it.
 if (!semver.test(pkg.version)) fail(`package.json version ${pkg.version} is not X.Y.Z`);
-for (const [file, v] of [[".claude-plugin/plugin.json", claude.version], [".antigravity-plugin/plugin.json", agy.version]])
+for (const [file, v] of [[".claude-plugin/plugin.json", claude.version], ["plugin.json", agy.version]])
 	if (v !== pkg.version) fail(`${file} version ${v} != package.json ${pkg.version}`);
 const tagAt = process.argv.indexOf("--tag");
 if (tagAt > 0) {
 	const tag = process.argv[tagAt + 1] ?? "";
-	if (tag !== `v${pkg.version}`) fail(`tag ${tag} != v${pkg.version} (package.json and both manifests)`);
+	if (tag !== `v${pkg.version}`) fail(`tag ${tag} != v${pkg.version} (package.json and plugin manifests)`);
 }
 
 // Claude Code plugin + marketplace.
@@ -43,10 +43,12 @@ const entry = market.plugins?.find(p => p.name === "paotui");
 if (!entry || entry.source !== "./") fail(".claude-plugin/marketplace.json must list paotui with source ./");
 
 // Antigravity native plugin (docs: plugins.md, mcp_servers.md, rules.md of the agy-customizations skill).
+// Both hosts can read the root manifest. A nested manifest causes an agy strict-mode warning.
+if (exists(".antigravity-plugin/plugin.json")) fail("Remove .antigravity-plugin/plugin.json so agy reads the root plugin.json");
 const AGY_KEYS = new Set(["name", "version", "description", "author", "homepage", "repository", "logo", "disabled"]);
-for (const k of Object.keys(agy)) if (!AGY_KEYS.has(k)) fail(`.antigravity-plugin/plugin.json has unknown key ${k}`);
-if (agy.name !== "paotui") fail(`.antigravity-plugin/plugin.json name ${agy.name} != paotui`);
-for (const k of ["homepage"]) if (agy[k] !== undefined && !/^https:\/\//.test(agy[k])) fail(`.antigravity-plugin/plugin.json ${k} must be https://`);
+for (const k of Object.keys(agy)) if (!AGY_KEYS.has(k)) fail(`plugin.json has unknown key ${k}`);
+if (agy.name !== "paotui") fail(`plugin.json name ${agy.name} != paotui`);
+for (const k of ["homepage"]) if (agy[k] !== undefined && !/^https:\/\//.test(agy[k])) fail(`plugin.json ${k} must be https://`);
 if (agy.logo) {
 	if (!exists(agy.logo)) fail(`agy logo ${agy.logo} missing`);
 	if (agy.logo.split("/").some(part => part.startsWith("."))) fail(`agy logo ${agy.logo} is under a dot-directory, which the Marketplace bundle drops`);

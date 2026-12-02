@@ -4,6 +4,10 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity desktop and the agy CLI now read the same root `plugin.json`. This fixes desktop manifest loading and passes agy strict validation (#38).
+
 ## [0.9.0] - 2026-12-02
 
 ### Changed

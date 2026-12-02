@@ -196,6 +196,8 @@ To update in `agy`, close running `agy` sessions first on Windows (so the open s
 - **License**: MIT — see [LICENSE](LICENSE).
 - **Updating the addon**: the pin is exact and updated by hand. `node scripts/check-addon-drift.mjs` lists every place that names it and compares with npm; a weekly workflow opens an issue on drift. To bump: change all of those places to the new version, run `npm test` and `node test/live-hold.mjs`, then release.
 
+Antigravity desktop and `agy` share the root `plugin.json`. Claude Code reads `.claude-plugin/plugin.json`. Keep both manifest versions in sync with `package.json`.
+
 ```sh
 npm install                    # optional: install platform addon into ./node_modules
 npm test                       # protocol, annotation, config, refuse and timeout tests
