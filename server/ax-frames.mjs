@@ -45,40 +45,53 @@ export function renderAxFrame({ rows, width, height }) {
 }
 
 export function layoutAxFrames(tree) {
-	const pages = [], refs = new Set();
+	const pages = [], refs = new Set(), shownRefs = new Set();
 	let pageCount = 0, rowCount = 0, cols = 0, rows = [];
+	let totalPixels = 0, shownTextChars = 0, shownLines = 0;
+	const widthFor = count => 2 * MARGIN + CELL_WIDTH * count;
+	const heightFor = count => 2 * MARGIN + CELL_HEIGHT * count;
 	const finishPage = () => {
-		if (pageCount < MAX_PAGES) {
-			pages.push({ rows, width: 2 * MARGIN + CELL_WIDTH * cols, height: 2 * MARGIN + CELL_HEIGHT * rowCount });
+		totalPixels += widthFor(cols) * heightFor(rowCount);
+		if (rows.length) {
+			pages.push({ rows, width: widthFor(Math.max(...rows.map(row => row.length))), height: heightFor(rows.length) });
 		}
 		pageCount++;
 		rows = [];
 		rowCount = cols = 0;
 	};
-	const write = (row, ref) => {
-		if (pageCount < MAX_PAGES) {
-			rows.push(row);
-			cols = Math.max(cols, row.length);
-			if (ref) refs.add(ref);
-		}
+	const write = (row, show) => {
+		cols = Math.max(cols, row.length);
+		if (show) rows.push(row);
 		if (++rowCount === ROWS) finishPage();
 	};
-	for (let line of tree.split(/\r?\n/)) {
+	for (const original of tree.split(/\r?\n/)) {
+		let line = original;
 		const match = nodeRef(line);
 		const ref = match?.[1];
 		if (ref) {
+			refs.add(ref);
 			line = line.slice(0, match.index).replace(/ $/, "") + line.slice(match.index + match[0].length);
 		}
 		const content = ascii(line);
 		let prefix = ref ? ref + ": " : "  ";
+		const lineWidth = MAX_COLUMNS - prefix.length;
+		const lineRows = Math.max(1, Math.ceil(content.length / lineWidth));
+		// Keep complete source lines so the capped images and text being compared
+		// cover the same nodes, including at the final page boundary.
+		const show = pageCount * ROWS + rowCount + lineRows <= MAX_PAGES * ROWS;
+		if (show) {
+			shownTextChars += Array.from(original).length + (shownLines ? 1 : 0);
+			shownLines++;
+			if (ref) shownRefs.add(ref);
+		}
 		let offset = 0;
 		do {
-			const end = offset + MAX_COLUMNS - prefix.length;
-			write(prefix + content.slice(offset, end), ref);
+			const end = offset + lineWidth;
+			write(prefix + content.slice(offset, end), show);
 			offset = end;
 			prefix = ref ? ref + "+ " : "+ ";
 		} while (offset < content.length);
 	}
 	if (rowCount) finishPage();
-	return { pages, refCount: refs.size, pageCount };
+	return { pages, refCount: shownRefs.size, totalRefCount: refs.size, pageCount, totalPixels, shownTextChars };
 }

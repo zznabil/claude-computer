@@ -1,5 +1,5 @@
 // Usage: node test/eval-issue-24.mjs [window-id]
-// Without an ID, use an open Excel, Settings, or File Explorer window.
+// Without an ID, use the largest listed window.
 import assert from "node:assert/strict";
 import { randomInt } from "node:crypto";
 import { layoutAxFrames, renderAxFrame } from "../server/ax-frames.mjs";
@@ -17,10 +17,9 @@ try {
 	};
 	const windows = JSON.parse(textOf(await call("list_windows", {})));
 	const window = process.argv[2]
-		? windows.find(w => w.id === process.argv[2])
-		: windows.find(w => /^(?:Microsoft )?Excel$/i.test(w.app))
-			?? windows.find(w => /^(Settings|File Explorer|Windows Explorer)$/i.test(w.app) && w.height >= 200);
-	assert(window, "Open an Excel, Settings, or File Explorer window, or pass another window ID");
+		? windows.find(w => String(w.id) === process.argv[2])
+		: windows.reduce((largest, w) => !largest || w.width * w.height > largest.width * largest.height ? w : largest, undefined);
+	assert(window, "Choose a window ID from list_windows, then run node test/eval-issue-24.mjs <window-id>");
 	const options = { target: window.id, all: true, maxNodes: 1600, maxDepth: 22 };
 	const original = textOf(await call("ax_tree", options));
 	const metadata = /\nnodes=(\?|\d+)([^\n]*)(?:\n(covered: [^\n]*))?$/.exec(original);
@@ -38,7 +37,8 @@ try {
 	const images = content.filter(block => block.type === "image");
 	const layout = layoutAxFrames(raw);
 	const fallback = images.length === 0;
-	if (fallback) assert.match(summary, /Frames would cost .* as text; returned text\.$/);
+	const decision = /Frames would cost .* as text(?: for the shown nodes)?; returned text\.$/;
+	if (fallback) assert.match(summary, decision);
 	const pngs = fallback ? layout.pages.map(renderAxFrame) : images.map(block => Buffer.from(block.data, "base64"));
 	const frames = pngs.map(readAxFrame);
 	const recovered = readAxRows(frames);
@@ -50,7 +50,7 @@ try {
 		const tagged = /^\s*-\s+\S+\s+("(?:\\.|[^"\\])*") \[ref=(e\d+)\]/.exec(line);
 		if (tagged && plannedRefs.has(tagged[2])) expected.set(tagged[2], tagged[1]);
 	}
-	assert(expected.size >= 20, "The target tree has fewer than 20 distinct labelled refs");
+	assert(expected.size >= 20, "The target tree has fewer than 20 distinct labelled refs; try node test/eval-issue-24.mjs <window-id> with another ID from list_windows");
 	const actual = new Map(recovered.filter(row => row.ref).map(row => [row.ref, label.exec(row.content)?.[1]]));
 	assert.equal(actual.size, layout.refCount, "Decoded ref count differs from the frame layout");
 	if (!fallback) assert.equal(actual.size, Number(/\brefs=(\d+)/.exec(summary)?.[1]));
@@ -71,9 +71,10 @@ try {
 		console.log("Decision: " + summary.split("\n").at(-1));
 	} else {
 		const summaryTokens = Array.from(summary).length / 4;
-		assert(imageTokens + summaryTokens < chars / 4, "The frame response costs more than text");
+		const comparedChars = layout.pageCount > layout.pages.length ? layout.shownTextChars : chars;
+		assert(imageTokens + summaryTokens < comparedChars / 4, "The frame response costs more than text for the same coverage");
 		console.log("Summary: ~" + summaryTokens.toFixed(1) + " text tokens; total frame response " +
-			(100 * (1 - (imageTokens + summaryTokens) / (chars / 4))).toFixed(1) + "% below text estimate");
+			(100 * (1 - (imageTokens + summaryTokens) / (comparedChars / 4))).toFixed(1) + "% below text estimate for the same coverage");
 	}
 	assert.equal(wrong.length, 0, "PNG ref/label mismatch for " + wrong.join(", "));
 	console.log("PASS " + picked.length + "/20 random refs and labels recovered from PNG pixels");
@@ -84,7 +85,7 @@ try {
 		readAxFrame(Buffer.from(wireImages[0].data, "base64"));
 		console.log("PASS ax_tree format=frames returned " + wireImages.length + " live PNG pages and the ref guidance");
 	} else {
-		assert.match(textOf(wire), /Frames would cost .* as text; returned text\.$/);
+		assert.match(textOf(wire), decision);
 		console.log("PASS ax_tree format=frames returned text with the cost comparison");
 	}
 	console.log("Vision-model reading and actions were not evaluated");

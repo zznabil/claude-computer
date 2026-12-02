@@ -95,6 +95,28 @@ test("#24 ax_tree caps cheaper frames and explains how to get the remaining node
 	assert.match(textOf(reply), /showing 12 of 13 pages.*maxNodes.*ax_find within/);
 });
 
+test("#24 adding rows cannot make an expensive sparse prefix look cheaper by hiding the tail", async () => {
+	const sparse = Array.from({ length: 4000 }, (_, i) =>
+		'- cell "' + (i % 156 === 0 ? "x".repeat(80) : "x") + '" [ref=e' + (i + 1) + "]");
+	const denseTail = Array.from({ length: 4000 - 1872 }, (_, i) =>
+		'- cell "' + "y".repeat(80) + '" [ref=e' + (1873 + i) + "]");
+	for (const rows of [sparse.slice(0, 1872), sparse, [...sparse.slice(0, 1872), ...denseTail]]) {
+		impl.axSnapshot = async () => ({ text: rows.join("\n"), nodeCount: rows.length });
+		const reply = await start("ax_tree", { target: "7", format: "frames" });
+		assert.equal(reply.content.length, 1);
+		assert(textOf(reply).includes(rows.at(-1)));
+		const comparison = rows.at(-1).includes("yyy") ? " as text for the shown nodes" : " as text";
+		assert(textOf(reply).endsWith(comparison + "; returned text."));
+	}
+});
+
+test("capabilities identifies the running tool schema independently of package version", async () => {
+	const first = JSON.parse(await run("capabilities"));
+	assert.match(first.serverVersion, /^\d+\.\d+\.\d+/);
+	assert.match(first.toolSchemaVersion, /^[a-f0-9]{16}$/);
+	assert.equal(JSON.parse(await run("capabilities")).toolSchemaVersion, first.toolSchemaVersion);
+});
+
 // ---------- #3: a stuck UI Automation call must not wedge the server ----------
 test("#3 a hung accessibility read times out at the AX deadline and the next call gets a new session", async () => {
 	impl.axSnapshot = never;

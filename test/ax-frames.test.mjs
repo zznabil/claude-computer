@@ -59,3 +59,16 @@ test("AX frame layout retains only the first twelve pages and counts their refs"
 	assert.equal(refCount, MAX_PAGES * 156);
 	assert.match(pages.at(-1).rows.at(-1), /^e1872: /);
 });
+
+test("AX frame cap stops at a complete source line and prices every page", () => {
+	const prefix = Array.from({ length: 1871 }, (_, i) => '- cell "Row" [ref=e' + (i + 1) + "]").join("\n");
+	const tree = prefix + '\n- cell "' + "ℹ".repeat(100) + '" [ref=e1872]';
+	const { pages, pageCount, refCount, totalRefCount, totalPixels, shownTextChars } = layoutAxFrames(tree);
+	assert.equal(pages.length, MAX_PAGES);
+	assert.equal(pageCount, 13);
+	assert.equal(refCount, 1871);
+	assert.equal(totalRefCount, 1872);
+	assert.match(pages.at(-1).rows.at(-1), /^e1871: /);
+	assert.equal(shownTextChars, prefix.length);
+	assert(totalPixels > pages.reduce((sum, page) => sum + page.width * page.height, 0));
+});

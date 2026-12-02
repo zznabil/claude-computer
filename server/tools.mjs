@@ -4,6 +4,7 @@
 // unavailable is rerun once in takeover (setting "fallback") or refused
 // (setting "refuse").
 
+import { createHash } from "node:crypto";
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
 import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapshotWindows } from "./windows.mjs";
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
@@ -662,23 +663,31 @@ function treeContent(snap) {
 
 export function treeFrames(snap) {
 	const plain = treeContent(snap);
-	const { pages, refCount, pageCount } = layoutAxFrames(snap.text || "(empty tree)");
-	const lines = [
-		["nodes=" + (snap.nodeCount ?? "?"), "refs=" + refCount, "frames=" + pages.length].join(" "),
-		"Use ax_find to confirm exact refs before acting. Use format: text for exact text or Unicode labels.",
-	];
-	if (pageCount > pages.length)
-		lines.push("Page cap: showing " + pages.length + " of " + pageCount +
-			" pages. Use format: text for the rest, raise maxNodes if truncated, or query a subtree with ax_find within.");
-	if (snap.truncated) lines.push("truncated: raise maxNodes/maxDepth or use ax_find");
-	if (snap.covered) lines.push("covered: the window was fully covered; the tree may be stale");
-	const summary = lines.join("\n");
-	const textTokens = Array.from(plain.text).length / 4;
-	const frameTokens = pages.reduce((sum, page) => sum + page.width * page.height / 750, 0)
-		+ Array.from(summary).length / 4;
-	if (frameTokens >= textTokens)
-		return [text(plain.text + "\nFrames would cost ≈" + Math.ceil(frameTokens) +
-			" tokens vs ≈" + Math.ceil(textTokens) + " as text; returned text.")];
+	const { pages, refCount, totalRefCount, pageCount, totalPixels, shownTextChars } = layoutAxFrames(snap.text || "(empty tree)");
+	const summaryFor = (refs, count) => {
+		const lines = [
+			["nodes=" + (snap.nodeCount ?? "?"), "refs=" + refs, "frames=" + count].join(" "),
+			"Use ax_find to confirm exact refs before acting. Use format: text for exact text or Unicode labels.",
+		];
+		if (count < pageCount)
+			lines.push("Page cap: showing " + count + " of " + pageCount +
+				" pages. Use format: text for the rest, raise maxNodes if truncated, or query a subtree with ax_find within.");
+		if (snap.truncated) lines.push("truncated: raise maxNodes/maxDepth or use ax_find");
+		if (snap.covered) lines.push("covered: the window was fully covered; the tree may be stale");
+		return lines.join("\n");
+	};
+	const textTokens = value => Array.from(value).length / 4;
+	const fallback = (frames, plainTokens, shownOnly = false) =>
+		[text(plain.text + "\nFrames would cost ≈" + Math.ceil(frames) + " tokens vs ≈" +
+			Math.ceil(plainTokens) + " as text" + (shownOnly ? " for the shown nodes" : "") + "; returned text.")];
+	const fullFrameTokens = totalPixels / 750 + textTokens(summaryFor(totalRefCount, pageCount));
+	const fullTextTokens = textTokens(plain.text);
+	if (fullFrameTokens >= fullTextTokens) return fallback(fullFrameTokens, fullTextTokens);
+	const summary = summaryFor(refCount, pages.length);
+	if (pages.length < pageCount) {
+		const shownFrameTokens = pages.reduce((sum, page) => sum + page.width * page.height / 750, 0) + textTokens(summary);
+		if (shownFrameTokens >= shownTextChars / 4) return fallback(shownFrameTokens, shownTextChars / 4, true);
+	}
 	return [
 		text(summary),
 		...pages.map(page => ({ type: "image", data: renderAxFrame(page).toString("base64"), mimeType: "image/png" })),
@@ -764,10 +773,10 @@ const AX_PROPS = {
 // ---------- catalogue ----------
 const TOOLS = [
 	// ----- inspection (read-only) -----
-	tool("capabilities", "Computer capabilities", "Backend, permissions, display count, lock state, takeover setting and loaded addon.", obj({}), RO, async (a, ctx) => {
+	tool("capabilities", "Computer capabilities", "Backend, permissions, display count, lock state, takeover setting, and running server and tool schema versions.", obj({}), RO, async (a, ctx) => {
 		const s = await getProbe(ctx);
 		const stops = (peekSession("main") ?? s).escapeStops;
-		return [json({ ...s.capabilities, screenState: s.screenState, serverVersion: VERSION, takeoverSetting: TAKEOVER, escapeStops: stops, host: HOST, dataDir: dataDir(), settings: SETTINGS, settingSources: SETTING_SOURCES, settingsFile: SETTINGS_FILE, platform: `${process.platform}-${process.arch}` })];
+		return [json({ ...s.capabilities, screenState: s.screenState, serverVersion: VERSION, toolSchemaVersion: TOOL_SCHEMA_VERSION, takeoverSetting: TAKEOVER, escapeStops: stops, host: HOST, dataDir: dataDir(), settings: SETTINGS, settingSources: SETTING_SOURCES, settingsFile: SETTINGS_FILE, platform: `${process.platform}-${process.arch}` })];
 	}),
 	tool("list_displays", "List displays", "Monitors with global logical geometry and pixel size.", obj({}), RO, async (a, ctx) => [json(await (await getProbe(ctx)).listDisplays())]),
 	tool(
@@ -1355,6 +1364,8 @@ function validate(schema, args, quiet = false) {
 }
 
 export const toolDefs = TOOLS.map(t => t.def);
+// Identifies the tool catalogue even across builds with the same package version.
+const TOOL_SCHEMA_VERSION = createHash("sha256").update(JSON.stringify(toolDefs)).digest("hex").slice(0, 16);
 
 export { useNative };
 export const setLogger = setSessionLogger;
