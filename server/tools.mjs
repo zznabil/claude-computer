@@ -7,6 +7,7 @@
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
 import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapshotWindows } from "./windows.mjs";
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
+import { cropScale, decodePng, encodePng, isUniform } from "./blank.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
@@ -443,7 +444,43 @@ const LOCKED_NOTE =
 		? "screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt. This frame does not show the app's current state; captures and input cannot confirm anything until someone unlocks or reconnects the session, or closes the secure desktop."
 		: "screenLocked: the user session is locked/unavailable; this frame may be the lock screen or stale";
 
-function imageContent(frame, label) {
+
+/**
+ * Issue #22: a window capture that comes back as one flat colour (GPU-composited
+ * windows such as Electron apps). When that window is in front, the frame is
+ * rebuilt from display pixels at its bounds; otherwise the result says so.
+ * Input coordinates stay those of the window frame.
+ */
+async function unblank(s, target, frame) {
+	const id = String(target).replace(/^window:/, "");
+	if (!/^\d+$/.test(id)) return { frame };
+	let img;
+	try {
+		img = decodePng(frame.data);
+	} catch {
+		return { frame };
+	}
+	if (!img || !isUniform(img)) return { frame };
+	const hint = "blank: window capture returned one flat colour, which GPU-drawn windows (Electron, Chromium) often do";
+	const w = (await s.listWindows()).find(x => String(x.id) === id);
+	if (!w?.focused)
+		return { frame, note: `${hint}. The window is not in front, so its screen pixels would show other windows; bring it to the front only if the user agrees, or use ax_tree.` };
+	const d = (await s.listDisplays()).find(x => w.x >= x.x && w.y >= x.y && w.x + w.width <= x.x + x.width && w.y + w.height <= x.y + x.height);
+	if (!d) return { frame, note: `${hint}. The window spans more than one display, so no screen pixels were substituted.` };
+	const shot = await s.capture(`display:${d.id}`, { maxWidth: d.pixelWidth ?? d.width, maxHeight: d.pixelHeight ?? d.height });
+	const screen = decodePng(shot.data);
+	if (!screen) return { frame, note: hint };
+	const k = screen.width / d.width;
+	const rect = { x: Math.round((w.x - d.x) * k), y: Math.round((w.y - d.y) * k), width: Math.round(w.width * k), height: Math.round(w.height * k) };
+	const out = cropScale(screen, rect, img.width, img.height);
+	if (isUniform(out)) return { frame, note: `${hint}; the screen pixels at its bounds are one flat colour too, so this may be the real content.` };
+	return {
+		frame: { ...frame, data: encodePng(out) },
+		note: `${hint}, so this image is display ${d.id}'s screen pixels at the window's bounds (the window is in front). Input coordinates are still this window's frame. Side effect: display:${d.id} now has a fresh input frame.`,
+	};
+}
+
+function imageContent(frame, label, note) {
 	const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 	const lines = [
 		`${label} ${frame.target} ${frame.width}x${frame.height}${scaled ? ` (scaled from ${frame.sourceWidth}x${frame.sourceHeight})` : ""}; input coordinate frame ${frame.coordinateWidth}x${frame.coordinateHeight}`,
@@ -452,6 +489,7 @@ function imageContent(frame, label) {
 		lines.push(`zoom of region ${JSON.stringify(frame.region)}; keep using the full screenshot's coordinates for input, not zoom pixels`);
 	if (frame.screenLocked) lines.push(LOCKED_NOTE);
 	if (frame.covered) lines.push("covered: the window was fully covered; the frame may be stale, do not verify changes from it");
+	if (note) lines.push(note);
 	return [
 		text(lines.join("\n")),
 		{ type: "image", data: Buffer.from(frame.data).toString("base64"), mimeType: "image/png" },
@@ -608,8 +646,9 @@ const TOOLS = [
 		RO,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			const frame = a.region ? await s.captureRegion(a.target, a.region, caps(a)) : await s.capture(a.target, caps(a));
-			return imageContent(frame, a.region ? "zoom" : "screenshot");
+			if (a.region) return imageContent(await s.captureRegion(a.target, a.region, caps(a)), "zoom");
+			const { frame, note } = await unblank(s, a.target, await s.capture(a.target, caps(a)));
+			return imageContent(frame, "screenshot", note);
 		},
 	),
 	tool(
@@ -633,7 +672,8 @@ const TOOLS = [
 		async (a, ctx) => {
 			const o = await (await getSession(ctx)).observe(a.target, caps(a), axOpts(a));
 			noteTree(a.target, o.accessibility);
-			return [...imageContent(o.capture, "screenshot"), treeContent(o.accessibility)];
+			const { frame, note } = await unblank(await getSession(ctx), a.target, o.capture);
+			return [...imageContent(frame, "screenshot", note), treeContent(o.accessibility)];
 		},
 	),
 	tool(
