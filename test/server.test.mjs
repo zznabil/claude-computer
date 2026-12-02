@@ -1,6 +1,7 @@
 // Server-layer behaviour against a stand-in addon: no native code, no desktop.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
+import { decodePng, encodePng } from "../server/blank.mjs";
 import { describeWindowMiss } from "../server/windows.mjs";
 
 process.env.PAOTUI_CALL_TIMEOUT_MS = "2000";
@@ -757,4 +758,95 @@ test("K a WindowNotFound near the deadline keeps the session while the window li
 	assert.match(err.message, /^WindowNotFound: window '9' was not found\nOpen windows/);
 	assert.doesNotMatch(err.message, /recycled/);
 	assert.equal(sessions.filter(x => x.closed).length, 0);
+});
+
+function deltaFrame(target, { width = 100, height = 80, sourceWidth = width, scale = 1, paint = () => {} } = {}) {
+	const rgba = Buffer.alloc(width * height * 4, 255);
+	rgba[0] = 0; // A stable nonuniform pixel keeps this on the native window capture path.
+	paint(rgba, width);
+	return {
+		target, width, height, sourceWidth, sourceHeight: height, coordinateWidth: width, coordinateHeight: height,
+		displays: [{ id: target, width: sourceWidth, height, scale, pixelWidth: width, pixelHeight: height }],
+		data: encodePng({ width, height, rgba }),
+	};
+}
+
+const pngOf = reply => {
+	const data = reply.content.find(item => item.type === "image")?.data;
+	return data && decodePng(Buffer.from(data, "base64"));
+};
+
+test("#23 an unchanged frame returns no image even with noise within tolerance", async () => {
+	let paint;
+	impl.capture = async target => deltaFrame(target, { paint });
+	await start("screenshot", { target: "7", maxWidth: 100, maxHeight: 80 });
+	paint = rgba => { rgba[8] = 253; };
+	const delta = await start("screenshot", { target: "window:7", changes: true });
+	assert.match(textOf(delta), /^no change for 7; input coordinate frame 100x80/);
+	assert.equal(pngOf(delta), undefined);
+	assert.deepEqual(called("capture").map(entry => entry[2]), [
+		{ maxWidth: 100, maxHeight: 80 }, { maxWidth: 100, maxHeight: 80 },
+	]);
+	assert.equal(sessions.length, 2);
+});
+
+test("#23 a small RGBA change returns a padded crop relative to the same full frame", async () => {
+	let paint;
+	impl.capture = async target => deltaFrame(target, { paint });
+	await start("screenshot", { target: "7" });
+	paint = (rgba, width) => { rgba[(20 * width + 33) * 4 + 3] = 150; };
+	for (let i = 0; i < 2; i++) {
+		const delta = await start("screenshot", { target: "7", changes: true });
+		assert.match(textOf(delta), /{"x":29,"y":16,"width":9,"height":9}; input coordinate frame 100x80/);
+		const png = pngOf(delta);
+		assert.equal(png.width, 9);
+		assert.equal(png.height, 9);
+		assert.equal(png.rgba[(4 * 9 + 4) * 4 + 3], 150);
+	}
+	assert.equal(called("capture").length, 3);
+});
+
+test("#23 a large change returns a full frame and replaces the baseline", async () => {
+	let paint;
+	impl.capture = async target => deltaFrame(target, { paint });
+	await start("screenshot", { target: "7" });
+	paint = rgba => { rgba.fill(0); rgba[4] = 255; };
+	const full = await start("screenshot", { target: "7", changes: true });
+	assert.match(textOf(full), /changed region covers most/);
+	assert.equal(pngOf(full).width, 100);
+	assert.match(await run("screenshot", { target: "7", changes: true }), /^no change/);
+});
+
+test("#23 changed size or scale resets the full frame", async () => {
+	let options = {};
+	impl.capture = async target => deltaFrame(target, options);
+	await start("screenshot", { target: "7" });
+	options = { width: 96 };
+	const resized = await start("screenshot", { target: "7", changes: true });
+	assert.match(textOf(resized), /size, scale, or display layout changed/);
+	assert.equal(pngOf(resized).width, 96);
+	options.scale = 1.25;
+	assert.match(await run("screenshot", { target: "7", changes: true }), /size, scale, or display layout changed/);
+	assert.match(await run("screenshot", { target: "7", changes: true }), /^no change/);
+});
+
+test("#23 no earlier full frame for this target returns a new full baseline", async () => {
+	impl.capture = async target => deltaFrame(target);
+	await start("screenshot", { target: "7" });
+	const initial = await start("screenshot", { target: "8", changes: true });
+	assert.match(textOf(initial), /No earlier full frame for this target/i);
+	assert.equal(pngOf(initial).width, 100);
+	assert.match(await run("screenshot", { target: "8", changes: true }), /^no change/);
+	await start("reset_session");
+	assert.match(await run("screenshot", { target: "8", changes: true }), /No earlier full frame/);
+});
+
+test("#23 observe seeds a baseline and region cannot be requested with changes", async () => {
+	impl.observe = async target => ({ capture: deltaFrame(target), accessibility: { text: "- window" } });
+	impl.capture = async target => deltaFrame(target);
+	await start("observe", { target: "7" });
+	assert.match(await run("screenshot", { target: "7", changes: true }), /^no change/);
+	await assert.rejects(start("screenshot", {
+		target: "7", changes: true, region: { x: 0, y: 0, width: 10, height: 10 },
+	}), /changes and region cannot be combined/);
 });
