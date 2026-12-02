@@ -5,7 +5,8 @@ export const MAX_EDGE = 1568;
 export const MARGIN = 4;
 export const CELL_WIDTH = 9;
 export const CELL_HEIGHT = 10;
-const COLS = Math.floor((MAX_EDGE - 2 * MARGIN) / CELL_WIDTH);
+export const MAX_COLUMNS = 100;
+export const MAX_PAGES = 12;
 const ROWS = Math.floor((MAX_EDGE - 2 * MARGIN) / CELL_HEIGHT);
 
 function nodeRef(line) {
@@ -23,9 +24,7 @@ function ascii(line) {
 	return escaped.replace(/ +$/, spaces => "\\u{20}".repeat(spaces.length));
 }
 
-function raster(rows) {
-	const width = 2 * MARGIN + CELL_WIDTH * Math.max(...rows.map(row => row.length));
-	const height = 2 * MARGIN + CELL_HEIGHT * rows.length;
+export function renderAxFrame({ rows, width, height }) {
 	const rgba = Buffer.alloc(width * height * 4, 255);
 	for (let row = 0; row < rows.length; row++) {
 		const y = MARGIN + row * CELL_HEIGHT;
@@ -45,33 +44,41 @@ function raster(rows) {
 	return encodePng({ width, height, rgba });
 }
 
-export function renderAxFrames(tree) {
+export function layoutAxFrames(tree) {
 	const pages = [], refs = new Set();
-	let rows = [];
-	const write = row => {
-		rows.push(row);
-		if (rows.length === ROWS) {
-			pages.push(raster(rows));
-			rows = [];
+	let pageCount = 0, rowCount = 0, cols = 0, rows = [];
+	const finishPage = () => {
+		if (pageCount < MAX_PAGES) {
+			pages.push({ rows, width: 2 * MARGIN + CELL_WIDTH * cols, height: 2 * MARGIN + CELL_HEIGHT * rowCount });
 		}
+		pageCount++;
+		rows = [];
+		rowCount = cols = 0;
+	};
+	const write = (row, ref) => {
+		if (pageCount < MAX_PAGES) {
+			rows.push(row);
+			cols = Math.max(cols, row.length);
+			if (ref) refs.add(ref);
+		}
+		if (++rowCount === ROWS) finishPage();
 	};
 	for (let line of tree.split(/\r?\n/)) {
 		const match = nodeRef(line);
 		const ref = match?.[1];
 		if (ref) {
-			refs.add(ref);
 			line = line.slice(0, match.index).replace(/ $/, "") + line.slice(match.index + match[0].length);
 		}
 		const content = ascii(line);
 		let prefix = ref ? ref + ": " : "  ";
 		let offset = 0;
 		do {
-			const end = offset + COLS - prefix.length;
-			write(prefix + content.slice(offset, end));
+			const end = offset + MAX_COLUMNS - prefix.length;
+			write(prefix + content.slice(offset, end), ref);
 			offset = end;
 			prefix = ref ? ref + "+ " : "+ ";
 		} while (offset < content.length);
 	}
-	if (rows.length) pages.push(raster(rows));
-	return { pages, refCount: refs.size };
+	if (rowCount) finishPage();
+	return { pages, refCount: refs.size, pageCount };
 }

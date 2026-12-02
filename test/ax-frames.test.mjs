@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderAxFrames } from "../server/ax-frames.mjs";
+import { CELL_WIDTH, MARGIN, MAX_COLUMNS, MAX_PAGES, layoutAxFrames, renderAxFrame } from "../server/ax-frames.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
+
+function renderAxFrames(tree) {
+	const layout = layoutAxFrames(tree);
+	return { ...layout, pages: layout.pages.map(renderAxFrame) };
+}
 
 test("AX frame glyphs preserve refs, ASCII punctuation, and escaped Unicode", () => {
 	const printable = Array.from({ length: 95 }, (_, n) => String.fromCharCode(32 + n)).join("");
@@ -35,10 +40,22 @@ test("AX frame paging preserves order and continuations across the page boundary
 	assert.deepEqual(readAxRows(frames).map(row => row.content), [...lines, long, "- last"]);
 });
 
-test("AX frames stay within 1568 pixels on both axes", () => {
-	const { pages } = renderAxFrames(Array.from({ length: 210 }, () => "x".repeat(280)).join("\n"));
-	const frames = pages.map(readAxFrame);
-	assert(frames.length > 2);
-	assert(frames.every(frame => Math.max(frame.width, frame.height) <= 1568));
-	assert(frames.some(frame => frame.width > 1550 && frame.height === 1568));
+test("AX frames wrap long rows at the fixed column limit and fit within 1568px", () => {
+	const { pages } = layoutAxFrames(Array.from({ length: 210 }, () => "x".repeat(280)).join("\n"));
+	const maxWidth = MAX_COLUMNS * CELL_WIDTH + 2 * MARGIN;
+	assert(pages.length > 2);
+	assert(pages.every(page => page.width <= maxWidth && page.height <= 1568));
+	assert(pages.some(page => page.width === maxWidth && page.height === 1568));
+	const frame = readAxFrame(renderAxFrame(pages[0]));
+	assert.equal(frame.width, maxWidth);
+	assert.equal(frame.height, 1568);
+});
+
+test("AX frame layout retains only the first twelve pages and counts their refs", () => {
+	const tree = Array.from({ length: 2000 }, (_, i) => '- cell "Row" [ref=e' + (i + 1) + "]").join("\n");
+	const { pages, pageCount, refCount } = layoutAxFrames(tree);
+	assert.equal(pages.length, MAX_PAGES);
+	assert.equal(pageCount, 13);
+	assert.equal(refCount, MAX_PAGES * 156);
+	assert.match(pages.at(-1).rows.at(-1), /^e1872: /);
 });

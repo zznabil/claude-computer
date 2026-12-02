@@ -2,6 +2,7 @@
 // Without an ID, use an open Excel, Settings, or File Explorer window.
 import assert from "node:assert/strict";
 import { randomInt } from "node:crypto";
+import { layoutAxFrames, renderAxFrame } from "../server/ax-frames.mjs";
 import { treeFrames } from "../server/tools.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
 import { startServer, textOf } from "./client.mjs";
@@ -35,18 +36,24 @@ try {
 	});
 	const summary = textOf({ content });
 	const images = content.filter(block => block.type === "image");
-	assert(images.length, "The formatter returned no AX frames");
-	const frames = images.map(block => readAxFrame(Buffer.from(block.data, "base64")));
+	const layout = layoutAxFrames(raw);
+	const fallback = images.length === 0;
+	if (fallback) assert.match(summary, /Frames would cost .* as text; returned text\.$/);
+	const pngs = fallback ? layout.pages.map(renderAxFrame) : images.map(block => Buffer.from(block.data, "base64"));
+	const frames = pngs.map(readAxFrame);
 	const recovered = readAxRows(frames);
 	const label = /^\s*-\s+\S+\s+("(?:\\.|[^"\\])*")/;
+	const plannedRefs = new Set(layout.pages.flatMap(page =>
+		page.rows.map(row => /^e(\d+): /.exec(row)?.[1]).filter(Boolean).map(ref => "e" + ref)));
 	const expected = new Map();
 	for (const line of raw.split(/\r?\n/)) {
 		const tagged = /^\s*-\s+\S+\s+("(?:\\.|[^"\\])*") \[ref=(e\d+)\]/.exec(line);
-		if (tagged) expected.set(tagged[2], tagged[1]);
+		if (tagged && plannedRefs.has(tagged[2])) expected.set(tagged[2], tagged[1]);
 	}
 	assert(expected.size >= 20, "The target tree has fewer than 20 distinct labelled refs");
 	const actual = new Map(recovered.filter(row => row.ref).map(row => [row.ref, label.exec(row.content)?.[1]]));
-	assert.equal(actual.size, Number(/\brefs=(\d+)/.exec(summary)?.[1]), "Decoded ref count differs from the tool summary");
+	assert.equal(actual.size, layout.refCount, "Decoded ref count differs from the frame layout");
+	if (!fallback) assert.equal(actual.size, Number(/\brefs=(\d+)/.exec(summary)?.[1]));
 	const candidates = [...expected.keys()];
 	for (let i = 0; i < 20; i++) {
 		const j = i + randomInt(candidates.length - i);
@@ -56,21 +63,30 @@ try {
 	const wrong = picked.filter(ref => expected.get(ref) !== actual.get(ref));
 	const chars = Array.from(original).length;
 	const imageTokens = frames.reduce((tokens, frame) => tokens + frame.width * frame.height / 750, 0);
-	console.log(window.app + " AX tree: " + summary.split("\n")[0]);
+	console.log(window.app + " AX tree: nodes=" + metadata[1] + ", refs shown=" + actual.size);
 	console.log("Text: " + chars + " chars, ~" + (chars / 4).toFixed(1) + " tokens");
 	console.log("Frames: " + frames.map(frame => frame.width + "x" + frame.height).join(", ") +
 		", ~" + imageTokens.toFixed(1) + " image tokens");
-	const summaryTokens = Array.from(summary).length / 4;
-	console.log("Summary: ~" + summaryTokens.toFixed(1) + " text tokens; total frame response " +
-		(100 * (1 - (imageTokens + summaryTokens) / (chars / 4))).toFixed(1) + "% below text estimate");
+	if (fallback) {
+		console.log("Decision: " + summary.split("\n").at(-1));
+	} else {
+		const summaryTokens = Array.from(summary).length / 4;
+		assert(imageTokens + summaryTokens < chars / 4, "The frame response costs more than text");
+		console.log("Summary: ~" + summaryTokens.toFixed(1) + " text tokens; total frame response " +
+			(100 * (1 - (imageTokens + summaryTokens) / (chars / 4))).toFixed(1) + "% below text estimate");
+	}
 	assert.equal(wrong.length, 0, "PNG ref/label mismatch for " + wrong.join(", "));
 	console.log("PASS " + picked.length + "/20 random refs and labels recovered from PNG pixels");
 	const wire = await call("ax_tree", { ...options, format: "frames" });
 	const wireImages = wire.content.filter(block => block.type === "image");
-	assert(wireImages.length > 0, "The MCP endpoint returned no AX frames");
-	assert.match(textOf(wire), /Use ax_find/);
-	readAxFrame(Buffer.from(wireImages[0].data, "base64"));
-	console.log("PASS ax_tree format=frames returned " + wireImages.length + " live PNG pages and the ref guidance");
+	if (wireImages.length > 0) {
+		assert.match(textOf(wire), /Use ax_find/);
+		readAxFrame(Buffer.from(wireImages[0].data, "base64"));
+		console.log("PASS ax_tree format=frames returned " + wireImages.length + " live PNG pages and the ref guidance");
+	} else {
+		assert.match(textOf(wire), /Frames would cost .* as text; returned text\.$/);
+		console.log("PASS ax_tree format=frames returned text with the cost comparison");
+	}
 	console.log("Vision-model reading and actions were not evaluated");
 } catch (error) {
 	console.error("FAIL " + error.message);

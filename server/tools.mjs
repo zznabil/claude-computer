@@ -9,7 +9,7 @@ import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapsh
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 import { cropScale, decodePng, encodePng, isUniform } from "./blank.mjs";
 import { screenshotDelta } from "./delta.mjs";
-import { renderAxFrames } from "./ax-frames.mjs";
+import { layoutAxFrames, renderAxFrame } from "./ax-frames.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
@@ -661,16 +661,27 @@ function treeContent(snap) {
 }
 
 export function treeFrames(snap) {
-	const { pages, refCount } = renderAxFrames(snap.text || "(empty tree)");
+	const plain = treeContent(snap);
+	const { pages, refCount, pageCount } = layoutAxFrames(snap.text || "(empty tree)");
 	const lines = [
 		["nodes=" + (snap.nodeCount ?? "?"), "refs=" + refCount, "frames=" + pages.length].join(" "),
 		"Use ax_find to confirm exact refs before acting. Use format: text for exact text or Unicode labels.",
 	];
+	if (pageCount > pages.length)
+		lines.push("Page cap: showing " + pages.length + " of " + pageCount +
+			" pages. Use format: text for the rest, raise maxNodes if truncated, or query a subtree with ax_find within.");
 	if (snap.truncated) lines.push("truncated: raise maxNodes/maxDepth or use ax_find");
 	if (snap.covered) lines.push("covered: the window was fully covered; the tree may be stale");
+	const summary = lines.join("\n");
+	const textTokens = Array.from(plain.text).length / 4;
+	const frameTokens = pages.reduce((sum, page) => sum + page.width * page.height / 750, 0)
+		+ Array.from(summary).length / 4;
+	if (frameTokens >= textTokens)
+		return [text(plain.text + "\nFrames would cost ≈" + Math.ceil(frameTokens) +
+			" tokens vs ≈" + Math.ceil(textTokens) + " as text; returned text.")];
 	return [
-		text(lines.join("\n")),
-		...pages.map(png => ({ type: "image", data: png.toString("base64"), mimeType: "image/png" })),
+		text(summary),
+		...pages.map(page => ({ type: "image", data: renderAxFrame(page).toString("base64"), mimeType: "image/png" })),
 	];
 }
 
@@ -826,7 +837,7 @@ const TOOLS = [
 	tool(
 		"ax_tree",
 		"Accessibility tree",
-		'OS accessibility tree of a window. Default format is text, one node per line: `- role "label" [ref=eN]: "value"` plus states. With format: "frames", returns PNG pages with refs at the start of node lines; verify exact refs using ax_find. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
+		'OS accessibility tree of a window. Default format is text, one node per line: `- role "label" [ref=eN]: "value"` plus states. With format: "frames", returns up to 12 PNG pages with refs first and non-ASCII shown as \\u{…} escapes. If frames are not cheaper, returns text. Confirm exact refs using ax_find. Refs stay valid across reads until the element\'s role/label changes; a ref missing from the last two reads throws StaleRef (re-read, never guess).',
 		obj({ target: TARGET, ...AX_PROPS, format: { ...str("Tree output: text (default) or PNG frames."), enum: ["text", "frames"] } }, ["target"]),
 		RO,
 		async (a, ctx) => {

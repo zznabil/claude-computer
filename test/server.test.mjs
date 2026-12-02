@@ -59,8 +59,9 @@ beforeEach(async () => {
 });
 
 test("#24 ax_tree defaults to text and renders optional PNG frames with a summary", async () => {
+	const snapshot = Array.from({ length: 10 }, (_, i) => '- button "OK" [ref=e' + (101 + i) + "]").join("\n");
 	impl.axSnapshot = async () => ({
-		text: '- button "OK" [ref=e101]', nodeCount: 1, truncated: true, covered: true,
+		text: snapshot, nodeCount: 10, truncated: true, covered: true,
 	});
 	const plain = await start("ax_tree", { target: "7" });
 	assert.match(textOf(plain), /^- button "OK" \[ref=e101\]/);
@@ -68,13 +69,30 @@ test("#24 ax_tree defaults to text and renders optional PNG frames with a summar
 
 	const framed = await start("ax_tree", { target: "7", format: "frames", maxNodes: 5 });
 	assert.deepEqual(framed.content.map(block => block.type), ["text", "image"]);
-	assert.match(textOf(framed), /nodes=1 refs=1 frames=1/);
+	assert.match(textOf(framed), /nodes=10 refs=10 frames=1/);
 	assert.match(textOf(framed), /ax_find/);
 	assert.match(textOf(framed), /truncated/);
 	assert.match(textOf(framed), /covered/);
 	assert.doesNotMatch(textOf(framed), /button "OK"/);
 	assert.deepEqual(called("axSnapshot").at(-1), ["axSnapshot", "7", { maxNodes: 5 }]);
 	await assert.rejects(start("ax_tree", { target: "7", format: "pdf" }), /format must be/);
+});
+
+test("#24 ax_tree returns the full text when the frame estimate would cost more", async () => {
+	const snapshot = '- button "OK" [ref=e101]';
+	impl.axSnapshot = async () => ({ text: snapshot, nodeCount: 1 });
+	const reply = await start("ax_tree", { target: "7", format: "frames" });
+	assert.equal(reply.content.length, 1);
+	assert.match(textOf(reply), /^- button "OK" \[ref=e101\]\nnodes=1\nFrames would cost ≈\d+ tokens vs ≈\d+ as text; returned text\.$/);
+});
+
+test("#24 ax_tree caps cheaper frames and explains how to get the remaining nodes", async () => {
+	const snapshot = Array.from({ length: 1900 }, (_, i) => '- cell "Data row" [ref=e' + (i + 1) + "]").join("\n");
+	impl.axSnapshot = async () => ({ text: snapshot, nodeCount: 1900, truncated: true });
+	const reply = await start("ax_tree", { target: "7", format: "frames" });
+	assert.equal(reply.content.filter(block => block.type === "image").length, 12);
+	assert.match(textOf(reply), /nodes=1900 refs=1872 frames=12/);
+	assert.match(textOf(reply), /showing 12 of 13 pages.*maxNodes.*ax_find within/);
 });
 
 // ---------- #3: a stuck UI Automation call must not wedge the server ----------
