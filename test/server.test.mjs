@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import { decodePng, encodePng } from "../server/blank.mjs";
+import { tidyNativeError } from "../server/mcp.mjs";
 import { describeWindowMiss } from "../server/windows.mjs";
 
 process.env.PAOTUI_CALL_TIMEOUT_MS = "2000";
@@ -56,6 +57,50 @@ beforeEach(async () => {
 	impl = { listWindows: async () => [] };
 	sessions = [];
 	log = [];
+});
+
+test("#27 a window integrity query failure suggests one focused AX attempt and does not retry input", async () => {
+	for (const failure of ["cannot read process 27's integrity token", "cannot inspect process 27's integrity level"]) {
+		const refusal = `PermissionDenied: window 7 cannot receive synthetic input: ${failure}; no input was sent`;
+		impl.keyChord = async () => { throw new Error(refusal); };
+		await assert.rejects(start("press_keys", { target: "7", keys: "7" }), error => {
+			assert.equal(error.message, refusal);
+			const reply = tidyNativeError(error.message);
+			assert.equal(reply.split("\n")[0], refusal);
+			assert.match(reply, /AppContainer.*Before any retry, read the current state with ax_find or ax_tree/);
+			assert.match(reply, /element_focus \(which can bring the window to the front\), then try element_press once and verify the result with AX/);
+			assert.match(reply, /If that attempt is refused .* ask the user to perform the action manually/);
+			assert.match(reply, /Takeover uses the same integrity check/);
+			return true;
+		});
+	}
+	assert.equal(called("keyChord").length, 2);
+	assert.equal(called("axPerform").length, 0);
+});
+
+test("#27 a refused AX button press advises readback and manual action without another press", async () => {
+	const refusal = "PermissionDenied: button 7 cannot receive synthetic input: cannot read process 27's integrity token; no input was sent";
+	impl.axPerform = async () => { throw new Error(refusal); };
+	await assert.rejects(start("element_press", { ref: "e7" }), error => {
+		assert.equal(error.message, refusal);
+		const reply = tidyNativeError(error.message);
+		assert.equal(reply.split("\n")[0], refusal);
+		assert.match(reply, /AppContainer.*ax_find or ax_tree.*took effect.*ask the user.*manually/);
+		assert.doesNotMatch(reply, /element_focus|element_press/);
+		return true;
+	});
+	assert.equal(called("axPerform").length, 1);
+});
+
+test("#27 confirmed higher-integrity targets still receive the original refusal", async () => {
+	const refusal = "PermissionDenied: window 7 cannot receive synthetic input: process 27 runs at high integrity, above this process's medium integrity, so Windows UIPI discards input sent to it; run omp at the same integrity level to drive it";
+	impl.keyChord = async () => { throw new Error(refusal); };
+	await assert.rejects(start("press_keys", { target: "7", keys: "7", takeover: true }), error => {
+		assert.equal(error.message, refusal);
+		assert.equal(tidyNativeError(error.message), refusal);
+		return true;
+	});
+	assert.equal(called("keyChord").length, 1);
 });
 
 test("#24 ax_tree defaults to text and renders optional PNG frames with a summary", async () => {
