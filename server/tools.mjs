@@ -644,25 +644,41 @@ async function enabledGeckoNode(s, ref, attributes) {
 	return node;
 }
 
-/** Gecko advertises the link's Invoke action on some of its non-focusable content. */
-async function geckoContentLink(s, node) {
+/** Gecko advertises the parent's Invoke action on some of its non-focusable content. */
+async function geckoContentOwner(s, node) {
 	if (!PASSIVE_HIT_ROLES.has(node?.role) || node.enabled === false ||
 		!node.actions?.every(action => ["press", "invoke", "scrollintoview"].includes(action))) return;
 	const attributes = await s.axAttributes(node.ref);
 	if (axAttribute(attributes, "IsKeyboardFocusable") !== "BOOL(false)") return;
 	const parent = await s.axParent(node.ref);
-	if (parent?.role === "link") return parent;
+	if (parent?.role === "link" || parent?.role === "group") return parent;
 }
 
-async function requireGeckoActivationTarget(s, node) {
-	if (PASSIVE_HIT_ROLES.has(node.role)) {
-		const link = await geckoContentLink(s, node);
-		if (link?.enabled === true)
-			throw new Error(`InputFailed: this Gecko element belongs to link ${link.ref}. Bring its window to the foreground and use element_press on ${link.ref} to open the link.`);
+/** Ignore layout wrappers when looking for an ancestor that owns activation. */
+async function geckoActivationAncestor(s, node) {
+	const seen = new Set([node.ref]);
+	for (let parent = await s.axParent(node.ref); parent?.ref && !seen.has(parent.ref); parent = await s.axParent(parent.ref)) {
+		// Gecko's UIA text pattern can make a web document read as a textarea.
+		if (["document", "window", "dialog"].includes(parent.role) ||
+			(parent.role === "textarea" && axAttribute(await s.axAttributes(parent.ref), "AriaRole") === "STRING(document)")) return;
+		if (["link", "button", "checkbox", "radio"].includes(parent.role) || parent.actions?.includes("invoke"))
+			return parent;
+		seen.add(parent.ref);
 	}
-	// A label may appear as an invoking group or text, without exposing the associated control.
-	if (PASSIVE_HIT_ROLES.has(node.role) || node.role === "group")
-		throw new Error("InputFailed: Gecko does not expose a distinct activation target for this element. Ask the user to activate the intended control manually.");
+}
+
+async function requireGeckoActivationTarget(s, node, attributes) {
+	if (!PASSIVE_HIT_ROLES.has(node.role) && node.role !== "group") return;
+	const ancestor = await geckoActivationAncestor(s, node);
+	if (ancestor?.role === "link" && ancestor.enabled === true)
+		throw new Error(`InputFailed: this Gecko element belongs to link ${ancestor.ref}. Bring its window to the foreground and use element_press on ${ancestor.ref} to open the link.`);
+	// Gecko can put Invoke on labels and nested images. An untyped group may be
+	// a label even when focusable. Accept an explicit group or image with its
+	// own advertised action and no ancestor that can own that action.
+	const explicitGroup = node.role === "group" && axAttribute(attributes, "AriaRole") === "STRING(group)";
+	if (!ancestor && (node.role === "image" || explicitGroup) && node.actions?.some(action => action === "invoke" || action === "press"))
+		return;
+	throw new Error("InputFailed: Gecko does not expose a distinct activation target for this element. Ask the user to activate the intended control manually.");
 }
 const runtimeId = attributes => attributes.find(([name, value]) =>
 	name === "RuntimeId" && /^ARRAY\(-?\d+(?:, -?\d+)*\)$/.test(value))?.[1];
@@ -683,7 +699,8 @@ async function checkedClickPoint(ctx, s, node, ref, attributes, bounds, disabled
 		checkInputReady(ctx, s);
 		const seen = new Set();
 		let hit = await s.axElementAt(scope ?? "desktop", x, y);
-		if (gecko && node.role === "link") hit = await geckoContentLink(s, hit) ?? hit;
+		if (gecko && (node.role === "link" || node.role === "group"))
+			hit = await geckoContentOwner(s, hit) ?? hit;
 		while (hit?.ref && !seen.has(hit.ref)) {
 			if (hit.ref === ref || (id && runtimeId(await s.axAttributes(hit.ref)) === id)) {
 				if (hit.enabled === false) throw new Error(disabledError);
@@ -1649,7 +1666,7 @@ const TOOLS = [
 			let browser;
 			if (gecko) {
 				const node = await enabledGeckoNode(s, a.ref, attributes);
-				if (key === "axpress" || key === "axinvoke") await requireGeckoActivationTarget(s, node);
+				if (key === "axpress" || key === "axinvoke") await requireGeckoActivationTarget(s, node, attributes);
 				browser = await browserWindow(ctx, s, a.ref, attributes);
 			}
 			const target = gecko ? browser.target : refTargets.get(a.ref);
@@ -1751,7 +1768,7 @@ const TOOLS = [
 			const chromium = axAttribute(attributes, "FrameworkId") === "STRING(Chrome)";
 			const gecko = isGecko(attributes);
 			const geckoNode = gecko ? await enabledGeckoNode(s, a.ref, attributes) : undefined;
-			if (geckoNode) await requireGeckoActivationTarget(s, geckoNode);
+			if (geckoNode) await requireGeckoActivationTarget(s, geckoNode, attributes);
 			if (chromium) {
 				const enabled = attributes.find(([name]) => name === "IsEnabled")?.[1];
 				if (enabled === "BOOL(false)" || (enabled !== "BOOL(true)" && (await s.axNode(a.ref)).enabled === false))

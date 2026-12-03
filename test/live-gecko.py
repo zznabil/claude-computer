@@ -381,7 +381,8 @@ def run_fixture(job, scratch, browser):
                 "pointer": [e["id"] for e in events if e["type"] == "pointerdown"],
                 "clicks":[e["id"] for e in events if e["type"] == "click"],
                 "inputs":[e["id"] for e in events if e["type"] == "input"],
-                "hash":latest["hash"], "checked":latest["checked"], "foreground":fg()}
+                "hash":latest["hash"], "checked":latest["checked"],
+                "activations":latest["activations"], "foreground":fg()}
             print(method, name, json.dumps(output), flush=True)
             return output
 
@@ -413,6 +414,14 @@ def run_fixture(job, scratch, browser):
         assert not opened["error"] and opened["hash"] == "#image-destination" and opened["clicks"] == ["imageLink"]
         linked = trial(refuse, "element_click", "Dogfood Linked Image", role="link", front=guard_hwnd, takeover=False)
         assert not linked["error"] and linked["hash"] == "#image-destination" and linked["foreground"] == guard_hwnd
+
+        for name, role, element in (("Dogfood Preview", "image", "preview"), ("Dogfood Gallery", "group", "gallery")):
+            activated = trial(refuse, "element_press", name, role=role)
+            assert not activated["error"] and activated["activations"][element] == 1
+            assert sum(activated["activations"].values()) == 1
+            clicked = trial(refuse, "element_click", name, role=role, front=guard_hwnd, takeover=False)
+            assert not clicked["error"] and clicked["activations"][element] == 1
+            assert sum(clicked["activations"].values()) == 1 and clicked["foreground"] == guard_hwnd
 
         press = trial(refuse, "element_press", "Dogfood Press", front=guard_hwnd, mis_scope=True)
         assert press["error"] and "foreground" in press["reply"] and press["foreground"] == guard_hwnd and not press["clicks"]

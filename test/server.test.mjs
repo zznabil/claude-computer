@@ -1831,25 +1831,62 @@ test("Gecko link content clicks its link only when the link is requested", async
 	const link = { ...webButton, role: "link", actions: ["press", "invoke"] };
 	const image = { ...webButton, ref: "e5", role: "image", actions: ["press", "invoke"] };
 	const label = { ...webButton, ref: "e6", role: "group", actions: ["press", "invoke"] };
+	const labelImage = { ...image, ref: "e7" };
 	const parent = impl.axParent;
 	const attributes = impl.axAttributes;
-	impl.axParent = async ref => ref === image.ref ? link : parent(ref);
-	impl.axAttributes = async ref => [...await attributes(ref), ["IsKeyboardFocusable", ref === image.ref ? "BOOL(false)" : "BOOL(true)"]];
-	impl.axNode = async ref => ref === image.ref ? image : ref === label.ref ? label : link;
+	let imageFocusable = true;
+	impl.axParent = async ref => ref === image.ref ? link : ref === labelImage.ref ? label : parent(ref);
+	impl.axAttributes = async ref => [
+		...await attributes(ref),
+		["IsKeyboardFocusable", ref === image.ref && !imageFocusable ? "BOOL(false)" : "BOOL(true)"],
+		["AriaRole", ref === label.ref ? "STRING()" : "STRING(image)"],
+	];
+	impl.axNode = async ref => [image, label, labelImage, link].find(node => node.ref === ref);
 	impl.axElementAt = async () => image;
 	impl.axPerform = async () => undefined;
 
 	for (const name of ["element_click", "element_press"]) {
 		await assert.rejects(start(name, { ref: image.ref }), /belongs to link e1.*use element_press on e1/);
-		await assert.rejects(start(name, { ref: label.ref }), /does not expose a distinct activation target.*manually/);
+		for (const ref of [label.ref, labelImage.ref])
+			await assert.rejects(start(name, { ref }), /does not expose a distinct activation target.*manually/);
 	}
 	assert.equal(called("click").length, 0);
 	assert.equal(called("axPerform").length, 0);
+	imageFocusable = false;
 	assert.match(await run("element_press", { ref: link.ref }), /^press performed on e1/);
 	for (const takeover of [false, true])
 		assert.match(await run("element_click", { ref: link.ref, takeover }), /^element_click: sent/);
 	assert.equal(called("click").length, 2);
 });
+
+for (const role of ["image", "group"]) {
+	test(`Gecko can click and invoke an independently actionable ${role}`, async () => {
+		await geckoClickFixture("1");
+		const node = { ...webButton, role, actions: ["press", "invoke", "scrollintoview"] };
+		const layout = { ref: "e12", role: "group", actions: ["scrollintoview"] };
+		const caption = { ref: "e13", role: "statictext", actions: node.actions };
+		const document = { ref: "e14", role: "textarea" };
+		const tabs = { ref: "e15", role: "group", actions: ["press", "invoke"] };
+		const parent = impl.axParent;
+		const attributes = impl.axAttributes;
+		const parents = { [node.ref]: layout, [caption.ref]: node, [layout.ref]: document, [document.ref]: tabs };
+		impl.axParent = async ref => parents[ref] ?? parent(ref);
+		impl.axAttributes = async ref => [
+			...await attributes(ref),
+			["AriaRole", ref === node.ref ? `STRING(${role})` : ref === document.ref ? "STRING(document)" : "STRING()"],
+			["IsKeyboardFocusable", "BOOL(false)"],
+		];
+		impl.axNode = async () => node;
+		impl.axElementAt = async () => role === "image" ? node : caption;
+		impl.axPerform = async () => undefined;
+
+		assert.match(await run("element_press", { ref: node.ref }), /^press performed on e1/);
+		assert.match(await run("element_click", { ref: node.ref, takeover: false }), /^element_click: sent/);
+		assert.deepEqual(called("axPerform"), [["axPerform", node.ref, "press", undefined]]);
+		assert.equal(called("click").length, 1);
+		assert.equal(called("axClick").length, 0);
+	});
+}
 
 test("Gecko rejects definite write refusals and recognizes an already satisfied value", async () => {
 	await geckoClickFixture("1");

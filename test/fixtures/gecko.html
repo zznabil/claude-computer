@@ -44,7 +44,7 @@
     <button id="overlay">Dogfood Overlay</button>
   </div>
   <section aria-label="Activation targets">
-    <label id="caption" for="check">Dogfood Caption</label>
+    <label id="caption" for="check" tabindex="0">Dogfood Caption</label>
     <input id="check" type="checkbox" aria-label="Dogfood Checkbox">
     <a id="imageLink" aria-label="Dogfood Linked Image" href="#image-destination">
       <img id="thumb" width="78" height="32" alt="Dogfood Thumbnail"
@@ -52,13 +52,23 @@
     </a>
     <label>Dogfood Readonly <input id="readonly" value="retained" readonly></label>
   </section>
+  <section aria-label="Standalone actions">
+    <img id="preview" tabindex="0" alt="Dogfood Preview" width="65" height="32"
+      src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='65' height='32'%3E%3Crect width='65' height='32' fill='gold'/%3E%3C/svg%3E">
+    <div id="gallery" role="group" tabindex="0" aria-label="Dogfood Gallery">Gallery preview</div>
+  </section>
   <div id="image-destination"></div>
   <p id="status">Ready</p>
 </main>
 <script>
-const ids = ["plain", "press", "jump", "disabled", "value", "typing", "decoy", "list", "row", "child", "covered", "overlay", "caption", "check", "imageLink", "thumb", "readonly"];
+const ids = ["plain", "press", "jump", "disabled", "value", "typing", "decoy", "list", "row", "child", "covered", "overlay", "caption", "check", "imageLink", "thumb", "readonly", "preview", "gallery"];
 const el = id => document.getElementById(id);
 const latest = [];
+const activations = {preview: 0, gallery: 0};
+for (const id of ["preview", "gallery"]) {
+  el(id).addEventListener("click", () => activations[id]++);
+  el(id).addEventListener("keydown", event => { if (event.key === "Enter") el(id).click(); });
+}
 let trial = -1;
 let sequence = 0;
 let sending = false;
@@ -74,7 +84,7 @@ function state() {
     active: document.activeElement.id || document.activeElement.tagName,
     focused: document.hasFocus(), visibility: document.visibilityState, hash: location.hash, checked: el("check").checked,
     vals: Object.fromEntries(["value", "typing", "decoy", "readonly"].map(id => [id, el(id).value])),
-    rects, screen: [screenX, screenY, devicePixelRatio], userAgent: navigator.userAgent };
+    activations: {...activations}, rects, screen: [screenX, screenY, devicePixelRatio], userAgent: navigator.userAgent };
 }
 async function report() {
   if (sending) { dirty = true; return; }
@@ -108,6 +118,7 @@ async function poll() {
       el("stack").classList.toggle("exposed", c.exposed === true);
       el("readonly").value = "retained";
       el("check").checked = false;
+      activations.preview = activations.gallery = 0;
       if (c.focus) el(c.focus).focus();
       else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       latest.length = 0;
