@@ -862,9 +862,277 @@ test("#5 element_set_value reports what the field reads when typing did not stic
 	assert.equal(called("axKeyChord").length, 0, "no keys sent");
 });
 
+const wpfClickRefusal = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch (Preview).exe;;fixture]) drops background mouse_click events: " +
+	"WPF ignores posted pointer and text input, and posted keys unless it owns the foreground; no input was sent";
+const wpfBackgroundOnlyRefusal = `${wpfClickRefusal}. This call selected background-only input. `;
+
+test("#50 a covered WPF button names the foreground holder without retrying the click", async () => {
+	let covered = true;
+	let presses = 0;
+	impl.listWindows = async () => [
+		{ id: "1", title: "WPF button", app: "Scratch", pid: 5, focused: !covered },
+		{ id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: covered },
+	];
+	impl.axQuery = async () => [{ ref: "e1", role: "button" }];
+	await run("ax_find", { target: "1", role: "button" });
+	sessions[0].capabilities.backend = "win32";
+	impl.axAttributes = async () => [["FrameworkId", "STRING(WPF)"]];
+	impl.axClick = async () => {
+		if (covered) throw new Error(wpfClickRefusal);
+		presses++;
+	};
+	const args = { ref: "e1", takeover: false };
+	await assert.rejects(start("element_click", args), { message: wpfBackgroundOnlyRefusal +
+		'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
+	});
+	assert.equal(presses, 0);
+	covered = false;
+	assert.match(await run("element_click", args), /^element_click: sent/);
+	assert.equal(presses, 1);
+	assert.deepEqual(called("axClick"), [["axClick", "e1", { takeover: false }], ["axClick", "e1", { takeover: false }]]);
+	assert.deepEqual(log.filter(([method]) => ["click", "raiseWindow", "axPerform"].includes(method)), []);
+});
+
+test("#50 a WPF refusal gives one step for the observed foreground state", async () => {
+	impl.axClick = async () => { throw new Error(wpfClickRefusal); };
+	for (const [windows, recovery] of [
+		[[{ id: "2", focused: false }], "The foreground holder is unavailable in list_windows. Ask the user to bring the target window to the foreground."],
+		[[{ id: "1", focused: true }], "The click point could not be verified in the foreground window. Ask the user to perform the click manually in the target window."],
+	]) {
+		impl.listWindows = async () => windows;
+		await assert.rejects(start("element_click", { ref: "e1", takeover: false }), { message: wpfBackgroundOnlyRefusal + recovery });
+	}
+	assert.deepEqual(called("axClick").map(call => call.at(-1).takeover), [false, false]);
+});
+
+test("#50 the WPF refusal names the hit-tested cover even when another window has focus", async () => {
+	const target = { id: "1", title: "WPF window", app: "Scratch", pid: 5, x: 10, y: 10, width: 100, height: 80, focused: true };
+	const cover = { id: "2", title: "TopMost cover", app: "Scratch", pid: 42, x: 20, y: 20, width: 40, height: 40, focused: false };
+	const holder = { ...cover, id: "3", title: "Other foreground", x: 110, focused: true };
+	const overlappingWindow = { ...cover, id: "4", title: "Transparent overlay" };
+	const args = { ref: "e1", takeover: false };
+	let hitRef = "e2";
+	impl.axClick = async () => { throw new Error(wpfClickRefusal); };
+	impl.axNode = async () => ({ x: 30, y: 30, width: 10, height: 10, enabled: true });
+	impl.axElementAt = async () => ({ ref: hitRef, enabled: true, actions: ["press", "invoke"] });
+	impl.axAttributes = async ref => ref === "e2" ? [] : [["NativeWindowHandle", ref === "e3" ? "I4(2)" : "I4(1)"]];
+	impl.axParent = async ref => ref === "e2" ? { ref: "e3" } : null;
+	const recovery = 'Window id 2 "TopMost cover" (Scratch, pid 42) covers the click point. Ask the user to move or close that window.';
+	impl.listWindows = async () => [cover, target];
+	await assert.rejects(start("element_click", args), { message: wpfBackgroundOnlyRefusal + recovery });
+	impl.listWindows = async () => [overlappingWindow, cover, holder, { ...target, focused: false }];
+	await assert.rejects(start("element_click", args), { message: wpfBackgroundOnlyRefusal +
+		'Window id 2 "TopMost cover" (Scratch, pid 42) covers the click point. Ask the user to bring id 1 "WPF window" (Scratch, pid 5) to the foreground (and move or close the covering window if it stays on top).',
+	});
+	hitRef = undefined;
+	await assert.rejects(start("element_click", args), { message: wpfBackgroundOnlyRefusal +
+		'Window coverage could not be verified at the click point. Ask the user to bring id 1 "WPF window" (Scratch, pid 5) to the foreground.',
+	});
+	impl.listWindows = async () => [{ ...holder, focused: false }, target, cover];
+	hitRef = "e1";
+	await assert.rejects(start("element_click", args), { message: wpfBackgroundOnlyRefusal +
+		"The target is now in the foreground. Retry this action once.",
+	});
+	assert.deepEqual(called("axElementAt"), Array.from({ length: 4 }, () => ["axElementAt", "desktop", 35, 35]));
+	assert.deepEqual(called("axClick").map(call => call.at(-1).takeover), [false, false, false, false]);
+});
+
+test("#50 bringing a covered WPF window forward clears an ordinary foreground cover", async () => {
+	const target = { id: "1", title: "WPF window", app: "Scratch", pid: 5, x: 10, y: 10, width: 100, height: 80 };
+	const cover = { id: "2", title: "Scratch note", app: "Notepad", pid: 42, x: 20, y: 20, width: 40, height: 40 };
+	let targetFocused = false;
+	let presses = 0;
+	impl.listWindows = async () => targetFocused ? [{ ...target, focused: true }, cover] : [{ ...cover, focused: true }, target];
+	impl.axNode = async () => ({ ref: "e1", x: 30, y: 30, width: 10, height: 10, enabled: true, actions: ["press", "invoke"] });
+	impl.axElementAt = async () => ({ ref: "e2" });
+	impl.axAttributes = async () => [["NativeWindowHandle", "I4(2)"]];
+	impl.axClick = async () => {
+		if (!targetFocused) throw new Error(wpfClickRefusal);
+		presses++;
+	};
+	const args = { ref: "e1", takeover: false };
+	await assert.rejects(start("element_click", args), { message: wpfBackgroundOnlyRefusal +
+		'Window id 2 "Scratch note" (Notepad, pid 42) covers the click point. Ask the user to bring id 1 "WPF window" (Scratch, pid 5) to the foreground.',
+	});
+	assert.equal(presses, 0);
+	targetFocused = true;
+	assert.match(await run("element_click", args), /^element_click: sent/);
+	assert.equal(presses, 1);
+	assert.deepEqual(called("axClick").map(call => call.at(-1).takeover), [false, false]);
+});
+
+test("#50 a focused WPF TextBlock directs the click to a verified clickable ancestor", async () => {
+	const target = { id: "1", x: 10, y: 10, width: 100, height: 80, focused: true };
+	const hit = { ref: "e1", role: "statictext", nativeRole: "Text", x: 30, y: 30, width: 10, height: 10, enabled: true };
+	impl.listWindows = async () => [target];
+	impl.axClick = async () => { throw new Error(wpfClickRefusal); };
+	impl.axNode = async () => hit;
+	impl.axElementAt = async () => hit;
+	impl.axAttributes = async ref => [["NativeWindowHandle", ref === "e1" ? "I4(9)" : "I4(1)"]];
+	impl.axParent = async () => ({ ref: "e2", role: "button", enabled: true, actions: ["press", "invoke"] });
+	impl.axPerform = async () => undefined;
+	await assert.rejects(start("element_click", { ref: "e1", takeover: false }), { message: wpfBackgroundOnlyRefusal +
+		"The element at the click point has no UI Automation press action. Use element_press on its clickable ancestor e2.",
+	});
+	assert.match(await run("element_press", { ref: "e2" }), /performed on e2/);
+	assert.deepEqual(called("axPerform"), [["axPerform", "e2", "press", undefined]]);
+});
+
+test("#50 a focused WPF click without an invokable ancestor can use permitted takeover", async () => {
+	const hit = { ref: "e1", role: "statictext", nativeRole: "Text", x: 20, y: 20, width: 30, height: 20, enabled: true };
+	impl.listWindows = async () => [{ id: "1", x: 0, y: 0, width: 100, height: 80, focused: true }];
+	impl.axNode = async () => hit;
+	impl.axElementAt = async () => hit;
+	impl.axAttributes = async () => [["NativeWindowHandle", "I4(1)"]];
+	impl.axParent = async () => null;
+	impl.axClick = async (_ref, options) => {
+		if (!options.takeover) throw new Error(wpfClickRefusal);
+	};
+	await assert.rejects(start("element_click", { ref: "e1", takeover: false }), { message: wpfBackgroundOnlyRefusal +
+		"The element at the click point has no UI Automation press action. Retry the click with takeover: true.",
+	});
+	assert.match(await run("element_click", { ref: "e1", takeover: true }), /^element_click: sent/);
+	assert.deepEqual(called("axClick").map(call => call.at(-1).takeover), [false, true]);
+});
+
+for (const [gesture, options] of [
+	["right-click", { button: "right" }],
+	["double-click", { count: 2 }],
+	["Shift-click", { modifiers: ["shift"] }],
+]) {
+	test(`#50 an uncovered WPF ${gesture} asks for manual input`, async () => {
+		impl.listWindows = async () => [{ id: "2", focused: true }, { id: "1", focused: false }];
+		impl.axClick = async () => { throw new Error(wpfClickRefusal); };
+		await assert.rejects(start("element_click", { ref: "e1", takeover: false, ...options }), { message: wpfBackgroundOnlyRefusal +
+			"WPF background clicks support only a single unmodified left click. Ask the user to perform this gesture manually in the target window.",
+		});
+		assert.deepEqual(called("axClick"), [["axClick", "e1", { takeover: false, ...options }]]);
+		assert.equal(called("axElementAt").length, 0);
+	});
+}
+
+test("#50 a disabled WPF button asks the user to wait for it to become enabled", async () => {
+	impl.listWindows = async () => [{ id: "2", focused: true }, { id: "1", focused: false }];
+	impl.axNode = async () => ({ ref: "e1", role: "button", enabled: false });
+	impl.axClick = async () => { throw new Error(wpfClickRefusal); };
+	await assert.rejects(start("element_click", { ref: "e1", takeover: false }), { message: wpfBackgroundOnlyRefusal +
+		"The target element is disabled. Wait for it to become enabled.",
+	});
+	assert.deepEqual(called("axClick"), [["axClick", "e1", { takeover: false }]]);
+});
+
+test("#50 a WPF background refusal still permits the default takeover route", async () => {
+	impl.axClick = async (_ref, opts) => {
+		if (!opts.takeover) throw new Error(wpfClickRefusal);
+		return { focusReturn: { handedBack: true } };
+	};
+	assert.match(await run("element_click", { ref: "e1" }), /ran in takeover.*focus was handed back/);
+	assert.deepEqual(called("axClick"), [["axClick", "e1", {}], ["axClick", "e1", { takeover: true, returnFocus: true }]]);
+});
+
 // ---------- #11: pointer input without a screenshot ----------
 const win1 = { id: "1", pid: 10, app: "Excel", title: "Book1", x: 100, y: 50, width: 1000, height: 500 };
 const halfFrame = { target: "1", width: 500, height: 250, sourceWidth: 1000, sourceHeight: 500, coordinateWidth: 500, coordinateHeight: 250, data: new Uint8Array() };
+
+test("#50 a covered WPF coordinate click explains why it cannot use takeover", async () => {
+	const holder = { id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: true };
+	const target = { ...win1, title: "WPF button", app: "Scratch" };
+	impl.listWindows = async () => [holder, target];
+	impl.capture = async () => halfFrame;
+	impl.click = async () => { throw new Error(wpfClickRefusal); };
+	const args = { target: "1", x: 100, y: 50, frame: "window" };
+	const recovery = 'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.';
+	await assert.rejects(start("click", { ...args, takeover: false }), { message: wpfBackgroundOnlyRefusal + recovery });
+	sessions[0].capabilities.takeover = false;
+	await assert.rejects(start("click", args), { message: `${wpfClickRefusal}. This backend has no takeover. ${recovery}` });
+	assert.deepEqual(called("click"), [["click", "1", 50, 25, { takeover: false }], ["click", "1", 50, 25, {}]]);
+});
+
+test("#50 a WPF coordinate click names the cover at the mapped point", async () => {
+	const cover = { id: "3", title: "TopMost cover", app: "Scratch", pid: 43, x: 190, y: 90, width: 40, height: 40 };
+	impl.listWindows = async () => [cover, { id: "2", focused: true }, win1];
+	impl.capture = async () => halfFrame;
+	impl.click = async () => { throw new Error(wpfClickRefusal); };
+	impl.axElementAt = async () => ({ ref: "e3" });
+	impl.axAttributes = async () => [["NativeWindowHandle", "I4(3)"]];
+	const args = { target: "1", takeover: false };
+	const recovery = 'Window id 3 "TopMost cover" (Scratch, pid 43) covers the click point. Ask the user to bring id 1 "Book1" (Excel, pid 10) to the foreground (and move or close the covering window if it stays on top).';
+	await assert.rejects(start("click", { ...args, frame: "window", x: 100, y: 50 }), { message: wpfBackgroundOnlyRefusal + recovery });
+	await assert.rejects(start("click", { ...args, x: 50, y: 25 }), { message: wpfBackgroundOnlyRefusal + recovery });
+	assert.deepEqual(called("axElementAt"), [["axElementAt", "desktop", 200, 100], ["axElementAt", "desktop", 200, 100]]);
+	assert.deepEqual(called("click"), [["click", "1", 50, 25, { takeover: false }], ["click", "1", 50, 25, { takeover: false }]]);
+});
+
+test("#50 dismissing an unlisted WPF popup only clears the click once the target has focus", async () => {
+	const target = { ...win1, title: "WPF window", app: "Scratch" };
+	const button = { ref: "e1", x: 190, y: 90, width: 20, height: 20, enabled: true, actions: ["press", "invoke"] };
+	const popup = { ref: "e3", role: "window" };
+	const holder = { id: "9", title: "Other foreground", focused: true };
+	let popupOpen;
+	let targetFocused;
+	let otherForeground = false;
+	let presses = 0;
+	impl.listWindows = async () => [
+		...(otherForeground ? [holder] : []),
+		{ ...target, focused: targetFocused },
+	];
+	impl.capture = async () => halfFrame;
+	impl.axNode = async () => button;
+	impl.axElementAt = async () => popupOpen ? { ref: "e2", role: "statictext", title: "Persistent notice" } : button;
+	impl.axAttributes = async ref => ref === "e2" ? [["NativeWindowHandle", "I4(0)"]]
+		: ref === "e3" ? [["NativeWindowHandle", "I4(3)"], ["ClassName", "STRING(PopupHost)"]]
+			: [["NativeWindowHandle", "I4(1)"]];
+	impl.axParent = async ref => ref === "e2" ? popup : { ref: "e1", role: "window" };
+	impl.axClick = impl.click = async () => {
+		if (popupOpen) throw new Error(wpfClickRefusal);
+		if (targetFocused !== true)
+			throw new Error("BackgroundUnavailable: window 1 (HwndWrapper[Scratch (Preview).exe;;fixture]) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+		presses++;
+	};
+	const block = wpfBackgroundOnlyRefusal + 'Unlisted window id 3 "Persistent notice" (class "PopupHost") covers the click point. ';
+	const dismiss = "Ask the user to dismiss the popup (for example, press Escape or click outside it).";
+	const dismissAndFocus = 'Ask the user to dismiss the popup and then bring id 1 "WPF window" (Scratch, pid 10) to the foreground by clicking its title bar.';
+	for (const [tool, args] of [
+		["element_click", { ref: "e1", takeover: false }],
+		["click", { target: "1", x: 100, y: 50, frame: "window", takeover: false }],
+	]) {
+		const before = presses;
+		targetFocused = true;
+		popupOpen = true;
+		await assert.rejects(start(tool, args), { message: block + dismiss });
+		popupOpen = false;
+		assert.match(await run(tool, args), new RegExp(`^${tool}: sent`));
+
+		popupOpen = true;
+		targetFocused = false;
+		await assert.rejects(start(tool, args), { message: block + dismissAndFocus });
+		targetFocused = undefined;
+		await assert.rejects(start(tool, args), { message: block + dismissAndFocus });
+		otherForeground = true;
+		await assert.rejects(start(tool, args), { message: block + dismissAndFocus });
+		otherForeground = false;
+
+		popupOpen = false;
+		await assert.rejects(start(tool, args), /must be in the foreground for this UI Automation action\. No action was sent\./);
+		assert.equal(presses, before + 1);
+		targetFocused = true;
+		assert.match(await run(tool, args), new RegExp(`^${tool}: sent`));
+		assert.equal(presses, before + 2);
+	}
+});
+
+test("#50 a WPF coordinate click on a disabled button gives the disabled recovery", async () => {
+	impl.listWindows = async () => [{ id: "2", focused: true }, win1];
+	impl.capture = async () => halfFrame;
+	impl.click = async () => { throw new Error(wpfClickRefusal); };
+	impl.axElementAt = async () => ({ ref: "e1", role: "button", enabled: false });
+	impl.axAttributes = async () => [["NativeWindowHandle", "I4(1)"]];
+	await assert.rejects(start("click", { target: "1", x: 100, y: 50, frame: "window", takeover: false }), {
+		message: wpfBackgroundOnlyRefusal + "The target element is disabled. Wait for it to become enabled.",
+	});
+	assert.deepEqual(called("axElementAt"), [["axElementAt", "desktop", 200, 100]]);
+	assert.deepEqual(called("click"), [["click", "1", 50, 25, { takeover: false }]]);
+});
 
 for (const [tool, args, method] of [
 	["element_click", { ref: "e5" }, "axClick"],
