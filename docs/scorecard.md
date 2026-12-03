@@ -55,6 +55,7 @@ Every score reports scored attempts versus planned attempts, plus setup skips an
 | `save_as` | — | After Save As in the owned WinForms common dialog, reopening the uniquely named `%TEMP%` output returns the seeded contents. | 4000 |
 | `browser_chrome` | — | Browser workflow. A local page loads, Ctrl+W closes its tab, and the other seeded tab stays open. | 5000 |
 | `browser_crowded_close` | — | Report only. Press the Close control of a named inactive tab with 72 tabs open. Verify the exact 71 surviving target IDs and URLs. | 6000 |
+| `chromium_background_press` | #39 | Press a button in a scratch Chromium app. The owned WinForms window holds the foreground before and after. AX verifies one press on success or an unchanged count after a refusal that names the holder and gives one step. | 2500 |
 | `appcontainer` | — | Report-only ownership coverage. Records an invalid attempt with `ownership unprovable` on the shared desktop. | — |
 | `menustrip` | — | The scratch WinForms MenuStrip selection changes a fixture label. | 2500 |
 | `stale_refs` | — | After closing the first of two same-title fixtures, the old ref returns an error. The observer checks the sibling's pixels and zero click counter. | 2000 |

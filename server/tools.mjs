@@ -151,6 +151,10 @@ async function watchAction(ctx, label, targetId, action) {
 	const found = await opened();
 	if (outcome.ok) return found.length ? [label, `new window: ${describeOpened(found)}`] : [label];
 	const message = outcome.error?.message ?? String(outcome.error);
+	const guarded = AX_FOREGROUND_REFUSED.exec(message);
+	if (guarded) {
+		throw new Error(`${BG}Window ${guarded[1]} must be in the foreground for this UI Automation action. No action was sent.${await foregroundUnblock(ctx)}`);
+	}
 	if (!found.length) throw outcome.error;
 	if (pid !== undefined && /UI Automation failed|AxUnconfirmed|did not reply/.test(message)) {
 		await dropSession("main", 300);
@@ -292,16 +296,18 @@ const openedReply = (method, front, why) => [
 const ACTIVATE_REFUSED = /refused to activate the exact target window[^\n]*no input was sent/;
 /** Windows' foreground lock can also refuse raise_window; raise_window sends no input. */
 const RAISE_REFUSED = /refused to raise window[^\n]*foreground lock/;
+/** The native AX guard refuses before calling the UI Automation provider. */
+const AX_FOREGROUND_REFUSED = /^BackgroundUnavailable: window (\d+(?: \([^\r\n)]*\))?) can take foreground during UI Automation actions; no action was sent; use coordinate input instead$/;
 /** Pauses before each retry of a refused activation; two retries. */
 const ACTIVATE_RETRY_MS = [250, 750];
 
-/** Describes what holds the foreground when Windows' foreground lock refused activation. */
-async function foregroundHolderNote(ctx) {
+/** Give one recovery step when the action needs the foreground and sent nothing. */
+async function foregroundUnblock(ctx) {
 	const probe = await getProbe(ctx).catch(() => undefined);
 	const list = probe && (await snapshotWindows(probe));
 	const holder = list?.find(w => w.focused);
-	if (holder) return ` Foreground is currently held by ${describeWindow(holder)}.`;
-	return " The foreground window is not an app window list_windows shows (a system picker or dialog, or the secure desktop); ask the user to close it, then retry.";
+	const blocker = holder ? `Foreground is currently held by ${describeWindow(holder)}.` : "The foreground holder is unavailable in list_windows.";
+	return ` ${blocker} Ask the user to bring the target window to the foreground.`;
 }
 
 /** send() in takeover (or raise_window), retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
@@ -349,8 +355,7 @@ async function input(ctx, s, method, target, opts, send) {
 			if (/^InvalidCoordinateFrame/.test(msg))
 				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
 			if (opts.takeover === true && ACTIVATE_REFUSED.test(msg)) {
-				const heldBy = await foregroundHolderNote(ctx);
-				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy})`);
+				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx)}`);
 			}
 			throw error;
 		}
@@ -364,16 +369,16 @@ async function input(ctx, s, method, target, opts, send) {
 			const m = rerun?.message ?? String(rerun);
 			const front = await openedByTakeover(ctx, target, m);
 			if (front) return openedReply(method, front, why);
-			const heldBy = ACTIVATE_REFUSED.test(m) ? await foregroundHolderNote(ctx) : "";
+			if (ACTIVATE_REFUSED.test(m)) {
+				throw new Error(`${m} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx)}`);
+			}
 			const hint = /cannot save the current foreground window/.test(m)
 				? /XAML hosts/.test(why)
 					? " No window is in the foreground, and this XAML window takes keys only from the foreground; its menus need the foreground too, so element_press on them fails as well. Set text with element_set_value; for keystrokes or menu commands, ask the user."
 				: method === "element_set_value"
 					? " No window is in the foreground to hand focus back to. Click the field with element_click and send the text with type_text to its window (both can run in the background), or ask the user."
 					: " No window is in the foreground to hand focus back to. Use an AX route (element_set_value / element_press), or ask the user before raise_window on the target."
-				: ACTIVATE_REFUSED.test(m)
-					? ` Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy} Use an AX route (element_set_value), or element_focus on a control of this window (it moves keyboard focus there) and retry the call once.`
-					: "";
+				: "";
 			throw new Error(`${m} (${method} fell back to takeover because ${why}, and the takeover failed.${hint})`);
 		}
 		const focus = result?.focusReturn ?? result;
@@ -1217,7 +1222,7 @@ const TOOLS = [
 	tool(
 		"element_press",
 		"Press element",
-		'Perform an accessibility action on an element: default "press"; others from ax_element actions (e.g. "showMenu", "increment"). With menu, choose that item path in the menu the action opens. If it returns BackgroundUnavailable, use element_click (coordinate input) instead.',
+		'Perform an accessibility action on an element: default "press"; others from ax_element actions (e.g. "showMenu", "increment"). With menu, choose that item path in the menu the action opens. Some Windows controls require their window to be in the foreground.',
 		obj({ ref: REF, action: str('Action name (default "press").'), menu: strs("Menu item path to choose.") }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
@@ -1399,8 +1404,7 @@ const TOOLS = [
 			} catch (error) {
 				const msg = error?.message ?? String(error);
 				if (RAISE_REFUSED.test(msg)) {
-					const heldBy = await foregroundHolderNote(ctx);
-					throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row.${heldBy})`);
+					throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx)}`);
 				}
 				throw error;
 			}

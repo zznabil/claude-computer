@@ -1,8 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { cropScale, decodePng, isUniform } from "../server/blank.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
 import { classifyAxLookup, earlyKeyRelease, pressKeysDelivery, sameAxRows, seededAxRows, seededTitle } from "./scorecard-checks.mjs";
@@ -26,7 +26,7 @@ const windowOwner = id => execFileSync("powershell.exe", ["-NoProfile", "-Comman
 		`[Scorecard.Native]::GetWindow([IntPtr]${Number(id)},4).ToInt64()`], { encoding: "utf8", windowsHide: true }).trim();
 
 export const V2_BUDGETS = {
-	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, appcontainer: 3000,
+	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, chromium_background_press: 2500, appcontainer: 3000,
 	menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
 };
 
@@ -222,6 +222,47 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		async appcontainer() {
 			// Calc activation is brokered on this desktop. A same-title window or a new process alone does not establish ownership.
 			skip("appcontainer", "ownership unprovable: no isolated Calculator fixture is available");
+		},
+		async chromium_background_press() {
+			const name = "chromium_background_press";
+			if (!chrome) return skip(name, "no Chromium binary found");
+			const title = tag("background-press");
+			const page = path.join(dir, `${title}.html`);
+			writeFileSync(page, `<title>${title}</title><button onclick="count.textContent = 'Press count ' + ++presses">Count press</button>
+<p id="count">Press count 0</p><script>let presses = 0; const count = document.querySelector('#count');</script>`);
+			const child = browser(path.join(dir, title), [`--app=${pathToFileURL(page).href}`, "--force-renderer-accessibility",
+				"--enable-features=UiaProvider", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"]);
+			let cover;
+			try {
+				const win = await ownedWindow(child, title);
+				if (!win) return skip(name, "owned Chromium app window did not appear");
+				cover = await form(tag("foreground-holder"), "-DesktopProbe", "-HoldForeground");
+				if (!cover.win) return skip(name, "owned foreground fixture did not appear");
+				if (!cover.win.focused) await ob.call("raise_window", { id: cover.win.id });
+				if (!await foreground(cover.win.id)) return skip(name, "owned fixture did not take the foreground");
+				const fixtureReady = async () => {
+					const list = await windows();
+					return hasOwnedWindow(list, child, win) && hasOwnedWindow(list, cover.child, cover.win)
+						&& list.some(w => w.id === cover.win.id && w.focused);
+				};
+				if (!await wait(async () => (await find(win.id, "Count press")).node, 2200)
+					|| !(await find(win.id, "Press count 0")).node || !await fixtureReady())
+					return skip(name, "observer could not establish the background button and initial count");
+				const discovery = await find(win.id, "Count press", call);
+				if (discovery.node?.role !== "button" || !discovery.node.ref) return discoveryFailure(name, discovery.reply, "server did not discover the button");
+				if (!await fixtureReady()) throw new Error("scratch window identity or foreground changed before the press");
+				const pressed = await call("element_press", { ref: discovery.node.ref });
+				const holderStayed = await fixtureReady();
+				const unchanged = !!(await find(win.id, "Press count 0")).node;
+				const pressedOnce = !!(await find(win.id, "Press count 1")).node;
+				const blocker = `Foreground is currently held by id ${cover.win.id} ${JSON.stringify(cover.win.title)}`;
+				const refusal = pressed.isError && pressed.text.startsWith("BackgroundUnavailable: ") && pressed.text.includes("No action was sent.")
+					&& pressed.text.includes(blocker) && pressed.text.endsWith("Ask the user to bring the target window to the foreground.")
+					&& !/element_click|element_focus|coordinate input|raise_window|takeover/i.test(pressed.text);
+				detail(name, { holderStayed, unchanged, pressedOnce, reply: pressed.text });
+				check(name, { call: combine(discovery.reply, pressed), effect: holderStayed && pressedOnce,
+					expectedRefusal: refusal && holderStayed && unchanged, note: pressed.text });
+			} finally { stop(cover?.child); stop(child); }
 		},
 		async browser_chrome() {
 			if (!chrome) return skip("browser_chrome", "no Chromium binary found");

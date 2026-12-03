@@ -97,6 +97,24 @@ test("#27 a refused AX button press advises readback and manual action without a
 	assert.equal(called("axPerform").length, 1);
 });
 
+test("#39 a guarded AX press names the foreground holder and gives one unblock step", async () => {
+	impl.listWindows = async () => [{ id: "1", title: "Scratch app", app: "Chromium" },
+		{ id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: true }];
+	impl.axPerform = async () => {
+		throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+	};
+	const expected = "BackgroundUnavailable: Window 1 (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. " +
+		'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.';
+	await assert.rejects(start("element_press", { ref: "e1" }), { message: expected });
+	assert.equal(called("axPerform").length, 1);
+	assert.equal(called("axClick").length, 0);
+	assert.equal(called("raiseWindow").length, 0);
+	impl.axNode = async () => ({ role: "button" });
+	impl.axClick = async () => { throw new Error("InputFailed: centre is occluded or outside the exact target"); };
+	await assert.rejects(start("element_click", { ref: "e1" }), { message: expected });
+	assert.equal(called("axPerform").length, 2);
+});
+
 test("#27 confirmed higher-integrity targets still receive the original refusal", async () => {
 	const refusal = "PermissionDenied: window 7 cannot receive synthetic input: process 27 runs at high integrity, above this process's medium integrity, so Windows UIPI discards input sent to it; run omp at the same integrity level to drive it";
 	impl.keyChord = async () => { throw new Error(refusal); };
@@ -465,11 +483,11 @@ test("a refused activation after retries names the window holding the foreground
 	};
 	await assert.rejects(
 		start("press_keys", { target: "1", keys: "ctrl+h" }),
-		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+		/Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\. Ask the user to bring the target window to the foreground\.$/,
 	);
 	await assert.rejects(
 		start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }),
-		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+		/Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\. Ask the user to bring the target window to the foreground\.$/,
 	);
 });
 
@@ -480,7 +498,7 @@ test("a refused activation with no focused app window explains the unlisted fore
 	};
 	await assert.rejects(
 		start("press_keys", { target: "1", keys: "ctrl+h", takeover: true }),
-		/refused it 3 times in a row\. The foreground window is not an app window list_windows shows/,
+		/refused it 3 times in a row\)\. The foreground holder is unavailable in list_windows\. Ask the user to bring the target window to the foreground\.$/,
 	);
 });
 
@@ -501,7 +519,7 @@ test("raise_window retries a foreground-lock refusal and names the holder when a
 	};
 	await assert.rejects(
 		start("raise_window", { id: "1" }),
-		/refused it 3 times in a row\. Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\./,
+		/Foreground is currently held by id 99 "Open with" \(OpenWith, pid 4321\)\. Ask the user to bring the target window to the foreground\.$/,
 	);
 	assert.equal(called("raiseWindow").length, 3);
 });
