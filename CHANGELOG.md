@@ -4,6 +4,21 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-04
+
+### Fixed
+
+- On Windows, `element_click` in Waterfox and other Gecko browsers checks for a pointer point on the requested element. It skips points that hit covering controls or independently actionable descendants. When no checked point reaches a group, a refused plain click suggests `element_press` on the same group in the foreground. [Issue #54](https://github.com/zznabil/paotui/issues/54), [PR #59](https://github.com/zznabil/paotui/pull/59)
+- Disabled Gecko elements refuse both `element_click` and `element_press` before sending input. [Issue #55](https://github.com/zznabil/paotui/issues/55)
+- In refuse mode, Gecko accessibility presses and writes require the ref's owning window to have the foreground. The refusal tells the caller how to bring that window forward. [Issue #56](https://github.com/zznabil/paotui/issues/56)
+- Gecko `element_set_value` reads back a possible write after an uncertain provider error and asks the caller to inspect an unconfirmed value before retrying. It preserves user stops and cancellations, reports read-only or unsupported writes as errors, and skips a write when the value already matches. [Issue #57](https://github.com/zznabil/paotui/issues/57)
+- Gecko `element_type` verifies that the requested field has keyboard focus before sending keystrokes in takeover mode. [Issue #58](https://github.com/zznabil/paotui/issues/58)
+
+### Known issues
+
+- Gecko can expose an associated HTML label with an explicit `role="group"` as an actionable group. Clicking or pressing that ref can trigger the associated control. [PR #59](https://github.com/zznabil/paotui/pull/59)
+- WebView2 `element_set_value` can change the field and then report that no input was sent. [Issue #60 remains open](https://github.com/zznabil/paotui/issues/60)
+
 ## [0.10.2] - 2026-12-04
 
 ### Fixed
