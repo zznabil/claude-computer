@@ -145,6 +145,52 @@ test("#39 the target becoming foreground during a refusal permits one retry", as
 	});
 });
 
+test("#46 Chromium element clicks use takeover once and leave native controls on the background route", async () => {
+	impl.axQuery = async () => [{ ref: "e1", role: "button", title: "Web button" }, { ref: "e2", role: "button", title: "Native button" }];
+	await run("ax_find", { target: "1", role: "button" });
+	sessions[0].capabilities.backend = "win32";
+	impl.axAttributes = async ref => [["FrameworkId", ref === "e1" ? "STRING(Chrome)" : "STRING(WinForm)"]];
+	impl.axClick = async () => ({ focusReturn: { handedBack: true } });
+
+	const web = await run("element_click", { ref: "e1", count: 2, modifiers: ["shift"] });
+	assert.match(web, /ran in takeover because window 1's Chromium element requires system pointer input; focus was handed back/);
+	const native = await run("element_click", { ref: "e2" });
+	assert.match(native, /^element_click: sent\nVerify the effect/);
+	assert.deepEqual(called("axClick"), [
+		["axClick", "e1", { count: 2, modifiers: ["shift"], takeover: true, returnFocus: true }],
+		["axClick", "e2", {}],
+	]);
+	assert.equal(called("axPerform").length, 0);
+});
+
+test("#46 Chromium clicks with no usable takeover send nothing and give one manual recovery step", async () => {
+	impl.axQuery = async () => [{ ref: "e1", role: "button", title: "Web button" }];
+	await run("ax_find", { target: "1" });
+	sessions[0].capabilities.backend = "win32";
+	impl.axAttributes = async () => [["FrameworkId", "STRING(Chrome)"]];
+	impl.axClick = async () => undefined;
+	impl.listWindows = async () => [{ id: "1", title: "Scratch host" }, { id: "2", title: "Cover", app: "Notepad", pid: 42, focused: true }];
+	const refusal = "BackgroundUnavailable: window 1's Chromium element requires system pointer input; no input was sent. ";
+	const recovery = 'Foreground is currently held by id 2 "Cover" (Notepad, pid 42). Ask the user to perform the action manually in the target window.';
+	await assert.rejects(start("element_click", { ref: "e1", takeover: false }), {
+		message: `${refusal}This call selected background-only input. ${recovery}`,
+	});
+	sessions[0].capabilities.takeover = false;
+	await assert.rejects(start("element_click", { ref: "e1" }), { message: `${refusal}This backend has no takeover. ${recovery}` });
+	assert.equal(called("axClick").length, 0);
+	assert.equal(called("axPerform").length, 0);
+});
+
+test("#46 explicit takeover skips the background route check", async () => {
+	impl.axQuery = async () => [];
+	await run("ax_find", { target: "desktop" });
+	sessions[0].capabilities.backend = "win32";
+	impl.axClick = async () => undefined;
+	assert.match(await run("element_click", { ref: "e1", takeover: true }), /^element_click: sent/);
+	assert.equal(called("axAttributes").length, 0);
+	assert.deepEqual(called("axClick"), [["axClick", "e1", { takeover: true }]]);
+});
+
 test("#27 confirmed higher-integrity targets still receive the original refusal", async () => {
 	const refusal = "PermissionDenied: window 7 cannot receive synthetic input: process 27 runs at high integrity, above this process's medium integrity, so Windows UIPI discards input sent to it; run omp at the same integrity level to drive it";
 	impl.keyChord = async () => { throw new Error(refusal); };

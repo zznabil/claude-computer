@@ -341,7 +341,9 @@ async function input(ctx, s, method, target, opts, send) {
 	checkEscape(s);
 	const screen = target !== "element" && isScreen(target);
 	if (TAKEOVER === "refuse") {
-		if (opts.takeover === true) refuse(`${method} with takeover: true`, "take the user's keyboard and pointer");
+		if (opts.takeover === true)
+			refuse(`${method} with takeover: true`, "take the user's keyboard and pointer",
+				method === "element_click" ? "Ask the user to perform the click manually." : undefined);
 		if (screen) refuse(`${method} on ${target}`, "drive the user's real pointer and keyboard");
 	}
 	const notes = [];
@@ -356,9 +358,10 @@ async function input(ctx, s, method, target, opts, send) {
 		// the guard confirms nothing was sent, so the permitted coordinate takeover can still run.
 		if (axGuard && !((method === "click" || method === "element_click") && !FOREGROUND_ONLY_INPUT.test(msg)
 			&& opts.takeover === undefined && TAKEOVER === "fallback" && s.capabilities.takeover)) throw error;
-		if (msg.startsWith(BG) && FOREGROUND_ONLY_INPUT.test(msg) && (opts.takeover === false || TAKEOVER === "refuse")) {
+		if (msg.startsWith(BG) && FOREGROUND_ONLY_INPUT.test(msg) && (opts.takeover === false || TAKEOVER === "refuse" || !s.capabilities.takeover)) {
 			const windowId = /\bwindow (\d+)\b/.exec(msg)?.[1];
-			const mode = opts.takeover === false ? "This call selected background-only input." : 'The plugin\'s takeover setting is "refuse".';
+			const mode = opts.takeover === false ? "This call selected background-only input."
+				: TAKEOVER === "refuse" ? 'The plugin\'s takeover setting is "refuse".' : "This backend has no takeover.";
 			throw new Error(`${msg}. ${mode}${await foregroundUnblock(ctx, windowId, true)}`);
 		}
 		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
@@ -1346,7 +1349,7 @@ const TOOLS = [
 	tool(
 		"element_click",
 		"Click element",
-		"Click the centre of an element by ref (no screenshot needed). A plain left click whose point is covered by another window presses the element through accessibility instead.",
+		"Click the centre of an element by ref (no screenshot needed). On Windows, Chromium content such as WebView2 needs takeover for pointer clicks. A plain left click whose point is covered by another window can press the element through accessibility instead.",
 		obj({ ref: REF, ...POINTER }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
@@ -1355,7 +1358,16 @@ const TOOLS = [
 			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
 			refuseMenuPress(s, o);
 			try {
-				return await input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
+				return await input(ctx, s, "element_click", "element", o, async opts => {
+					// Windows can accept a posted click without delivering it to an embedded Chromium renderer.
+					if (opts.takeover !== true && s.capabilities.backend === "win32" &&
+						(await s.axAttributes(a.ref)).some(([name, value]) => name === "FrameworkId" && value === "STRING(Chrome)")) {
+						const target = refTargets.get(a.ref);
+						const owner = target && !isScreen(target) ? `window ${target}'s` : "the";
+						throw new Error(`${BG}${owner} Chromium element requires system pointer input; no input was sent`);
+					}
+					return s.axClick(a.ref, opts);
+				});
 			} catch (error) {
 				const plain = (o.button ?? "left") === "left" && (o.count ?? 1) === 1 && !o.modifiers?.length && o.menu === undefined && o.takeover === undefined;
 				if (!plain || !/occluded or outside the exact target/.test(error?.message ?? "")) throw error;

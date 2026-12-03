@@ -656,11 +656,11 @@ const V2_ORDER = Object.keys(V2_BUDGETS).map(name => [name,
 const ORDER = [...BASE_ORDER, ...V2_ORDER];
 const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6], press_keys_dialog: [2],
 	element_press_modal: [4], set_value_format_type: [5], set_value_dv_source: [5], click_window_frame: [11],
-	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23], chromium_background_press: [39] };
+	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23], chromium_background_press: [39], webview2_element_click: [46] };
 const addDetail = (name, value) => (rec(name, V2_BUDGETS[name]).detail ??= []).push(value);
 const started = new Date().toISOString();
 const harnessHash = createHash("sha256");
-for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs", "scorecard-metrics.mjs", "scorecard-machine.mjs", "scorecard-form.ps1", "scorecard-clipboard.ps1", "ax-frame-ocr.mjs", "scorecard-excel.mjs", "scorecard-excel.ps1", "scorecard-processes.mjs", "scorecard-processes.ps1"])
+for (const file of ["scorecard.mjs", "scorecard-v2.mjs", "scorecard-checks.mjs", "scorecard-metrics.mjs", "scorecard-machine.mjs", "scorecard-form.ps1", "scorecard-clipboard.ps1", "scorecard-webview2.ps1", "ax-frame-ocr.mjs", "scorecard-excel.mjs", "scorecard-excel.ps1", "scorecard-processes.mjs", "scorecard-processes.ps1"])
 	harnessHash.update(readFileSync(path.join(here, "test", file), "utf8").replace(/\r\n/g, "\n")).update("\0");
 const harnessSha256 = harnessHash.digest("hex");
 const activity = {};

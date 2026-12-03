@@ -23,18 +23,33 @@ export function pressKeysDelivery(reply) {
 	return /^press_keys: sent\b/.test(reply.text) ? "background" : "unconfirmed";
 }
 
-export function chromiumPressOutcome({ counts, pressed, win, holder, holderStayed }) {
+function settledPressCount(counts) {
 	const samples = counts.map(titles => {
 		const values = new Set(titles?.map(title => /^Press count (\d+)$/.exec(title)?.[1]).filter(value => value !== undefined));
 		return values.size === 1 ? Number([...values][0]) : null;
 	});
-	const count = samples.length === 2 && samples[0] === samples[1] ? samples[0] : null;
+	return samples.length === 2 && samples[0] === samples[1] ? samples[0] : null;
+}
+
+export function chromiumPressOutcome({ counts, pressed, win, holder, holderStayed }) {
+	const count = settledPressCount(counts);
 	const expected = `BackgroundUnavailable: Window ${win.id} (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. ` +
 		`Foreground is currently held by id ${holder.id} ${JSON.stringify(holder.title)} (${holder.app}, pid ${holder.pid}). Ask the user to bring the target window to the foreground.`;
 	return {
 		count,
 		effect: holderStayed && count === 1,
 		expectedRefusal: holderStayed && count === 0 && !!holder.app && pressed.isError && pressed.text === expected,
+	};
+}
+
+export function webview2ClickOutcome({ counts, clicked, win, holder, holderStayed }) {
+	const count = settledPressCount(counts);
+	const expected = `InputFailed: Windows refused to activate the exact target window ${win.id}; no input was sent (Windows' foreground lock refused it 3 times in a row). ` +
+		`Foreground is currently held by id ${holder.id} ${JSON.stringify(holder.title)} (${holder.app}, pid ${holder.pid}). Ask the user to bring the target window to the foreground.`;
+	return {
+		count,
+		effect: holderStayed && count === 1,
+		expectedRefusal: holderStayed && count === 0 && !!holder.app && clicked.isError && clicked.text === expected,
 	};
 }
 
