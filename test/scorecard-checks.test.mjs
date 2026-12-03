@@ -2,13 +2,30 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, pressKeysDelivery, refusalNote, sameAxRows, scorecardNotes, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
+import { chromiumPressOutcome, classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, pressKeysDelivery, refusalNote, sameAxRows, scorecardNotes, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
 import { scorecardV2 } from "./scorecard-v2.mjs";
 import { excelOwnership } from "./scorecard-excel.mjs";
 
 const win = (id, title = "Calculator") => ({ id, pid: 123, title, app: "Calculator" });
 const reply = windows => ({ text: JSON.stringify(windows) });
+
+test("Chromium scorecard requires a settled AX count and one refusal naming the full holder", () => {
+	const text = 'BackgroundUnavailable: Window 1 (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. ' +
+		'Foreground is currently held by id 2 "Scratch" (Notepad, pid 42). Ask the user to bring the target window to the foreground.';
+	const check = (counts, reply = text, isError = true) => chromiumPressOutcome({
+		counts, pressed: { isError, text: reply }, win: { id: "1" }, holder: { id: "2", title: "Scratch", app: "Notepad", pid: 42 }, holderStayed: true,
+	});
+	const zero = ["Press count 0"], one = ["Press count 1"];
+	assert.equal(check([zero, zero]).expectedRefusal, true);
+	assert.equal(check([zero, one]).count, null);
+	assert.equal(check([[...zero, ...one], zero]).expectedRefusal, false);
+	assert.equal(check([undefined, zero]).expectedRefusal, false);
+	assert.deepEqual(check([one, one]), { count: 1, effect: true, expectedRefusal: false });
+	assert.equal(check([zero, zero], text.replace("Notepad, ", "")).expectedRefusal, false);
+	assert.equal(check([zero, zero], text.replace(" Ask the user", " Close the covering app. Ask the user")).expectedRefusal, false);
+	assert.equal(check([one, one], "press performed", false).effect, true);
+});
 
 test("scorecard distinguishes a failed or truncated listing from an empty listing", () => {
 	assert.throws(() => windowListing({ isError: true, text: "[]" }, 500), /listing failed/);
