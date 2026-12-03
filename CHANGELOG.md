@@ -4,6 +4,21 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-04
+
+### Fixed
+
+- On Windows, `element_click` uses system pointer input for WebView2 and other Chromium controls when takeover is allowed. If takeover is unavailable, it reports that no input was sent and gives a recovery step. [Issue #46](https://github.com/zznabil/paotui/issues/46), [PR #49](https://github.com/zznabil/paotui/pull/49)
+- Chromium clicks confirm the requested element or its passive content before sending input. The check rejects points that hit an overlapping control or a child with its own action. Disabled controls and targets with no confirmed hit return a refusal. [PR #49](https://github.com/zznabil/paotui/pull/49)
+
+### Changed
+
+- The release workflow verifies checksums for the ZIP and tar.gz and validates both extracted packages with pinned Claude Code and Antigravity CLIs in strict mode. Pull requests now run these release checks. [Issue #44](https://github.com/zznabil/paotui/issues/44), [PR #48](https://github.com/zznabil/paotui/pull/48)
+
+### Known issue
+
+- A covered WPF control can return a background-only `element_click` refusal that omits the foreground window and recovery step. [Issue #50 remains open](https://github.com/zznabil/paotui/issues/50).
+
 ## [0.10.0] - 2026-12-03
 
 ### Fixed
