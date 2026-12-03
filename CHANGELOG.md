@@ -4,6 +4,14 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-04
+
+### Fixed
+
+- On Windows, WPF refusals from `element_click` and coordinate `click` now explain why takeover is unavailable, including when the plugin's takeover setting is `refuse`. [Issue #50](https://github.com/zznabil/paotui/issues/50), [PR #52](https://github.com/zznabil/paotui/pull/52)
+- A desktop hit-test names the covering window or popup when it can verify the hit. The reply gives one recovery instruction based on the target's focus. When a popup covers a target without confirmed focus, the reply asks the user to dismiss the popup and bring the target forward.
+- Unsupported gestures such as right-clicks, double-clicks, and modified clicks ask for manual input. Disabled controls ask the user to wait until they are enabled. For a control without a UI Automation press action, the reply suggests a clickable ancestor, permitted takeover, or manual input.
+
 ## [0.10.1] - 2026-12-04
 
 ### Fixed
