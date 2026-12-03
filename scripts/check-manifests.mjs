@@ -1,6 +1,5 @@
 // Static checks of the plugin manifests for Claude Code and Antigravity (agy).
-// CI runs this because the agy CLI cannot be installed on CI runners; Claude
-// Code's own validator runs separately (`claude plugin validate .`).
+// CI runs these checks alongside the hosts' own validators.
 // Usage: node scripts/check-manifests.mjs [--tag vX.Y.Z]
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -43,7 +42,7 @@ const entry = market.plugins?.find(p => p.name === "paotui");
 if (!entry || entry.source !== "./") fail(".claude-plugin/marketplace.json must list paotui with source ./");
 
 // Antigravity native plugin (docs: plugins.md, mcp_servers.md, rules.md of the agy-customizations skill).
-// Both hosts can read the root manifest. A nested manifest causes an agy strict-mode warning.
+// Require the root manifest. agy warns when root and nested manifests coexist.
 if (exists(".antigravity-plugin/plugin.json")) fail("Remove .antigravity-plugin/plugin.json so agy reads the root plugin.json");
 const AGY_KEYS = new Set(["name", "version", "description", "author", "homepage", "repository", "logo", "disabled"]);
 for (const k of Object.keys(agy)) if (!AGY_KEYS.has(k)) fail(`plugin.json has unknown key ${k}`);
@@ -60,7 +59,14 @@ if (!exists("rules/AGENTS.md")) fail("rules/AGENTS.md missing");
 else if (statSync(path.join(root, "rules/AGENTS.md")).size > 24000) fail("rules/AGENTS.md exceeds agy's 24,000-byte rule limit");
 
 // Shared files.
-if (!exists("server/index.mjs")) fail("server/index.mjs missing");
+const serverModules = [
+	"ax-frames", "ax-glyphs", "blank", "config", "delta", "image-cost",
+	"index", "mcp", "native", "session", "session-worker", "tools", "windows",
+];
+for (const moduleName of serverModules) {
+	const file = `server/${moduleName}.mjs`;
+	if (!statSync(path.join(root, file), { throwIfNoEntry: false })?.isFile()) fail(`${file} missing`);
+}
 const png = readFileSync(path.join(root, "assets/icon.png"));
 const [w, h] = [png.readUInt32BE(16), png.readUInt32BE(20)];
 if (png.toString("ascii", 1, 4) !== "PNG" || w !== h || w < 512 || w > 2048) fail(`assets/icon.png must be a square PNG of 512-2048 px (got ${w}x${h})`);
