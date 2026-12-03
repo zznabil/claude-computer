@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cropScale, decodePng, isUniform } from "../server/blank.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
-import { classifyAxLookup, earlyKeyRelease, pressKeysDelivery, sameAxRows, seededAxRows, seededTitle } from "./scorecard-checks.mjs";
+import { chromiumPressOutcome, classifyAxLookup, earlyKeyRelease, pressKeysDelivery, sameAxRows, seededAxRows, seededTitle } from "./scorecard-checks.mjs";
 import { chromiumPath } from "./scorecard-machine.mjs";
 
 const formPath = fileURLToPath(new URL("./scorecard-form.ps1", import.meta.url));
@@ -239,7 +239,12 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				cover = await form(tag("foreground-holder"), "-DesktopProbe", "-HoldForeground");
 				if (!cover.win) return skip(name, "owned foreground fixture did not appear");
 				if (!cover.win.focused) await ob.call("raise_window", { id: cover.win.id });
-				if (!await foreground(cover.win.id)) return skip(name, "owned fixture did not take the foreground");
+				if (!(await windows()).some(w => w.id === cover.win.id && w.focused)) {
+					const tree = await ob.call("ax_tree", { target: cover.win.id, maxNodes: 1 });
+					const ref = /^- window [^\r\n]*?\[ref=(e\d+)\]/.exec(tree.text)?.[1];
+					if (tree.isError || !ref || !hasOwnedWindow(await windows(), cover.child, cover.win) || !await focus(cover.win.id, { ref }))
+						return skip(name, "owned fixture did not take the foreground");
+				}
 				const fixtureReady = async () => {
 					const list = await windows();
 					return hasOwnedWindow(list, child, win) && hasOwnedWindow(list, cover.child, cover.win)
@@ -252,16 +257,16 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				if (discovery.node?.role !== "button" || !discovery.node.ref) return discoveryFailure(name, discovery.reply, "server did not discover the button");
 				if (!await fixtureReady()) throw new Error("scratch window identity or foreground changed before the press");
 				const pressed = await call("element_press", { ref: discovery.node.ref });
+				const counts = [];
+				for (let i = 0; i < 2; i++) {
+					await sleep(250);
+					const read = await ob.call("ax_find", { target: win.id, title: "Press count ", limit: 12 });
+					counts.push(parse(read)?.map(node => node.title));
+				}
 				const holderStayed = await fixtureReady();
-				const unchanged = !!(await find(win.id, "Press count 0")).node;
-				const pressedOnce = !!(await find(win.id, "Press count 1")).node;
-				const blocker = `Foreground is currently held by id ${cover.win.id} ${JSON.stringify(cover.win.title)}`;
-				const refusal = pressed.isError && pressed.text.startsWith("BackgroundUnavailable: ") && pressed.text.includes("No action was sent.")
-					&& pressed.text.includes(blocker) && pressed.text.endsWith("Ask the user to bring the target window to the foreground.")
-					&& !/element_click|element_focus|coordinate input|raise_window|takeover/i.test(pressed.text);
-				detail(name, { holderStayed, unchanged, pressedOnce, reply: pressed.text });
-				check(name, { call: combine(discovery.reply, pressed), effect: holderStayed && pressedOnce,
-					expectedRefusal: refusal && holderStayed && unchanged, note: pressed.text });
+				const { count, effect, expectedRefusal } = chromiumPressOutcome({ counts, pressed, win, holder: cover.win, holderStayed });
+				detail(name, { holderStayed, count, counts, reply: pressed.text });
+				check(name, { call: combine(discovery.reply, pressed), effect, expectedRefusal, note: pressed.text });
 			} finally { stop(cover?.child); stop(child); }
 		},
 		async browser_chrome() {

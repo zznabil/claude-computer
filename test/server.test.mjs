@@ -115,6 +115,36 @@ test("#39 a guarded AX press names the foreground holder and gives one unblock s
 	assert.equal(called("axPerform").length, 2);
 });
 
+test("#39 guarded AX actions share the refusal, including WebView2 writes and classes with parentheses", async () => {
+	const cases = [
+		["element_set_value", { ref: "e1", value: "new" }, "axSetValue", "WindowsForms10.Window.8.app.0.34f5582_r6_ad1"],
+		["element_focus", { ref: "e1" }, "axFocus", "HwndWrapper[Scratch (Preview).exe;;fixture]"],
+		["element_select_text", { ref: "e1", text: "new" }, "axSelectText", "Chrome_WidgetWin_1"],
+		["element_type", { ref: "e1", text: "new" }, "axType", "Chrome_WidgetWin_1"],
+		["element_press_keys", { ref: "e1", keys: "enter" }, "axKeyChord", "Chrome_WidgetWin_1"],
+		["element_click", { ref: "e1" }, "axClick", "Chrome_WidgetWin_1"],
+		["menu_select", { target: "1", path: ["File"] }, "menuSelect", "Chrome_WidgetWin_1"],
+	];
+	impl.listWindows = async () => [{ id: "1", pid: 5 }, { id: "2", title: "Scratch", app: "Notepad", pid: 42, focused: true }];
+	for (const [tool, args, method, windowClass] of cases) {
+		impl[method] = async () => { throw new Error(`BackgroundUnavailable: window 1 (${windowClass}) can take foreground during UI Automation actions; no action was sent; use coordinate input instead`); };
+		const expected = `BackgroundUnavailable: Window 1 (${windowClass}) must be in the foreground for this UI Automation action. No action was sent. ` +
+			'Foreground is currently held by id 2 "Scratch" (Notepad, pid 42). Ask the user to bring the target window to the foreground.';
+		await assert.rejects(start(tool, args), { message: expected });
+		assert.equal(called(method).length, 1, tool);
+	}
+});
+
+test("#39 the target becoming foreground during a refusal permits one retry", async () => {
+	impl.listWindows = async () => [{ id: "1", title: "Scratch", focused: true }];
+	impl.axSetValue = async () => {
+		throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+	};
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "new" }), { message:
+		"BackgroundUnavailable: Window 1 (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. The target is now in the foreground. Retry this action once.",
+	});
+});
+
 test("#27 confirmed higher-integrity targets still receive the original refusal", async () => {
 	const refusal = "PermissionDenied: window 7 cannot receive synthetic input: process 27 runs at high integrity, above this process's medium integrity, so Windows UIPI discards input sent to it; run omp at the same integrity level to drive it";
 	impl.keyChord = async () => { throw new Error(refusal); };
@@ -433,6 +463,32 @@ test("a XAML keystroke with no foreground window does not suggest element_press"
 	const err = await start("press_keys", { target: "1", keys: "ctrl+s" }).then(() => undefined, e => e.message);
 	assert.match(err, /this XAML window takes keys only from the foreground.*ask the user/);
 	assert.doesNotMatch(err, /element_press \//);
+});
+
+test("#39 Chromium without a foreground window gets one recovery step across input routes", async () => {
+	const cases = [
+		["press_keys", { target: "1", keys: "enter" }, "keyChord", "window 1 (Chrome_WidgetWin_1) drops background keystroke events: Chromium requires input originating from the system input queue"],
+		["element_press_keys", { ref: "e1", keys: "enter" }, "axKeyChord", "this element of window 1 is drawn without a control window of its own, so background keys cannot address it, and focusing it would bring the window to the front"],
+		["element_type", { ref: "e1", text: "new" }, "axType", "window 1 (WindowsForms10.Window.8) has an embedded Chromium renderer"],
+	];
+	for (const [tool, args, method, reason] of cases) {
+		impl[method] = async (_target, _input, opts) => {
+			if (!opts.takeover) throw new Error(`BackgroundUnavailable: ${reason}; no input was sent`);
+			throw new Error("InputFailed: cannot save the current foreground window");
+		};
+		await assert.rejects(start(tool, args), { message: "InputFailed: cannot save the current foreground window. No window is in the foreground to hand focus back to. Ask the user to bring the target window to the foreground." });
+		assert.deepEqual(called(method).map(c => c[3].takeover), [undefined, true]);
+	}
+});
+
+test("#39 Chromium background-only input requests a manual action without attempting takeover", async () => {
+	impl.listWindows = async () => [{ id: "2", title: "Scratch", app: "Notepad", pid: 42, focused: true }];
+	const refusal = "BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) drops background keystroke events: Chromium requires input originating from the system input queue; no input was sent";
+	impl.keyChord = async () => { throw new Error(refusal); };
+	await assert.rejects(start("press_keys", { target: "1", keys: "enter", takeover: false }), { message: `${refusal}. This call selected background-only input. ` +
+		'Foreground is currently held by id 2 "Scratch" (Notepad, pid 42). Ask the user to perform the action manually in the target window.',
+	});
+	assert.deepEqual(called("keyChord").map(c => c[3].takeover), [false]);
 });
 
 test("a refusal that may have sent input does not claim retries", async () => {
