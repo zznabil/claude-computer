@@ -47,7 +47,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      # Both hosts' manifests, version sync, rules size, icon. The agy CLI cannot be installed on CI.
+      # Check both hosts' manifests in the working tree. Release also checks the packaged copies.
       - run: node scripts/check-manifests.mjs
       # Claude Code's own validator; it needs no login.
       - run: npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate .

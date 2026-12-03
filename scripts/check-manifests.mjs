@@ -1,6 +1,5 @@
 // Static checks of the plugin manifests for Claude Code and Antigravity (agy).
-// CI runs this because the agy CLI cannot be installed on CI runners; Claude
-// Code's own validator runs separately (`claude plugin validate .`).
+// CI runs these checks alongside the hosts' own validators.
 // Usage: node scripts/check-manifests.mjs [--tag vX.Y.Z]
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -43,7 +42,7 @@ const entry = market.plugins?.find(p => p.name === "paotui");
 if (!entry || entry.source !== "./") fail(".claude-plugin/marketplace.json must list paotui with source ./");
 
 // Antigravity native plugin (docs: plugins.md, mcp_servers.md, rules.md of the agy-customizations skill).
-// Both hosts can read the root manifest. A nested manifest causes an agy strict-mode warning.
+// Require the root manifest. agy warns when root and nested manifests coexist.
 if (exists(".antigravity-plugin/plugin.json")) fail("Remove .antigravity-plugin/plugin.json so agy reads the root plugin.json");
 const AGY_KEYS = new Set(["name", "version", "description", "author", "homepage", "repository", "logo", "disabled"]);
 for (const k of Object.keys(agy)) if (!AGY_KEYS.has(k)) fail(`plugin.json has unknown key ${k}`);
