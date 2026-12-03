@@ -38,7 +38,7 @@ function webview2Sdk() {
 
 export const V2_BUDGETS = {
 	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, chromium_background_press: 2500, appcontainer: 3000,
-	webview2_element_click: 2500, menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
+	webview2_element_click: 2500, webview2_overlap_click: 2500, menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
 };
 
 export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard,
@@ -72,6 +72,8 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		const child = launch("powershell.exe", ["-NoProfile", "-STA", "-File", formPath, "-Title", title, ...options]);
 		return { child, win: await ownedWindow(child, title) };
 	};
+	const webview = (title, page, sdk) => launch("powershell.exe", ["-NoProfile", "-STA", "-File", webviewPath,
+		"-Title", title, "-Page", page, "-Profile", path.join(dir, title), "-Sdk", sdk, "-Arch", process.arch]);
 	const hasOwnedWindow = (list, child, win) => child.exitCode === null && child.signalCode === null && list.some(current =>
 		current.id === win.id && current.pid === child.pid && current.title === win.title);
 	const localPoint = (win, node) => ({ x: node.x + node.width / 2 - win.x, y: node.y + node.height / 2 - win.y });
@@ -296,8 +298,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 			const page = path.join(dir, `${title}.html`);
 			writeFileSync(page, `<title>${title}</title><button onclick="count.textContent = 'Press count ' + ++presses">Count click</button>
 <p id="count">Press count 0</p><script>let presses = 0; const count = document.querySelector('#count');</script>`);
-			const child = launch("powershell.exe", ["-NoProfile", "-STA", "-File", webviewPath,
-				"-Title", title, "-Page", page, "-Profile", path.join(dir, title), "-Sdk", sdk, "-Arch", process.arch]);
+			const child = webview(title, page, sdk);
 			let cover;
 			try {
 				const win = await ownedWindow(child, title);
@@ -328,6 +329,58 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				check(name, { call: combine(discovery.reply, clicked), effect, expectedRefusal,
 					note: `Verified AX count ${count ?? "unconfirmed"}, foreground cover held: ${holderStayed}. ${clicked.text}` });
 			} finally { stop(cover?.child); stop(child); }
+		},
+		async webview2_overlap_click() {
+			const name = "webview2_overlap_click";
+			const sdk = webview2Sdk();
+			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
+			const title = tag("webview2-overlap");
+			const page = path.join(dir, `${title}.html`);
+			writeFileSync(page, `<title>${title}</title>
+<style>body { margin: 15px } .stack { position: relative; display: inline-block }
+button { width: 170px; height: 42px } .overlay { position: absolute; inset: 0 auto 0 42%; width: 58% }</style>
+<div class="stack">
+  <button onclick="target.textContent = 'Target count ' + ++targetClicks">Target button</button>
+  <button class="overlay" onclick="overlay.textContent = 'Overlay count ' + ++overlayClicks">Overlapping button</button>
+</div>
+<p id="target">Target count 0</p><p id="overlay">Overlay count 0</p>
+<script>
+let targetClicks = 0, overlayClicks = 0;
+const target = document.getElementById('target'), overlay = document.getElementById('overlay');
+</script>`);
+			const child = webview(title, page, sdk);
+			try {
+				const win = await ownedWindow(child, title);
+				const button = win && await wait(async () => (await find(win.id, "Target button")).node, 8000);
+				if (!button || !await focusCover({ child, win }))
+					return skip(name, "owned WebView2 fixture and foreground button unavailable");
+				const centre = { x: Math.floor(button.x + button.width / 2), y: Math.floor(button.y + button.height / 2) };
+				const hit = await ob.call("ax_element_at", { target: win.id, ...centre });
+				if (parse(hit)?.title !== "Overlapping button" || !(await find(win.id, "Target count 0")).node || !(await find(win.id, "Overlay count 0")).node)
+					return skip(name, "observer could not confirm the overlapping centre and both initial counters");
+				const discovery = await find(win.id, "Target button", call);
+				if (discovery.node?.role !== "button" || !discovery.node.ref)
+					return discoveryFailure(name, discovery.reply, "server did not discover the underlaid button");
+				// Prime Chromium's hit-test cache at the exposed edge before clicking by ref.
+				const exposed = await call("ax_element_at", { target: win.id, x: Math.floor(button.x + button.width / 8), y: centre.y });
+				const exposedButton = parse(exposed);
+				if (exposedButton?.title !== "Target button" || !exposedButton.ref)
+					return discoveryFailure(name, exposed, "server did not hit the exposed edge of the target button");
+				const before = await windows();
+				if (!hasOwnedWindow(before, child, win) || !before.some(w => w.id === win.id && w.focused))
+					throw new Error("scratch WebView2 window identity or foreground changed before the click");
+				const clicked = await call("element_click", { ref: exposedButton.ref });
+				const counts = [];
+				for (let i = 0; i < 2; i++) {
+					await sleep(250);
+					const read = await ob.call("ax_find", { target: win.id, title: " count ", limit: 12 });
+					counts.push([...new Set(parse(read)?.map(node => node.title))].sort());
+				}
+				const effect = !clicked.isError && /^element_click: sent\b/.test(clicked.text)
+					&& counts.every(sample => sample.join(", ") === "Overlay count 0, Target count 1");
+				detail(name, { centreHit: parse(hit)?.title, counts, reply: clicked.text });
+				check(name, { call: combine(discovery.reply, exposed, clicked), effect, note: `AX counters: ${JSON.stringify(counts)}. ${clicked.text}` });
+			} finally { stop(child); }
 		},
 		async browser_chrome() {
 			if (!chrome) return skip("browser_chrome", "no Chromium binary found");

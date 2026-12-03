@@ -110,9 +110,7 @@ const noteRefs = (target, refs) => {
 };
 
 /** Resolve an unscoped Windows AX ref through native handles on its ancestors. */
-async function owningAxWindow(ctx, s, ref, attributes) {
-	const probe = await getProbe(ctx).catch(() => undefined);
-	const windows = probe && await snapshotWindows(probe);
+async function owningAxWindow(s, ref, attributes, windows) {
 	if (!windows?.length) return;
 	const ids = new Set(windows.map(window => String(window.id)));
 	const seen = new Set([ref]);
@@ -481,12 +479,12 @@ function stepped(steps) {
 }
 
 /** Points of a pointer call in the input frame: unchanged for frame "screenshot", scaled from window pixels for "window". */
-async function framePoints(s, ctx, a, points) {
+async function framePoints(s, ctx, a, points, window) {
 	const frame = a.frame ?? "screenshot";
 	if (frame === "screenshot") return points;
 	if (frame !== "window") throw new Error(`InvalidArguments: frame must be "screenshot" or "window"; got ${JSON.stringify(frame)}; nothing was sent`);
 	if (isScreen(a.target)) throw new Error('InvalidArguments: frame "window" needs a window id target; nothing was sent');
-	const win = (await (await getProbe(ctx)).listWindows()).find(w => String(w.id) === String(a.target));
+	const win = window ?? (await (await getProbe(ctx)).listWindows()).find(w => String(w.id) === String(a.target));
 	if (!win) throw new Error(`WindowNotFound: window ${a.target} is not in list_windows; nothing was sent`);
 	for (const p of points)
 		if (!(p.x >= 0 && p.y >= 0 && p.x < win.width && p.y < win.height))
@@ -520,6 +518,113 @@ function intersectRects(a, b) {
 		width: Math.max(0, Math.min(a.x + a.width, b.x + b.width) - x),
 		height: Math.max(0, Math.min(a.y + a.height, b.y + b.height) - y),
 	};
+}
+
+const DISABLED_CLICK = "InputFailed: the element is disabled; no input was sent. Retry element_click once the element is enabled.";
+const UNCOVER_CLICK = "InputFailed: no checked pointer point reaches the Chromium element; no input was sent. Expose the element and retry element_click.";
+// Chromium's synchronous UIA result can still be the previous hit while its renderer checks the new point.
+const CHROMIUM_HIT_SETTLE_MS = 50;
+const runtimeId = attributes => attributes.find(([name, value]) =>
+	name === "RuntimeId" && /^ARRAY\(-?\d+(?:, -?\d+)*\)$/.test(value))?.[1];
+
+function checkClickReady(ctx, s) {
+	if (ctx.cancelled || ctx.over || performance.now() >= ctx.deadline)
+		throw new Error("Cancelled: element_click stopped before sending pointer input");
+	checkEscape(s);
+}
+
+/** Find an integer screen point that UI Automation resolves to this element or one of its descendants. */
+async function chromiumClickPoint(ctx, s, ref, attributes, bounds) {
+	const scope = refTargets.get(ref);
+	// Refs are scoped by the addon. A ref returned outside a tree (e.g. ax_element_at) may use a different scope.
+	const id = scope === undefined ? runtimeId(attributes) : undefined;
+	const parent = await s.axParent(ref);
+	// A cached hit can name the requested element anywhere inside its bounds, including behind a sibling.
+	const siblings = parent?.ref ? (await s.axChildren(parent.ref)).filter(node => node.ref !== ref) : [];
+	const hitsElement = async (x, y) => {
+		checkClickReady(ctx, s);
+		const seen = new Set();
+		let hit = await s.axElementAt(scope ?? "desktop", x, y);
+		while (hit?.ref && !seen.has(hit.ref)) {
+			if (hit.ref === ref || (id && runtimeId(await s.axAttributes(hit.ref)) === id)) {
+				if (hit.enabled === false) throw new Error(DISABLED_CLICK);
+				return true;
+			}
+			seen.add(hit.ref);
+			hit = await s.axParent(hit.ref);
+		}
+		return false;
+	};
+	const pointAt = (start, length, fraction) => Math.min(Math.ceil(start + length) - 1, Math.floor(start + length * fraction));
+	// Try the centre first, then points well inside each edge and corner.
+	for (const fy of [0.5, 0.125, 0.875]) {
+		for (const fx of [0.5, 0.125, 0.875]) {
+			const x = pointAt(bounds.x, bounds.width, fx);
+			const y = pointAt(bounds.y, bounds.height, fy);
+			if (siblings.some(node => x >= node.x && y >= node.y && x < node.x + node.width && y < node.y + node.height)) continue;
+			if (!await hitsElement(x, y)) continue;
+			await sleep(CHROMIUM_HIT_SETTLE_MS);
+			if (await hitsElement(x, y)) return { x, y };
+		}
+	}
+}
+
+const exactWindow = (a, b) => !!a && !!b && String(a.id) === String(b.id) && a.pid !== undefined && a.pid === b.pid;
+
+/** The addon checks the native window again when it sends. Check the Chromium content after activation, in that window's current frame. */
+async function clickChromium(ctx, s, probe, ref, attributes, windows, target, opts) {
+	const owner = windows?.find(w => String(w.id) === target);
+	if (!owner)
+		throw new Error("InputFailed: the Chromium element's window could not be identified; no input was sent. Find the element again in its window.");
+	const current = await snapshotWindows(probe);
+	if (!current?.some(w => exactWindow(w, owner)))
+		throw new Error("InputFailed: the Chromium element's window is no longer available; no input was sent. Find the element again in its window.");
+	const previous = current.find(w => w.focused);
+	if (!previous)
+		throw new Error("InputFailed: Windows reports no foreground window; no input was sent. Bring the target window to the foreground and retry element_click.");
+	const activate = !exactWindow(previous, owner);
+	let raised = false;
+	let result;
+	let front;
+	try {
+		if (activate) {
+			checkClickReady(ctx, s);
+			try {
+				await s.raiseWindow(target);
+				raised = true;
+			} catch (error) {
+				if (!RAISE_REFUSED.test(error?.message ?? "")) throw error;
+				throw new Error(`InputFailed: Windows refused to activate the exact target window ${target}; no input was sent`);
+			}
+		}
+		const win = (await snapshotWindows(probe))?.find(w => w.focused);
+		if (!exactWindow(win, owner))
+			throw new Error("InputFailed: the Chromium element's window lost foreground; no input was sent. Bring it forward and retry element_click.");
+		const node = await s.axNode(ref);
+		if (node.enabled === false) throw new Error(DISABLED_CLICK);
+		const bounds = intersectRects(node, win);
+		if (!(bounds.width >= 1 && bounds.height >= 1)) throw new Error(UNCOVER_CLICK);
+		// Prepare the native coordinate frame before the hit-test, so a capture cannot interpose between the hit and the click.
+		await framePoints(s, ctx, { target, frame: "window" }, [], win);
+		const point = await chromiumClickPoint(ctx, s, ref, attributes, bounds);
+		if (!point) throw new Error(UNCOVER_CLICK);
+		const [p] = await framePoints(s, ctx, { target, frame: "window" }, [{ x: point.x - win.x, y: point.y - win.y }], win);
+		front = (await snapshotWindows(probe))?.find(w => w.focused);
+		if (!exactWindow(front, win) || ["x", "y", "width", "height"].some(key => front[key] !== win[key]))
+			throw new Error("InputFailed: the Chromium element's window changed during the hit-test; no input was sent. Retry element_click when the window has settled.");
+		checkClickReady(ctx, s);
+		result = await s.click(target, p.x, p.y, opts);
+	} finally {
+		if (raised && !ctx.over) {
+			const now = await snapshotWindows(probe);
+			front = now?.find(w => w.focused);
+			if (!ctx.over && exactWindow(front, owner) && now.some(w => exactWindow(w, previous))) {
+				await s.raiseWindow(String(previous.id)).catch(() => {});
+				front = (await snapshotWindows(probe))?.find(w => w.focused);
+			}
+		}
+	}
+	return raised ? { focusReturn: { handedBack: exactWindow(front, previous), previousPid: previous.pid, frontPid: front?.pid } } : result;
 }
 
 function overlap(a, b) {
@@ -1368,7 +1473,7 @@ const TOOLS = [
 	tool(
 		"element_click",
 		"Click element",
-		"Click the centre of an element by ref (no screenshot needed). On Windows, Chromium content such as WebView2 needs takeover for pointer clicks. A plain left click whose point is covered by another window can press the element through accessibility instead.",
+		"Click an element by ref (no screenshot needed). On Windows, Chromium content such as WebView2 needs takeover and a pointer point that hits the element. For other controls, a plain left click covered by another window can press the element through accessibility instead.",
 		obj({ ref: REF, ...POINTER }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
@@ -1378,25 +1483,32 @@ const TOOLS = [
 			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
 			refuseMenuPress(s, o);
 			const explicitRefusal = o.takeover === true && TAKEOVER === "refuse";
-			const attributes = s.capabilities.backend === "win32" && (o.takeover !== true || explicitRefusal)
-				? await s.axAttributes(a.ref) : [];
+			const attributes = s.capabilities.backend === "win32" ? await s.axAttributes(a.ref) : [];
 			const chromium = attributes.some(([name, value]) => name === "FrameworkId" && value === "STRING(Chrome)");
+			if (chromium) {
+				const enabled = attributes.find(([name]) => name === "IsEnabled")?.[1];
+				if (enabled === "BOOL(false)" || (enabled !== "BOOL(true)" && (await s.axNode(a.ref)).enabled === false))
+					throw new Error(DISABLED_CLICK);
+			}
 			if (explicitRefusal)
 				refuse("element_click with takeover: true", "take the user's keyboard and pointer",
 					chromium ? "Ask the user to perform the click manually." : "Try element_click without takeover: true.");
-			try {
-				return await input(ctx, s, "element_click", "element", o, async opts => {
-					// Windows can accept a posted click without delivering it to an embedded Chromium renderer.
-					if (opts.takeover !== true && chromium) {
-						let target = refTargets.get(a.ref);
-						if (!/^[1-9]\d*$/.test(target ?? ""))
-							target = opts.takeover === false || TAKEOVER === "refuse" || !s.capabilities.takeover
-								? await owningAxWindow(ctx, s, a.ref, attributes) : undefined;
+			if (chromium) {
+				const probe = await getProbe(ctx).catch(() => undefined);
+				const windows = probe && await snapshotWindows(probe);
+				const scope = refTargets.get(a.ref);
+				const target = /^[1-9]\d*$/.test(scope ?? "") ? scope : await owningAxWindow(s, a.ref, attributes, windows);
+				return input(ctx, s, "element_click", "element", o, opts => {
+					// Windows can accept a posted pointer message without delivering it to Chromium.
+					if (opts.takeover !== true || !s.capabilities.takeover) {
 						const owner = target ? `window ${target}'s` : "the";
 						throw new Error(`${BG}${owner} Chromium element requires system pointer input; no input was sent`);
 					}
-					return s.axClick(a.ref, opts);
+					return clickChromium(ctx, s, probe, a.ref, attributes, windows, target, opts);
 				});
+			}
+			try {
+				return await input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
 			} catch (error) {
 				const plain = (o.button ?? "left") === "left" && (o.count ?? 1) === 1 && !o.modifiers?.length && o.menu === undefined && o.takeover === undefined;
 				if (!plain || !/occluded or outside the exact target/.test(error?.message ?? "")) throw error;
@@ -1600,7 +1712,8 @@ async function execute(entry, name, rawArgs, call) {
 				: 0;
 	const base = AX_BOUND.has(name) ? AX_MS : CALL_MS;
 	const budget = base + extraMs;
-	const ctx = { name, budget, deadline: performance.now() + budget, used: new Set(), over: false };
+	const ctx = { name, budget, deadline: performance.now() + budget, used: new Set(), over: false,
+		get cancelled() { return call.cancelled; } };
 	const after = entry.def.annotations.readOnlyHint
 		? "It only reads, so nothing was sent."
 		: "Input may have been partly delivered: inspect the target before retrying.";

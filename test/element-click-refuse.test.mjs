@@ -11,7 +11,8 @@ class Session {
 	setRunDeadline() {}
 	async close() {}
 	async axAttributes(ref) {
-		return [["FrameworkId", ref === "e1" ? "STRING(Chrome)" : "STRING(WinForm)"]];
+		if (ref === "e3") return [["FrameworkId", "STRING(Chrome)"], ["IsEnabled", "BOOL(false)"]];
+		return [["FrameworkId", ref === "e1" ? "STRING(Chrome)" : "STRING(WinForm)"], ["IsEnabled", "BOOL(true)"]];
 	}
 	async axClick() {
 		assert.fail("Refused takeover must not call native pointer input");
@@ -27,6 +28,9 @@ test("explicit takeover refusal gives a route appropriate to the clicked element
 		});
 		await assert.rejects(callTool("element_click", { ref: "e2", takeover: true }, { requestId: 2 }), {
 			message: refusal + "Try element_click without takeover: true.",
+		});
+		await assert.rejects(callTool("element_click", { ref: "e3", takeover: true }, { requestId: 3 }), {
+			message: "InputFailed: the element is disabled; no input was sent. Retry element_click once the element is enabled.",
 		});
 	} finally {
 		await shutdown(10);

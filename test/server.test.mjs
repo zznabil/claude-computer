@@ -145,29 +145,118 @@ test("#39 the target becoming foreground during a refusal permits one retry", as
 	});
 });
 
-test("#46 Chromium element clicks use takeover once and leave native controls on the background route", async () => {
-	impl.axQuery = async () => [{ ref: "e1", role: "button", title: "Web button" }, { ref: "e2", role: "button", title: "Native button" }];
+const webButton = { ref: "e1", role: "button", enabled: true, x: 140, y: 90, width: 80, height: 32 };
+const webWindow = { id: "1", pid: 51, x: 100, y: 50, width: 400, height: 200 };
+const coverWindow = { id: "2", pid: 52, title: "Cover", app: "Notepad" };
+const webAttributes = [["FrameworkId", "STRING(Chrome)"], ["IsEnabled", "BOOL(true)"]];
+
+async function chromiumClickFixture(initialFront = "2") {
+	let front = initialFront;
+	impl.listWindows = async () => [webWindow, coverWindow, { id: "3", pid: 53 }].map(w => ({ ...w, focused: w.id === front }));
+	impl.axQuery = async () => [webButton, { ref: "e2", role: "button", title: "Native button" }];
 	await run("ax_find", { target: "1", role: "button" });
 	sessions[0].capabilities.backend = "win32";
-	impl.axAttributes = async ref => [["FrameworkId", ref === "e1" ? "STRING(Chrome)" : "STRING(WinForm)"]];
-	impl.axClick = async () => ({ focusReturn: { handedBack: true } });
+	impl.axAttributes = async ref => ref === "e1" ? webAttributes : [["FrameworkId", "STRING(WinForm)"]];
+	impl.axNode = async () => webButton;
+	impl.capture = async () => ({ target: "1", coordinateWidth: 200, coordinateHeight: 100 });
+	impl.raiseWindow = async id => { front = id; };
+	impl.axParent = async ref => ref === "e4" ? webButton : null;
+	impl.axElementAt = async (_scope, x) => {
+		assert.equal(front, "1", "hit-testing must follow activation");
+		return { ref: x === 150 ? "e4" : "e3", role: "button" };
+	};
+	impl.click = async () => undefined;
+	impl.axClick = async () => undefined;
+}
 
-	const web = await run("element_click", { ref: "e1", count: 2, modifiers: ["shift"] });
+test("#46 Chromium takeover clicks a checked descendant away from the covered centre and restores focus", async () => {
+	await chromiumClickFixture();
+	const web = await run("element_click", { ref: "e1", button: "right", modifiers: ["shift"] });
 	assert.match(web, /ran in takeover because window 1's Chromium element requires system pointer input; focus was handed back/);
+	assert.deepEqual(called("axElementAt"), [["axElementAt", "1", 180, 106], ["axElementAt", "1", 150, 106], ["axElementAt", "1", 150, 106]]);
+	assert.deepEqual(called("click"), [["click", "1", 25, 28, { button: "right", modifiers: ["shift"], takeover: true, returnFocus: true }]]);
+	assert.deepEqual(called("raiseWindow"), [["raiseWindow", "1"], ["raiseWindow", "2"]]);
 	const native = await run("element_click", { ref: "e2" });
 	assert.match(native, /^element_click: sent\nVerify the effect/);
-	assert.deepEqual(called("axClick"), [
-		["axClick", "e1", { count: 2, modifiers: ["shift"], takeover: true, returnFocus: true }],
-		["axClick", "e2", {}],
-	]);
+	assert.deepEqual(called("axClick"), [["axClick", "e2", {}]]);
 	assert.equal(called("axPerform").length, 0);
+});
+
+test("#46 Chromium ignores cached hits at a point inside another sibling's bounds", async () => {
+	await chromiumClickFixture("1");
+	impl.axParent = async ref => ref === "e1" ? { ref: "e5" } : null;
+	impl.axChildren = async () => [webButton, { ref: "e3", x: 177, y: 90, width: 43, height: 32 }];
+	impl.axElementAt = async () => webButton;
+	await run("element_click", { ref: "e1" });
+	assert.deepEqual(called("axElementAt"), [["axElementAt", "1", 150, 106], ["axElementAt", "1", 150, 106]]);
+	assert.deepEqual(called("click"), [["click", "1", 25, 28, { takeover: true, returnFocus: true }]]);
+});
+
+test("#46 Chromium rechecks an initial hit before accepting its point", async () => {
+	await chromiumClickFixture("1");
+	let centreHits = 0;
+	impl.axElementAt = async (_scope, x) => x === 150 || (x === 180 && ++centreHits === 1) ? webButton : { ref: "e3" };
+	await run("element_click", { ref: "e1" });
+	assert.equal(centreHits, 2);
+	assert.deepEqual(called("click"), [["click", "1", 25, 28, { takeover: true, returnFocus: true }]]);
+});
+
+test("#46 Chromium refuses a fully covered element with either takeover route", async () => {
+	await chromiumClickFixture();
+	impl.axElementAt = async () => ({ ref: "e3", title: "Overlapping button" });
+	for (const options of [{}, { takeover: true }])
+		await assert.rejects(start("element_click", { ref: "e1", ...options }), /no checked pointer point reaches the Chromium element; no input was sent\. Expose the element and retry element_click\./);
+	assert.deepEqual(called("raiseWindow"), [["raiseWindow", "1"], ["raiseWindow", "2"], ["raiseWindow", "1"], ["raiseWindow", "2"]]);
+	assert.equal(called("click").length, 0);
+	assert.equal(called("axClick").length, 0);
+	assert.equal(called("axPerform").length, 0);
+});
+
+test("#46 disabled Chromium elements cannot take focus or receive clicks", async () => {
+	await chromiumClickFixture();
+	impl.axAttributes = async () => [["FrameworkId", "STRING(Chrome)"], ["IsEnabled", "BOOL(false)"]];
+	for (const options of [{}, { takeover: false }, { takeover: true }])
+		await assert.rejects(start("element_click", { ref: "e1", ...options }), {
+			message: "InputFailed: the element is disabled; no input was sent. Retry element_click once the element is enabled.",
+		});
+	for (const method of ["raiseWindow", "axElementAt", "click", "axClick", "axPerform"]) assert.equal(called(method).length, 0, method);
+});
+
+test("#46 Chromium refuses if foreground changes after the hit-test", async () => {
+	await chromiumClickFixture();
+	const roster = impl.listWindows;
+	impl.axElementAt = async () => {
+		impl.listWindows = async () => (await roster()).map(w => ({ ...w, focused: w.id === "3" }));
+		return webButton;
+	};
+	await assert.rejects(start("element_click", { ref: "e1" }), /window changed during the hit-test; no input was sent/);
+	assert.deepEqual(called("raiseWindow"), [["raiseWindow", "1"]]);
+	assert.equal(called("click").length, 0);
+});
+
+test("#46 a cancelled Chromium hit-test restores focus without clicking", async () => {
+	await chromiumClickFixture();
+	const entered = deferred();
+	const hit = deferred();
+	impl.axElementAt = async () => {
+		entered.resolve();
+		return hit.promise;
+	};
+	const id = ++nextId;
+	const pending = assert.rejects(start("element_click", { ref: "e1" }, id), /Cancelled: element_click stopped before sending pointer input/);
+	await entered.promise;
+	cancelRequest(id);
+	hit.resolve(webButton);
+	await pending;
+	assert.deepEqual(called("raiseWindow"), [["raiseWindow", "1"], ["raiseWindow", "2"]]);
+	assert.equal(called("click").length, 0);
 });
 
 test("#46 Chromium clicks with no usable takeover send nothing and give one manual recovery step", async () => {
 	impl.axQuery = async () => [{ ref: "e1", role: "button", title: "Web button" }];
 	await run("ax_find", { target: "1" });
 	sessions[0].capabilities.backend = "win32";
-	impl.axAttributes = async () => [["FrameworkId", "STRING(Chrome)"]];
+	impl.axAttributes = async () => webAttributes;
 	impl.axClick = async () => undefined;
 	impl.listWindows = async () => [{ id: "1", title: "Scratch host" }, { id: "2", title: "Cover", app: "Notepad", pid: 42, focused: true }];
 	const refusal = "BackgroundUnavailable: window 1's Chromium element requires system pointer input; no input was sent. ";
@@ -192,7 +281,7 @@ test("#46 unscoped Chromium refs identify the top-level window before describing
 	impl.axFocused = async () => ({ ref: "e3", role: "button" });
 	impl.axAttributes = async ref => ref === "e4" ? [["NativeWindowHandle", "I4(8)"]]
 		: ref === "e5" ? [["NativeWindowHandle", "I4(1)"]]
-			: [["FrameworkId", "STRING(Chrome)"], ["NativeWindowHandle", "I4(0)"]];
+		: [...webAttributes, ["NativeWindowHandle", "I4(0)"]];
 	impl.axParent = async ref => ({ ref: ref === "e4" ? "e5" : "e4" });
 	const refusal = "BackgroundUnavailable: window 1's Chromium element requires system pointer input; no input was sent. This call selected background-only input. ";
 	for (const [source, args, ref] of [
@@ -219,14 +308,13 @@ test("#46 unscoped Chromium refs identify the top-level window before describing
 	assert.equal(called("axClick").length, 0);
 });
 
-test("#46 explicit takeover skips the background route check", async () => {
-	impl.axQuery = async () => [];
-	await run("ax_find", { target: "desktop" });
-	sessions[0].capabilities.backend = "win32";
-	impl.axClick = async () => undefined;
+test("#46 explicit takeover still checks the Chromium hit and leaves native clicks on their existing route", async () => {
+	await chromiumClickFixture("1");
 	assert.match(await run("element_click", { ref: "e1", takeover: true }), /^element_click: sent/);
-	assert.equal(called("axAttributes").length, 0);
-	assert.deepEqual(called("axClick"), [["axClick", "e1", { takeover: true }]]);
+	assert.deepEqual(called("click"), [["click", "1", 25, 28, { takeover: true }]]);
+	assert.equal(called("raiseWindow").length, 0);
+	assert.match(await run("element_click", { ref: "e2", takeover: true }), /^element_click: sent/);
+	assert.deepEqual(called("axClick"), [["axClick", "e2", { takeover: true }]]);
 });
 
 test("#27 confirmed higher-integrity targets still receive the original refusal", async () => {
