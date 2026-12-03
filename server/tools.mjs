@@ -538,9 +538,6 @@ async function chromiumClickPoint(ctx, s, ref, attributes, bounds) {
 	const scope = refTargets.get(ref);
 	// Refs are scoped by the addon. A ref returned outside a tree (e.g. ax_element_at) may use a different scope.
 	const id = scope === undefined ? runtimeId(attributes) : undefined;
-	const parent = await s.axParent(ref);
-	// A cached hit can name the requested element anywhere inside its bounds, including behind a sibling.
-	const siblings = parent?.ref ? (await s.axChildren(parent.ref)).filter(node => node.ref !== ref) : [];
 	const hitsElement = async (x, y) => {
 		checkClickReady(ctx, s);
 		const seen = new Set();
@@ -555,13 +552,14 @@ async function chromiumClickPoint(ctx, s, ref, attributes, bounds) {
 		}
 		return false;
 	};
-	const pointAt = (start, length, fraction) => Math.min(Math.ceil(start + length) - 1, Math.floor(start + length * fraction));
+	// The bounds have already been clipped to the window. Keep integer points inside even at fractional origins.
+	const pointAt = (start, length, fraction) =>
+		Math.max(Math.ceil(start), Math.min(Math.ceil(start + length) - 1, Math.floor(start + length * fraction)));
 	// Try the centre first, then points well inside each edge and corner.
 	for (const fy of [0.5, 0.125, 0.875]) {
 		for (const fx of [0.5, 0.125, 0.875]) {
 			const x = pointAt(bounds.x, bounds.width, fx);
 			const y = pointAt(bounds.y, bounds.height, fy);
-			if (siblings.some(node => x >= node.x && y >= node.y && x < node.x + node.width && y < node.y + node.height)) continue;
 			if (!await hitsElement(x, y)) continue;
 			await sleep(CHROMIUM_HIT_SETTLE_MS);
 			if (await hitsElement(x, y)) return { x, y };

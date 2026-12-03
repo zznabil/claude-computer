@@ -182,14 +182,28 @@ test("#46 Chromium takeover clicks a checked descendant away from the covered ce
 	assert.equal(called("axPerform").length, 0);
 });
 
-test("#46 Chromium ignores cached hits at a point inside another sibling's bounds", async () => {
+test("#46 a non-intercepting Chromium sibling does not block points inside its bounds", async () => {
 	await chromiumClickFixture("1");
 	impl.axParent = async ref => ref === "e1" ? { ref: "e5" } : null;
-	impl.axChildren = async () => [webButton, { ref: "e3", x: 177, y: 90, width: 43, height: 32 }];
+	impl.axChildren = async () => [webButton, { ...webButton, ref: "e3", role: "group" }];
 	impl.axElementAt = async () => webButton;
 	await run("element_click", { ref: "e1" });
-	assert.deepEqual(called("axElementAt"), [["axElementAt", "1", 150, 106], ["axElementAt", "1", 150, 106]]);
-	assert.deepEqual(called("click"), [["click", "1", 25, 28, { takeover: true, returnFocus: true }]]);
+	assert.deepEqual(called("axElementAt"), [["axElementAt", "1", 180, 106], ["axElementAt", "1", 180, 106]]);
+	assert.deepEqual(called("click"), [["click", "1", 40, 28, { takeover: true, returnFocus: true }]]);
+});
+
+test("#46 Chromium hit-test points stay inside a window with fractional bounds", async () => {
+	await chromiumClickFixture("1");
+	const win = { ...webWindow, x: 100.67, y: 50.67, focused: true };
+	const button = { ...webButton, x: 100.17, y: 50.17, width: 2.5, height: 2.5 };
+	impl.listWindows = async () => [win];
+	impl.axNode = async () => button;
+	// An out-of-window point can still appear to hit the element when Chromium returns a cached result.
+	impl.axElementAt = async (_scope, x, y) => (x < win.x || y < win.y || (x === 102 && y === 52)) ? button : { ref: "e3" };
+
+	await run("element_click", { ref: "e1", takeover: true });
+	assert.ok(called("axElementAt").every(([, , x, y]) => x >= Math.ceil(win.x) && y >= Math.ceil(win.y)));
+	assert.deepEqual(called("click"), [["click", "1", (102 - win.x) / 2, (52 - win.y) / 2, { takeover: true }]]);
 });
 
 test("#46 Chromium rechecks an initial hit before accepting its point", async () => {
