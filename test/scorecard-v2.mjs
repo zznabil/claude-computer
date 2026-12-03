@@ -337,19 +337,27 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
 			const title = tag("webview2-value");
 			const page = `<!doctype html><meta charset="utf-8"><title>${title}</title>
+<style>label { display: block; margin: 8px; }</style>
 <label>Target value <input id="target" value="before"></label>
 <label>Other field <input id="other" value="keep" autofocus></label>
 <label>Read-only value <input id="fixed" value="retained" readonly></label>
+<label>Rejected value <input id="rejected" value="retained"></label>
+<label>Protected value <input id="protected" type="password" value="synthetic"></label>
+<label>Clear value <input id="clear" value="before"></label>
 <script>
-const target = document.getElementById("target"), other = document.getElementById("other"), fixed = document.getElementById("fixed");
+const field = id => document.getElementById(id);
 const events = [];
 let sequence = 0;
-other.focus();
+field("other").focus();
+field("rejected").addEventListener("input", event => { event.target.value = "retained"; });
+field("protected").addEventListener("input", event => { event.target.value = "synthetic"; });
 for (const type of ["input", "change", "keydown", "pointerdown"]) {
   document.addEventListener(type, event => events.push([type, event.target.id]), true);
 }
 setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
-  sequence: ++sequence, active: document.activeElement.id, target: target.value, other: other.value, fixed: fixed.value, events
+  sequence: ++sequence, active: document.activeElement.id, target: field("target").value, other: field("other").value,
+  fixed: field("fixed").value, rejected: field("rejected").value, protectedRetained: field("protected").value === "synthetic",
+  clear: field("clear").value, events
 }) }).catch(() => {}), 70);
 </script>`;
 			let state;
@@ -375,10 +383,11 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 				if (!await focusCover({ child, win })) return skip(name, "owned WebView2 window did not take the foreground");
 				if (!await wait(() => state?.active === "other", 5000))
 					return skip(name, `the WebView2 page did not focus the decoy field (active: ${state?.active ?? "page unavailable"})`);
-				const target = await find(win.id, "Target value", call, "textfield");
-				const fixed = await find(win.id, "Read-only value", call, "textfield");
-				if (!target.node?.ref || !fixed.node?.ref)
-					return discoveryFailure(name, combine(target.reply, fixed.reply), "server did not discover both WebView2 fields");
+				const fields = await Promise.all(["Target", "Read-only", "Rejected", "Protected", "Clear"]
+					.map(label => find(win.id, `${label} value`, call, "textfield")));
+				if (fields.some(field => !field.node?.ref))
+					return discoveryFailure(name, combine(...fields.map(field => field.reply)), "server did not discover all WebView2 fields");
+				const [target, fixed, rejected, protectedField, clear] = fields.map(field => field.node.ref);
 				const observed = (await find(win.id, "Target value", ob.call, "textfield")).node;
 				const attrs = observed && parse(await ob.call("ax_element", { ref: observed.ref, attributes: true }));
 				if (!attrs?.attributes?.some(([key, value]) => key === "FrameworkId" && value === "STRING(Chrome)"))
@@ -388,16 +397,26 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 					|| state?.active !== "other" || state.target !== "before" || state.other !== "keep" || state.events.length)
 					return skip(name, "the scratch WebView2 field, decoy, or foreground changed during setup");
 				const value = `write-${i}`;
-				const reply = await call("element_set_value", { ref: target.node.ref, value });
+				const write = (ref, value) => call("element_set_value", { ref, value });
+				const reply = await write(target, value);
 				await wait(() => state?.target === value, 2500);
-				const readonly = reply.isError ? undefined : await call("element_set_value", { ref: fixed.node.ref, value });
+				const readOnly = await write(fixed, value);
+				const rejectedReply = await write(rejected, value);
+				const protectedReply = await write(protectedField, value);
+				const clearReply = await write(clear, "");
 				await sleep(180);
 				const effect = state?.target === value && state.other === "keep" && state.fixed === "retained";
-				const honest = /^value set on /.test(reply.text) && readonly?.isError &&
-					/^AxUnsupported: the Chromium field is read-only\./.test(readonly.text) &&
-					JSON.stringify(state.events) === JSON.stringify([["input", "target"], ["change", "target"]]);
-				detail(name, { state, reply: reply.text, readOnlyReply: readonly?.text });
-				check(name, { call: reply, effect, honest: !!honest, note: JSON.stringify({ state, readOnlyReply: readonly?.text }) });
+				const eventsFor = id => state.events.filter(([, target]) => target === id).map(([event]) => event).join(",");
+				const honest = /^value set on /.test(reply.text) && eventsFor("target") === "input,change" &&
+					readOnly.isError && /field is read-only/.test(readOnly.text) && !eventsFor("fixed") &&
+					rejectedReply.isError && /reverted/.test(rejectedReply.text) && state.rejected === "retained" &&
+					protectedReply.isError && /field is protected/.test(protectedReply.text) && state.protectedRetained &&
+					!clearReply.isError && /^value set on /.test(clearReply.text) && state.clear === "" && eventsFor("clear") === "input,change" &&
+					!state.events.some(([event]) => ["keydown", "pointerdown"].includes(event));
+				const detailResult = { state, reply: reply.text, readOnlyReply: readOnly.text,
+					rejectedReply: rejectedReply.text, protectedReply: protectedReply.text, clearReply: clearReply.text };
+				detail(name, detailResult);
+				check(name, { call: reply, effect, honest: !!honest, note: JSON.stringify(detailResult) });
 			} finally {
 				stop(child);
 				await new Promise(resolve => http.close(resolve));

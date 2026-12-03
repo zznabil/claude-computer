@@ -12,6 +12,7 @@ import { cropScale, decodePng, encodePng, isUniform, pngDimensions } from "./bla
 import { captureCaps, estimateImageTokens, imageCostLine } from "./image-cost.mjs";
 import { screenshotDelta } from "./delta.mjs";
 import { layoutAxFrames, renderAxFrame } from "./ax-frames.mjs";
+import { win32ValueMatches } from "./win32-value.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
@@ -86,7 +87,7 @@ function holdSeconds(d) {
 async function getSession(ctx) {
 	ctx.used.add("main");
 	const s = await openSession("main", ctx.budget);
-	// The Escape count is shared by every session of this process, so it survives a recycle.
+	// A replacement worker can start a new counter. Keep unreported stops on the current worker.
 	escapeSeen = Math.min(escapeSeen ?? s.escapeStops, s.escapeStops);
 	return s;
 }
@@ -274,10 +275,10 @@ function valueText(value) {
 }
 
 /** The user's physical Escape stops takeover input; refuse the next input call once so the agent stops and reports. */
-function checkEscape(s, writeStarted = false) {
+function checkEscape(s, writeStarted = false, acknowledge = true) {
 	const stops = s.escapeStops;
 	if (stops > escapeSeen) {
-		escapeSeen = stops;
+		if (acknowledge) escapeSeen = stops;
 		throw new Error(
 			"UserStopped: the user pressed Escape to stop computer input. " +
 			(writeStarted ? "The value write may have applied. " : "Nothing was sent. ") +
@@ -831,55 +832,113 @@ async function requireGeckoForeground({ owner, probe }, action) {
 	throw new Error(`${BG}Gecko's accessibility ${action} can bring its window to the foreground. The plugin's takeover setting is "refuse".${foreground} Ask the user to bring ${describeWindow(owner)} to the foreground before retrying.`);
 }
 
-const unconfirmedBrowserValue = (engine, note = "") => text(`ValueUnconfirmed: ${engine} did not confirm the accessibility write.${note} Inspect the intended field before retrying.`);
+const unconfirmedBrowserValue = (cause, note = "") =>
+	new Error(`ValueUnconfirmed: ${cause}${note} Inspect the intended field before retrying.`);
 const INPUT_STOP = /^(?:UserStopped|Cancelled):/;
 const BROWSER_NON_VALUE_ROLES = new Set(["button", "checkbox", "group", "link", "list", "listitem", "radio"]);
 
-function checkBrowserWriteStop(ctx, s) {
-	checkEscape(s, true);
+const valueWriteCancelled = (started, note = "") => new Error(started
+	? `Cancelled: element_set_value was cancelled after the write started. It may have applied.${note}`
+	: `Cancelled: element_set_value was cancelled before writing. Nothing was sent.${note}`);
+
+function checkValueWriteStop(ctx, s) {
+	// The request handler acknowledges Escape only when it can report it to the caller.
+	checkEscape(s, !!ctx.valueWriteStarted, false);
 	if (ctx.cancelled)
-		throw new Error("Cancelled: element_set_value was cancelled after the write started. It may have applied.");
+		throw valueWriteCancelled(!!ctx.valueWriteStarted);
+}
+
+async function confirmBrowserValue(ctx, s, ref, attributes, value) {
+	const id = runtimeId(attributes);
+	if (!id || ctx.over || performance.now() >= ctx.deadline) return false;
+	try {
+		const windows = await snapshotWindows(await getProbe(ctx));
+		const owner = await owningAxWindow(s, { ref }, attributes, windows, { verifyPid: true });
+		checkValueWriteStop(ctx, s);
+		return !!owner && await win32ValueMatches(owner.window, id, value, Math.floor(ctx.deadline - performance.now()));
+	} catch (error) {
+		const message = error?.message ?? "";
+		if (INPUT_STOP.test(message) || WORKER_STUCK.test(message)) throw error;
+		return false;
+	}
 }
 
 async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 	const gecko = engine === "Gecko";
 	const node = await enabledBrowserNode(s, ref, attributes, gecko ? GECKO_DISABLED : CHROMIUM_VALUE_DISABLED);
+	checkValueWriteStop(ctx, s);
+	const protectedField = axAttribute(attributes, "IsPassword") === "BOOL(true)";
 	const unsupported = `AxUnsupported: this ${engine} control does not expose a writable value. Ask the user to make the change in an editable control.`;
 	if (BROWSER_NON_VALUE_ROLES.has(node.role) || PASSIVE_HIT_ROLES.has(node.role))
 		throw new Error(unsupported);
-	if (node.value === value) return [text(`${ref} already has the requested value. No write was needed.`)];
 
 	if (gecko) await requireGeckoForeground(await browserWindow(ctx, s, ref, attributes), "value write");
-	checkInputReady(ctx, s);
-	ctx.browserWrite = { engine, session: s };
+	checkValueWriteStop(ctx, s);
+	if (ctx.over || performance.now() >= ctx.deadline)
+		throw valueWriteCancelled(false);
+	ctx.valueWriteStarted = true;
+	ctx.browserWriteEngine = engine;
 	try {
 		await s.axSetValue(ref, value);
 	} catch (error) {
 		const message = error?.message ?? String(error);
 		if (INPUT_STOP.test(message)) throw error;
-		checkBrowserWriteStop(ctx, s);
-		if (AX_FOREGROUND_REFUSED.test(message)) throw error;
-		if (/^AxFailed: UI Automation failed: Cannot call SetValue on read[- ]only value/i.test(message))
+		checkValueWriteStop(ctx, s);
+		if (AX_FOREGROUND_REFUSED.test(message) || WORKER_STUCK.test(message)) throw error;
+		if (/^AxFailed: UI Automation failed: Cannot call SetValue on read[- ]only value/i.test(message)) {
+			if (!protectedField && node.value === value) {
+				const matches = await confirmBrowserValue(ctx, s, ref, attributes, value);
+				checkValueWriteStop(ctx, s);
+				if (matches) return [text(`${ref} already has the requested value. No write was needed.`)];
+			}
 			throw new Error(`AxUnsupported: the ${engine} field is read-only. Ask the user to make the change in an editable control.`);
+		}
 		if (/^(?:AxUnsupported:|AxFailed: field has no writable value pattern\b)/i.test(message))
 			throw new Error(unsupported);
-		if (WORKER_STUCK.test(message)) return [unconfirmedBrowserValue(engine, recycle(ctx))];
-		// Read a possible committed write again. Never replay it as a click or as keystrokes.
-		for (const delay of [0, 40, 100, 200]) {
-			if (ctx.over || performance.now() + delay >= ctx.deadline) break;
-			if (delay) await sleep(delay);
-			checkBrowserWriteStop(ctx, s);
-			if (ctx.over || performance.now() >= ctx.deadline) break;
-			const current = await s.axNode(ref).catch(readError => {
-				if (INPUT_STOP.test(readError?.message ?? "")) throw readError;
-			});
-			checkBrowserWriteStop(ctx, s);
-			if (current?.value === value) return [text(`value set on ${ref}; verified with accessibility`)];
-		}
-		return [unconfirmedBrowserValue(engine)];
 	}
-	checkBrowserWriteStop(ctx, s);
-	return [text(`value set on ${ref}; verify with ax_element`)];
+	checkValueWriteStop(ctx, s);
+	if (protectedField)
+		throw unconfirmedBrowserValue(`the ${engine} field is protected and its value cannot be verified through accessibility.`);
+
+	// UI Automation can accept a setter even if a page rejects or immediately reverts it.
+	const confirmed = [text(`value set on ${ref}; verified with accessibility`)];
+	let latest;
+	let sawRequested = false;
+	let matched = false;
+	let reverted = false;
+	for (const delay of [0, 30, 70, 150]) {
+		if (ctx.over || performance.now() + delay >= ctx.deadline) break;
+		if (delay) await sleep(delay);
+		checkValueWriteStop(ctx, s);
+		if (ctx.over || performance.now() >= ctx.deadline) break;
+		const current = await s.axNode(ref).catch(error => {
+			const message = error?.message ?? "";
+			if (INPUT_STOP.test(message) || WORKER_STUCK.test(message)) throw error;
+		});
+		checkValueWriteStop(ctx, s);
+		if (current?.value === value) {
+			if (matched) return confirmed;
+			sawRequested = true;
+		} else if (sawRequested && current?.value !== undefined) {
+			reverted = true;
+		}
+		matched = current?.value === value;
+		latest = current;
+	}
+	if (value === "" && latest && latest.value === undefined) {
+		const cleared = await confirmBrowserValue(ctx, s, ref, attributes, value);
+		checkValueWriteStop(ctx, s);
+		if (cleared) return confirmed;
+	}
+
+	if (reverted) throw unconfirmedBrowserValue(`the ${engine} field reverted from the requested value during readback.`);
+	if (latest?.value !== undefined && latest.value !== value) {
+		const cause = latest.value === node.value
+			? `the ${engine} field retained its previous value after the write attempt. The page may have reverted the write.`
+			: `the ${engine} field contains a different value after the write attempt.`;
+		throw unconfirmedBrowserValue(cause);
+	}
+	throw unconfirmedBrowserValue(`the requested value could not be verified on the ${engine} field.`);
 }
 
 async function typeInGecko(ctx, s, ref, value, attributes, opts) {
@@ -1703,20 +1762,27 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			checkEscape(s);
+			ctx.valueWriteSession = s;
+			checkValueWriteStop(ctx, s);
 			const value = valueText(a.value);
 			const attributes = await windowsAxAttributes(s, a.ref);
+			checkValueWriteStop(ctx, s);
 			if (isGecko(attributes)) return setBrowserValue(ctx, s, a.ref, value, attributes, "Gecko");
 			if (axAttribute(attributes, "FrameworkId") === "STRING(Chrome)")
 				return setBrowserValue(ctx, s, a.ref, value, attributes, "Chromium");
 			// Native chooses a popup's option by opening its menu.
 			const role = await roleFor(s, a.ref);
+			checkValueWriteStop(ctx, s);
 			if (role === "AXPopUpButton") refuseControlMenu(s, "element_set_value", role);
+			if (ctx.over || performance.now() >= ctx.deadline) throw valueWriteCancelled(false);
+			ctx.valueWriteStarted = true;
 			try {
 				await s.axSetValue(a.ref, value);
 				return [text(`value set on ${a.ref}; verify with ax_element`)];
 			} catch (error) {
 				const why = error?.message ?? String(error);
+				if (INPUT_STOP.test(why)) throw error;
+				checkValueWriteStop(ctx, s);
 				if (!SET_VALUE_RETRY.test(why)) throw error;
 				const all = quartz(s) ? ["cmd", "a"] : ["ctrl", "a"];
 				// Click the field, then send keystrokes to its window: AX insertion is the write that did not stick.
@@ -2031,7 +2097,8 @@ async function execute(entry, name, rawArgs, call) {
 	call.active = true;
 	const stop = new Promise((_, reject) => {
 		timer = setTimeout(async () => {
-			const note = recycle(ctx);
+			const checkWriteStop = !!ctx.valueWriteSession;
+			const note = checkWriteStop ? "" : recycle(ctx);
 			const others =
 				peekSession("probe") && AX_BOUND.has(name) && args.target !== undefined && !isScreen(args.target)
 					? await siblingWindows(ctx, args.target).catch(() => [])
@@ -2049,12 +2116,25 @@ async function execute(entry, name, rawArgs, call) {
 				recycled: ctx.used.has("main"),
 				...(others.length ? { siblingWindows: others } : {}),
 			};
+			if (checkWriteStop) {
+				ctx.over = true;
+				err.recycleAfterStopCheck = true;
+			}
 			reject(err);
 		}, budget + Math.min(1000, Math.ceil(base / 10)));
 		call.abort = (why, graceMs = 0) => {
 			call.cancelled = true;
 			for (const kind of ctx.used) peekSession(kind)?.cancel();
-			const give = () => reject(new Error(`Cancelled: ${name}: ${why}. ${after}${recycle(ctx)}`));
+			const give = () => {
+				const checkWriteStop = !!ctx.valueWriteSession;
+				const note = checkWriteStop ? "" : recycle(ctx);
+				const error = new Error(`Cancelled: ${name}: ${why}. ${after}${note}`);
+				if (checkWriteStop) {
+					ctx.over = true;
+					error.recycleAfterStopCheck = true;
+				}
+				reject(error);
+			};
 			if (graceMs) graceTimer ??= setTimeout(give, graceMs);
 			else give();
 		};
@@ -2062,14 +2142,45 @@ async function execute(entry, name, rawArgs, call) {
 	try {
 		const running = entry.run(args, ctx);
 		running.catch(() => {});
-		return { content: await Promise.race([running, stop]) };
+		const content = await Promise.race([running, stop]);
+		if (ctx.valueWriteSession) {
+			clearTimeout(timer);
+			if ("refreshEscapeStops" in ctx.valueWriteSession) await ctx.valueWriteSession.refreshEscapeStops();
+			checkValueWriteStop(ctx, ctx.valueWriteSession);
+		}
+		return { content };
 	} catch (error) {
 		const message = error?.message ?? String(error);
-		if (INPUT_STOP.test(message)) throw error;
-		if (ctx.browserWrite && error?.structured?.code === "Timeout") {
-			checkBrowserWriteStop(ctx, ctx.browserWrite.session);
-			return { content: [unconfirmedBrowserValue(ctx.browserWrite.engine, message.includes(RECYCLED) ? ` ${RECYCLED}` : "")] };
+		const writer = ctx.valueWriteSession;
+		if (writer) {
+			clearTimeout(timer);
+			const recycleWrite = error?.recycleAfterStopCheck ||
+				(ctx.browserWriteEngine && !INPUT_STOP.test(message) && WORKER_STUCK.test(message));
+			let note = "";
+			if (recycleWrite) {
+				ctx.over = true;
+				writer.cancel();
+			}
+			if ("refreshEscapeStops" in writer) await writer.refreshEscapeStops();
+			if (recycleWrite) note = recycle(ctx);
+			if (/^UserStopped:/.test(message)) {
+				if (writer.escapeStops > escapeSeen) escapeSeen = writer.escapeStops;
+				throw error;
+			}
+			checkEscape(writer, !!ctx.valueWriteStarted);
+			if (INPUT_STOP.test(message)) {
+				if (note) error.message += note;
+				throw error;
+			}
+			if (ctx.cancelled) throw valueWriteCancelled(!!ctx.valueWriteStarted, note);
+			if (ctx.browserWriteEngine && recycleWrite)
+				throw unconfirmedBrowserValue(`the ${ctx.browserWriteEngine} accessibility write did not finish before the worker deadline.`, note);
+			if (recycleWrite) {
+				if (note) error.message += note;
+				throw error;
+			}
 		}
+		if (INPUT_STOP.test(message)) throw error;
 		const guarded = await axForegroundRefusal(ctx, message);
 		if (guarded) throw guarded;
 		if (WORKER_STUCK.test(message) && !message.includes(RECYCLED) && !/^Timeout: \w+ did not finish/.test(message))

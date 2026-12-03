@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadNative } from "./native.mjs";
 
-/** Sessions with one key share the physical-Escape count, so recycling never loses a stop. */
+/** Sessions in one process with this key share their physical-Escape count. */
 const ESCAPE_KEY = `paotui-${process.pid}`;
 const WORKER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "session-worker.mjs");
 
@@ -93,6 +93,15 @@ export function createWorkerSession() {
 		ready,
 		get escapeStops() {
 			return state.escapeStops;
+		},
+		async refreshEscapeStops() {
+			if (state.exited || !child.connected) return;
+			let timer;
+			try {
+				await Promise.race([call("readEscapeStops"), new Promise(resolve => {
+					timer = setTimeout(resolve, 150);
+				})]);
+			} catch {} finally { clearTimeout(timer); }
 		},
 		get capabilities() {
 			return state.capabilities;
