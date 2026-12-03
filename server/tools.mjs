@@ -866,6 +866,7 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 		if (WORKER_STUCK.test(message)) return [unconfirmedBrowserValue(engine, recycle(ctx))];
 		// Read a possible committed write again. Never replay it as a click or as keystrokes.
 		for (const delay of [0, 40, 100, 200]) {
+			if (ctx.over || performance.now() + delay >= ctx.deadline) break;
 			if (delay) await sleep(delay);
 			checkBrowserWriteStop(ctx, s);
 			if (ctx.over || performance.now() >= ctx.deadline) break;
