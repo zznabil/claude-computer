@@ -1063,14 +1063,19 @@ test("#50 a WPF coordinate click names the cover at the mapped point", async () 
 	assert.deepEqual(called("click"), [["click", "1", 50, 25, { takeover: false }], ["click", "1", 50, 25, { takeover: false }]]);
 });
 
-test("#50 an unlisted WPF popup is named for element and coordinate clicks until dismissed", async () => {
-	const target = { ...win1, title: "WPF window", app: "Scratch", focused: true };
+test("#50 dismissing an unlisted WPF popup only clears the click once the target has focus", async () => {
+	const target = { ...win1, title: "WPF window", app: "Scratch" };
 	const button = { ref: "e1", x: 190, y: 90, width: 20, height: 20, enabled: true, actions: ["press", "invoke"] };
 	const popup = { ref: "e3", role: "window" };
 	const holder = { id: "9", title: "Other foreground", focused: true };
-	let popupOpen = true;
+	let popupOpen;
+	let targetFocused;
+	let otherForeground = false;
 	let presses = 0;
-	impl.listWindows = async () => [target];
+	impl.listWindows = async () => [
+		...(otherForeground ? [holder] : []),
+		{ ...target, focused: targetFocused },
+	];
 	impl.capture = async () => halfFrame;
 	impl.axNode = async () => button;
 	impl.axElementAt = async () => popupOpen ? { ref: "e2", role: "statictext", title: "Persistent notice" } : button;
@@ -1080,24 +1085,40 @@ test("#50 an unlisted WPF popup is named for element and coordinate clicks until
 	impl.axParent = async ref => ref === "e2" ? popup : { ref: "e1", role: "window" };
 	impl.axClick = impl.click = async () => {
 		if (popupOpen) throw new Error(wpfClickRefusal);
+		if (targetFocused !== true)
+			throw new Error("BackgroundUnavailable: window 1 (HwndWrapper[Scratch (Preview).exe;;fixture]) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
 		presses++;
 	};
 	const block = wpfBackgroundOnlyRefusal + 'Unlisted window id 3 "Persistent notice" (class "PopupHost") covers the click point. ';
-	const element = { ref: "e1", takeover: false };
-	const coordinate = { target: "1", x: 100, y: 50, frame: "window", takeover: false };
-	const recovery = "Ask the user to dismiss the popup (for example, press Escape or click outside it).";
-	await assert.rejects(start("element_click", element), { message: block + recovery });
-	await assert.rejects(start("click", coordinate), { message: block + recovery });
-	impl.listWindows = async () => [holder, { ...target, focused: false }];
-	await assert.rejects(start("element_click", element), { message: block +
-		'Ask the user to bring id 1 "WPF window" (Scratch, pid 10) to the foreground (and dismiss the popup if it stays on top, for example by pressing Escape or clicking outside it).',
-	});
-	assert.equal(presses, 0);
-	impl.listWindows = async () => [target];
-	popupOpen = false;
-	assert.match(await run("element_click", element), /^element_click: sent/);
-	assert.match(await run("click", coordinate), /^click: sent/);
-	assert.equal(presses, 2);
+	const dismiss = "Ask the user to dismiss the popup (for example, press Escape or click outside it).";
+	const dismissAndFocus = 'Ask the user to dismiss the popup and then bring id 1 "WPF window" (Scratch, pid 10) to the foreground by clicking its title bar.';
+	for (const [tool, args] of [
+		["element_click", { ref: "e1", takeover: false }],
+		["click", { target: "1", x: 100, y: 50, frame: "window", takeover: false }],
+	]) {
+		const before = presses;
+		targetFocused = true;
+		popupOpen = true;
+		await assert.rejects(start(tool, args), { message: block + dismiss });
+		popupOpen = false;
+		assert.match(await run(tool, args), new RegExp(`^${tool}: sent`));
+
+		popupOpen = true;
+		targetFocused = false;
+		await assert.rejects(start(tool, args), { message: block + dismissAndFocus });
+		targetFocused = undefined;
+		await assert.rejects(start(tool, args), { message: block + dismissAndFocus });
+		otherForeground = true;
+		await assert.rejects(start(tool, args), { message: block + dismissAndFocus });
+		otherForeground = false;
+
+		popupOpen = false;
+		await assert.rejects(start(tool, args), /must be in the foreground for this UI Automation action\. No action was sent\./);
+		assert.equal(presses, before + 1);
+		targetFocused = true;
+		assert.match(await run(tool, args), new RegExp(`^${tool}: sent`));
+		assert.equal(presses, before + 2);
+	}
 });
 
 test("#50 a WPF coordinate click on a disabled button gives the disabled recovery", async () => {

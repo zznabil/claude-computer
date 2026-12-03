@@ -352,14 +352,16 @@ function wpfCoverRecovery(hitWindow, target, windows) {
 		hitWindow.className && `(class ${JSON.stringify(hitWindow.className)})`,
 	].filter(Boolean).join(" ");
 	const blocker = ` ${description} covers the click point.`;
-	const foreground = windows.find(w => w.focused);
-	if (target.focused || (!cover && !foreground)) {
+	if (target.focused === true) {
 		return cover ? `${blocker} Ask the user to move or close that window.`
 			: `${blocker} Ask the user to dismiss the popup (for example, press Escape or click outside it).`;
 	}
+	if (!cover)
+		return `${blocker} Ask the user to dismiss the popup and then bring ${describeWindow(target)} to the foreground by clicking its title bar.`;
 	// A listed cover above the current foreground may stay above the target after activation.
-	const ifStillOnTop = !cover ? " (and dismiss the popup if it stays on top, for example by pressing Escape or clicking outside it)"
-		: foreground && windows.indexOf(cover) < windows.indexOf(foreground) ? " (and move or close the covering window if it stays on top)" : "";
+	const foreground = windows.find(w => w.focused);
+	const ifStillOnTop = foreground && windows.indexOf(cover) < windows.indexOf(foreground)
+		? " (and move or close the covering window if it stays on top)" : "";
 	return `${blocker} Ask the user to bring ${describeWindow(target)} to the foreground${ifStillOnTop}.`;
 }
 
