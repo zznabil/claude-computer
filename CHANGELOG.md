@@ -4,6 +4,20 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-03
+
+### Fixed
+
+- On Windows, a foreground-only accessibility action or a refused activation now names the foreground holder when available and gives one recovery step. Background-only Chromium input asks the user to act manually. Default coordinate clicks can still take over when a visible native control requires the foreground. [Issue #39](https://github.com/zznabil/paotui/issues/39), [PR #45](https://github.com/zznabil/paotui/pull/45)
+
+### Added
+
+- The Windows scorecard checks a button press in a scratch Chromium app behind an owned foreground window. It uses two accessibility reads to confirm the button count and checks the refusal for one recovery step.
+
+### Known issue
+
+- An open WebView2 issue can cause `element_click` to report `sent` while the HTML button remains unchanged. [Issue #46](https://github.com/zznabil/paotui/issues/46)
+
 ## [0.9.1] - 2026-12-03
 
 ### Fixed
