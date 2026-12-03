@@ -281,10 +281,10 @@ def focus_owned(guard, hwnd, pid):
         pump(guard, 0.22)
     assert fg() == hwnd, "Windows did not focus the owned fixture window"
 
-def prepare(guard, focus=None, *, full=False, vals=None):
+def prepare(guard, focus=None, *, full=False, exposed=False, vals=None):
     global pending
     trial = pending["trial"] + 1
-    pending = {"trial":trial, "focus":focus, "full":full, "vals":vals or {}}
+    pending = {"trial":trial, "focus":focus, "full":full, "exposed":exposed, "vals":vals or {}}
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         pump(guard, 0.08)
@@ -362,10 +362,15 @@ def run_fixture(job, scratch, browser):
         attrs = dict(read(refuse, "ax_element", ref=ref, attributes=True)["attributes"])
         assert attrs["FrameworkId"] == "STRING(Gecko)", attrs
 
-        def trial(client, method, name, *, role=None, focus=None, full=False, vals=None, front=hwnd, **args):
+        def trial(client, method, name, *, role=None, focus=None, full=False, exposed=False,
+                vals=None, front=hwnd, mis_scope=False, **args):
             focus_owned(guard, front, pid if front == hwnd else os.getpid())
-            prepare(guard, focus, full=full, vals=vals)
+            prepare(guard, focus, full=full, exposed=exposed, vals=vals)
             ref = find(client, name, role)
+            if mis_scope:
+                parent = read(client, "ax_element", ref=ref, parent=True)["parent"]["ref"]
+                hits = read(client, "ax_find", target=str(guard_hwnd), within=parent, title=name, exact=True)
+                assert any(item["ref"] == ref for item in hits), "The mismatched subtree lookup must return the same ref"
             assert ref and fg() == front and pid_for(hwnd) == pid
             if focus and front == hwnd:
                 assert latest["active"] == focus, "Unexpected starting focus in the page"
@@ -376,7 +381,7 @@ def run_fixture(job, scratch, browser):
                 "pointer": [e["id"] for e in events if e["type"] == "pointerdown"],
                 "clicks":[e["id"] for e in events if e["type"] == "click"],
                 "inputs":[e["id"] for e in events if e["type"] == "input"],
-                "foreground":fg()}
+                "hash":latest["hash"], "checked":latest["checked"], "foreground":fg()}
             print(method, name, json.dumps(output), flush=True)
             return output
 
@@ -384,6 +389,12 @@ def run_fixture(job, scratch, browser):
         assert not plain["error"] and plain["clicks"] == ["plain"] and plain["foreground"] == guard_hwnd
         covered = trial(refuse, "element_click", "Dogfood Covered", front=guard_hwnd, takeover=False, full=True)
         assert covered["error"] and "no checked pointer point" in covered["reply"] and not covered["pointer"]
+        denied = trial(refuse, "element_click", "Dogfood Covered", front=guard_hwnd, takeover=True, full=True)
+        assert denied["error"] and "Expose the intended element and retry element_click with takeover: false." in denied["reply"]
+        assert not denied["pointer"] and denied["foreground"] == guard_hwnd
+        recovered = trial(refuse, "element_click", "Dogfood Covered", front=guard_hwnd, takeover=False, exposed=True)
+        assert not recovered["error"] and recovered["clicks"] == ["covered"] and recovered["foreground"] == guard_hwnd
+
         row = trial(refuse, "element_click", "Dogfood Row", front=guard_hwnd, takeover=False)
         assert "child" not in row["pointer"] + row["clicks"]
         assert not row["error"] or "no checked pointer point" in row["reply"]
@@ -392,10 +403,21 @@ def run_fixture(job, scratch, browser):
         disabled_press = trial(refuse, "element_press", "Dogfood Disabled", front=guard_hwnd)
         assert disabled_press["error"] and not disabled_press["clicks"] and disabled_press["foreground"] == guard_hwnd
 
-        press = trial(refuse, "element_press", "Dogfood Press", front=guard_hwnd)
+        caption = trial(refuse, "element_click", "Dogfood Caption", role="group", front=guard_hwnd, takeover=False)
+        assert caption["error"] and not caption["checked"] and not caption["pointer"]
+        checkbox = trial(refuse, "element_click", "Dogfood Checkbox", role="checkbox", front=guard_hwnd, takeover=False)
+        assert not checkbox["error"] and checkbox["checked"] and checkbox["clicks"] == ["check"]
+        picture = trial(refuse, "element_click", "Dogfood Thumbnail", role="image", front=guard_hwnd, takeover=False)
+        assert picture["error"] and "use element_press on" in picture["reply"] and not picture["hash"] and not picture["pointer"]
+        opened = trial(refuse, "element_press", "Dogfood Linked Image", role="link")
+        assert not opened["error"] and opened["hash"] == "#image-destination" and opened["clicks"] == ["imageLink"]
+        linked = trial(refuse, "element_click", "Dogfood Linked Image", role="link", front=guard_hwnd, takeover=False)
+        assert not linked["error"] and linked["hash"] == "#image-destination" and linked["foreground"] == guard_hwnd
+
+        press = trial(refuse, "element_press", "Dogfood Press", front=guard_hwnd, mis_scope=True)
         assert press["error"] and "foreground" in press["reply"] and press["foreground"] == guard_hwnd and not press["clicks"]
         write = trial(refuse, "element_set_value", "Dogfood Value", role="textfield",
-            front=guard_hwnd, vals={"value":"before"}, value="new")
+            front=guard_hwnd, vals={"value":"before"}, value="new", mis_scope=True)
         assert write["error"] and write["foreground"] == guard_hwnd and write["values"]["value"] == "before"
         assert not write["inputs"] and not write["pointer"]
 
@@ -406,6 +428,15 @@ def run_fixture(job, scratch, browser):
         assert not written["error"] and written["reply"].startswith("value set on ") and written["values"]["value"] == "new"
         assert written["inputs"] == ["value"] and not written["pointer"]
 
+        readonly = trial(refuse, "element_set_value", "Dogfood Readonly", role="textfield", value="new")
+        assert readonly["error"] and "read-only" in readonly["reply"] and not readonly["inputs"]
+        assert readonly["values"]["readonly"] == "retained"
+        unchanged = trial(refuse, "element_set_value", "Dogfood Readonly", role="textfield", value="retained")
+        assert not unchanged["error"] and "No write was needed" in unchanged["reply"] and not unchanged["inputs"]
+        unsupported = trial(refuse, "element_set_value", "Dogfood Button", role="button", value="new")
+        assert unsupported["error"] and "does not expose a writable value" in unsupported["reply"]
+        assert not unsupported["inputs"] and not unsupported["clicks"]
+
         takeover = MCP("fallback", job, scratch)
         clients.append(takeover)
         for name in ("Dogfood Covered", "Dogfood List"):
@@ -414,9 +445,18 @@ def run_fixture(job, scratch, browser):
         disabled = trial(takeover, "element_click", "Dogfood Disabled", takeover=True)
         assert disabled["error"] and not disabled["pointer"]
 
+        linked = trial(takeover, "element_click", "Dogfood Linked Image", role="link", takeover=True)
+        assert not linked["error"] and linked["hash"] == "#image-destination"
+
+        background_group = trial(refuse, "element_type", "Dogfood Typing Container", front=guard_hwnd,
+            vals={"decoy":"keep"}, text="wrong", takeover=False)
+        assert background_group["error"] and "perform the action manually" in background_group["reply"]
+        assert "retry" not in background_group["reply"] and not background_group["inputs"]
+
         group = trial(takeover, "element_type", "Dogfood Typing Container", focus="decoy",
             vals={"decoy":"keep"}, text="wrong", takeover=True)
-        assert group["error"] and group["values"]["decoy"] == "keep" and not group["inputs"]
+        assert group["error"] and "retry element_type on that ref" in group["reply"]
+        assert group["values"]["decoy"] == "keep" and not group["inputs"]
         background_type = trial(refuse, "element_type", "Dogfood Type", role="textfield", focus="decoy",
             front=guard_hwnd, vals={"decoy":"keep"}, text="wrong", takeover=False)
         assert background_type["error"] and "Ask the user to perform the action manually" in background_type["reply"]

@@ -18,6 +18,9 @@
   #covered { inset: 0; width: 100%; background: #86c3fb; text-align: left; }
   #overlay { top: 4px; bottom: 4px; left: 54px; right: 18px; background: #ec8a87; }
   #stack.full #overlay { inset: 0; }
+  #stack.exposed #overlay { display: none; }
+  #check { width: auto; }
+  #imageLink { padding: 0; }
   #status { font-family: monospace; height: 19px; }
 </style>
 <main id="jump-destination">
@@ -40,10 +43,20 @@
     <button id="covered">Dogfood Covered</button>
     <button id="overlay">Dogfood Overlay</button>
   </div>
+  <section aria-label="Activation targets">
+    <label id="caption" for="check">Dogfood Caption</label>
+    <input id="check" type="checkbox" aria-label="Dogfood Checkbox">
+    <a id="imageLink" aria-label="Dogfood Linked Image" href="#image-destination">
+      <img id="thumb" width="78" height="32" alt="Dogfood Thumbnail"
+        src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='78' height='32'%3E%3Crect width='78' height='32' fill='teal'/%3E%3C/svg%3E">
+    </a>
+    <label>Dogfood Readonly <input id="readonly" value="retained" readonly></label>
+  </section>
+  <div id="image-destination"></div>
   <p id="status">Ready</p>
 </main>
 <script>
-const ids = ["plain", "press", "jump", "disabled", "value", "typing", "decoy", "list", "row", "child", "covered", "overlay"];
+const ids = ["plain", "press", "jump", "disabled", "value", "typing", "decoy", "list", "row", "child", "covered", "overlay", "caption", "check", "imageLink", "thumb", "readonly"];
 const el = id => document.getElementById(id);
 const latest = [];
 let trial = -1;
@@ -59,8 +72,8 @@ function state() {
   }));
   return { trial, sequence: ++sequence, events: latest.slice(-40), title: document.title,
     active: document.activeElement.id || document.activeElement.tagName,
-    focused: document.hasFocus(), visibility: document.visibilityState, hash: location.hash,
-    vals: Object.fromEntries(["value", "typing", "decoy"].map(id => [id, el(id).value])),
+    focused: document.hasFocus(), visibility: document.visibilityState, hash: location.hash, checked: el("check").checked,
+    vals: Object.fromEntries(["value", "typing", "decoy", "readonly"].map(id => [id, el(id).value])),
     rects, screen: [screenX, screenY, devicePixelRatio], userAgent: navigator.userAgent };
 }
 async function report() {
@@ -92,6 +105,9 @@ async function poll() {
       for (const id of ["value", "typing", "decoy"]) el(id).value = c.vals?.[id] || "";
       history.replaceState(null, "", location.pathname);
       el("stack").classList.toggle("full", c.full === true);
+      el("stack").classList.toggle("exposed", c.exposed === true);
+      el("readonly").value = "retained";
+      el("check").checked = false;
       if (c.focus) el(c.focus).focus();
       else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       latest.length = 0;
