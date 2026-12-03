@@ -163,7 +163,7 @@ async function chromiumClickFixture(initialFront = "2") {
 	impl.axParent = async ref => ref === "e4" ? webButton : null;
 	impl.axElementAt = async (_scope, x) => {
 		assert.equal(front, "1", "hit-testing must follow activation");
-		return { ref: x === 150 ? "e4" : "e3", role: "button" };
+		return x === 150 ? { ref: "e4", role: "statictext", actions: ["scrollintoview"] } : { ref: "e3", role: "button" };
 	};
 	impl.click = async () => undefined;
 	impl.axClick = async () => undefined;
@@ -180,6 +180,46 @@ test("#46 Chromium takeover clicks a checked descendant away from the covered ce
 	assert.match(native, /^element_click: sent\nVerify the effect/);
 	assert.deepEqual(called("axClick"), [["axClick", "e2", {}]]);
 	assert.equal(called("axPerform").length, 0);
+});
+
+for (const enabled of [true, false]) {
+	test(`#46 Chromium clicks the row away from its ${enabled ? "enabled" : "disabled"} child button`, async () => {
+		await chromiumClickFixture("1");
+		const row = { ...webButton, role: "listitem" };
+		const child = { ref: "e3", role: "button", enabled, actions: enabled ? ["press", "invoke", "scrollintoview"] : [] };
+		const childText = { ref: "e5", role: "statictext", actions: [] };
+		let fullyCovered = false;
+		const counts = { row: 0, childPointerDown: 0 };
+		impl.axNode = async () => row;
+		impl.axParent = async ref => ref === childText.ref ? child : ref === child.ref ? row : null;
+		impl.axElementAt = async (_scope, x) => fullyCovered || x >= 174 ? (enabled ? child : childText) : row;
+		impl.click = async (_target, x) => {
+			if (fullyCovered || x * 2 + webWindow.x >= 174) counts.childPointerDown++;
+			else counts.row++;
+		};
+
+		assert.match(await run("element_click", { ref: row.ref }), /^element_click: sent\b/);
+		assert.deepEqual(counts, { row: 1, childPointerDown: 0 });
+		fullyCovered = true;
+		await assert.rejects(start("element_click", { ref: row.ref, takeover: true }), /no checked pointer point reaches the Chromium element; no input was sent/);
+		assert.deepEqual(counts, { row: 1, childPointerDown: 0 });
+	});
+}
+
+test("#46 a Chromium icon may belong to its parent but a separate Invoke or Toggle action blocks the point", async () => {
+	await chromiumClickFixture("1");
+	const group = { ref: "e3", role: "group", actions: ["scrollintoview"] };
+	const icon = { ref: "e4", role: "image", actions: ["scrollintoview"] };
+	impl.axElementAt = async () => icon;
+	impl.axParent = async ref => ref === icon.ref ? group : webButton;
+
+	assert.match(await run("element_click", { ref: "e1" }), /^element_click: sent\b/);
+	icon.actions.push("invoke");
+	await assert.rejects(start("element_click", { ref: "e1" }), /no input was sent/);
+	icon.actions.pop();
+	group.actions.push("toggle");
+	await assert.rejects(start("element_click", { ref: "e1" }), /no input was sent/);
+	assert.deepEqual(called("click"), [["click", "1", 40, 28, { takeover: true, returnFocus: true }]]);
 });
 
 test("#46 a non-intercepting Chromium sibling does not block points inside its bounds", async () => {

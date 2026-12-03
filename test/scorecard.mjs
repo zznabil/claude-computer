@@ -656,7 +656,8 @@ const V2_ORDER = Object.keys(V2_BUDGETS).map(name => [name,
 const ORDER = [...BASE_ORDER, ...V2_ORDER];
 const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6], press_keys_dialog: [2],
 	element_press_modal: [4], set_value_format_type: [5], set_value_dv_source: [5], click_window_frame: [11],
-	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23], chromium_background_press: [39], webview2_element_click: [46], webview2_overlap_click: [46] };
+	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23], chromium_background_press: [39],
+	webview2_element_click: [46], webview2_overlap_click: [46], webview2_descendant_click: [46] };
 const addDetail = (name, value) => (rec(name, V2_BUDGETS[name]).detail ??= []).push(value);
 const started = new Date().toISOString();
 const harnessHash = createHash("sha256");

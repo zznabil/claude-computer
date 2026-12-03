@@ -524,6 +524,7 @@ const DISABLED_CLICK = "InputFailed: the element is disabled; no input was sent.
 const UNCOVER_CLICK = "InputFailed: no checked pointer point reaches the Chromium element; no input was sent. Expose the element and retry element_click.";
 // Chromium's synchronous UIA result can still be the previous hit while its renderer checks the new point.
 const CHROMIUM_HIT_SETTLE_MS = 50;
+const CHROMIUM_PASSIVE_ROLES = new Set(["statictext", "image", "icon"]);
 const runtimeId = attributes => attributes.find(([name, value]) =>
 	name === "RuntimeId" && /^ARRAY\(-?\d+(?:, -?\d+)*\)$/.test(value))?.[1];
 
@@ -533,7 +534,7 @@ function checkClickReady(ctx, s) {
 	checkEscape(s);
 }
 
-/** Find an integer screen point that UI Automation resolves to this element or one of its descendants. */
+/** Find an integer screen point that UI Automation resolves to this element or its passive content. */
 async function chromiumClickPoint(ctx, s, ref, attributes, bounds) {
 	const scope = refTargets.get(ref);
 	// Refs are scoped by the addon. A ref returned outside a tree (e.g. ax_element_at) may use a different scope.
@@ -547,6 +548,10 @@ async function chromiumClickPoint(ctx, s, ref, attributes, bounds) {
 				if (hit.enabled === false) throw new Error(DISABLED_CLICK);
 				return true;
 			}
+			// A separate control owns the hit even when disabled or when its label was hit.
+			// A group may wrap passive content if it has no action of its own.
+			const passive = CHROMIUM_PASSIVE_ROLES.has(hit.role) || (seen.size > 0 && hit.role === "group");
+			if (!passive || !hit.actions?.every(action => action === "scrollintoview")) return false;
 			seen.add(hit.ref);
 			hit = await s.axParent(hit.ref);
 		}
