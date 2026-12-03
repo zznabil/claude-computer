@@ -281,10 +281,10 @@ def focus_owned(guard, hwnd, pid):
         pump(guard, 0.22)
     assert fg() == hwnd, "Windows did not focus the owned fixture window"
 
-def prepare(guard, focus=None, *, full=False, exposed=False, vals=None):
+def prepare(guard, focus=None, *, full=False, exposed=False, full_card=False, vals=None):
     global pending
     trial = pending["trial"] + 1
-    pending = {"trial":trial, "focus":focus, "full":full, "exposed":exposed, "vals":vals or {}}
+    pending = {"trial":trial, "focus":focus, "full":full, "exposed":exposed, "full_card":full_card, "vals":vals or {}}
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         pump(guard, 0.08)
@@ -362,11 +362,11 @@ def run_fixture(job, scratch, browser):
         attrs = dict(read(refuse, "ax_element", ref=ref, attributes=True)["attributes"])
         assert attrs["FrameworkId"] == "STRING(Gecko)", attrs
 
-        def trial(client, method, name, *, role=None, focus=None, full=False, exposed=False,
+        def trial(client, method, name, *, ref=None, role=None, focus=None, full=False, exposed=False, full_card=False,
                 vals=None, front=hwnd, mis_scope=False, **args):
             focus_owned(guard, front, pid if front == hwnd else os.getpid())
-            prepare(guard, focus, full=full, exposed=exposed, vals=vals)
-            ref = find(client, name, role)
+            prepare(guard, focus, full=full, exposed=exposed, full_card=full_card, vals=vals)
+            ref = ref or find(client, name, role)
             if mis_scope:
                 parent = read(client, "ax_element", ref=ref, parent=True)["parent"]["ref"]
                 hits = read(client, "ax_find", target=str(guard_hwnd), within=parent, title=name, exact=True)
@@ -377,7 +377,7 @@ def run_fixture(job, scratch, browser):
             result = client.call(method, ref=ref, **args)
             pump(guard, 0.55)
             events = latest["events"]
-            output = {"reply":result["text"], "error":result["error"], "values":latest["vals"],
+            output = {"ref":ref, "reply":result["text"], "error":result["error"], "values":latest["vals"],
                 "pointer": [e["id"] for e in events if e["type"] == "pointerdown"],
                 "clicks":[e["id"] for e in events if e["type"] == "click"],
                 "inputs":[e["id"] for e in events if e["type"] == "input"],
@@ -456,6 +456,21 @@ def run_fixture(job, scratch, browser):
 
         linked = trial(takeover, "element_click", "Dogfood Linked Image", role="link", takeover=True)
         assert not linked["error"] and linked["hash"] == "#image-destination"
+
+        for client, use_takeover, front in ((refuse, False, guard_hwnd), (takeover, True, hwnd)):
+            card = trial(client, "element_click", "Dogfood Gallery Card", role="group", front=front, takeover=use_takeover)
+            assert not card["error"] and card["pointer"] == card["clicks"] == ["card"] and card["foreground"] == front
+            assert (card["activations"]["card"], card["activations"]["cardPhoto"]) == (1, 0)
+
+            blocked = trial(client, "element_click", "Dogfood Gallery Card", role="group", front=front,
+                takeover=use_takeover, full_card=True)
+            assert blocked["error"] and not blocked["pointer"] and not blocked["clicks"]
+            assert blocked["foreground"] == front and sum(blocked["activations"].values()) == 0
+            assert f"Use element_press on {blocked['ref']} with its window in the foreground." in blocked["reply"]
+
+            recovered = trial(client, "element_press", "Dogfood Gallery Card", ref=blocked["ref"], full_card=True)
+            assert not recovered["error"] and recovered["clicks"] == ["card"] and not recovered["pointer"]
+            assert (recovered["activations"]["card"], recovered["activations"]["cardPhoto"]) == (1, 0)
 
         background_group = trial(refuse, "element_type", "Dogfood Typing Container", front=guard_hwnd,
             vals={"decoy":"keep"}, text="wrong", takeover=False)

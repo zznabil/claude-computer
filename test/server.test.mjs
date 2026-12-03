@@ -1753,6 +1753,44 @@ test("#54 Gecko background clicks use a checked point and never activate a cover
 	assert.equal(called("axPerform").length, 0);
 });
 
+test("Gecko group clicks avoid an actionable child image in both pointer modes", async () => {
+	await geckoClickFixture();
+	const group = { ...webButton, role: "group", actions: ["press", "invoke"] };
+	const image = { ref: "e5", role: "image", enabled: true, actions: ["press", "invoke"] };
+	const parent = impl.axParent;
+	const attributes = impl.axAttributes;
+	let full = false;
+	impl.axNode = async () => group;
+	impl.axParent = async ref => ref === image.ref ? group : parent(ref);
+	impl.axAttributes = async ref => [
+		...await attributes(ref),
+		["IsKeyboardFocusable", ref === image.ref ? "BOOL(false)" : "BOOL(true)"],
+		["AriaRole", ref === group.ref ? "STRING(group)" : "STRING(image)"],
+	];
+	impl.axElementAt = async (_scope, x) => full || x >= 174 ? image : group;
+	impl.axPerform = async () => undefined;
+
+	for (const takeover of [false, true])
+		assert.match(await run("element_click", { ref: group.ref, takeover }), /^element_click: sent/);
+	const clicks = [
+		["click", "1", 25, 28, { takeover: false }],
+		["click", "1", 25, 28, { takeover: true }],
+	];
+	assert.deepEqual(called("click"), clicks);
+
+	full = true;
+	for (const takeover of [false, true])
+		await assert.rejects(start("element_click", { ref: group.ref, takeover }),
+			/no checked pointer point reaches the Gecko group itself\. Use element_press on e1 with its window in the foreground\./);
+	assert.deepEqual(called("click"), clicks);
+	assert.equal(called("axClick").length, 0);
+	assert.equal(called("axPerform").length, 0);
+
+	await impl.raiseWindow("1");
+	assert.match(await run("element_press", { ref: group.ref }), /^press performed on e1/);
+	assert.deepEqual(called("axPerform"), [["axPerform", group.ref, "press", undefined]]);
+});
+
 test("#55 disabled Gecko elements cannot dispatch pointer input or invoke UI Automation", async () => {
 	await geckoClickFixture();
 	const attributes = impl.axAttributes;
@@ -1864,7 +1902,7 @@ for (const role of ["image", "group"]) {
 		await geckoClickFixture("1");
 		const node = { ...webButton, role, actions: ["press", "invoke", "scrollintoview"] };
 		const layout = { ref: "e12", role: "group", actions: ["scrollintoview"] };
-		const caption = { ref: "e13", role: "statictext", actions: node.actions };
+		const caption = { ref: "e13", role: "statictext", childCount: 0, actions: node.actions };
 		const document = { ref: "e14", role: "textarea" };
 		const tabs = { ref: "e15", role: "group", actions: ["press", "invoke"] };
 		const parent = impl.axParent;
@@ -1874,6 +1912,7 @@ for (const role of ["image", "group"]) {
 		impl.axAttributes = async ref => [
 			...await attributes(ref),
 			["AriaRole", ref === node.ref ? `STRING(${role})` : ref === document.ref ? "STRING(document)" : "STRING()"],
+			["AutomationId", "STRING()"],
 			["IsKeyboardFocusable", "BOOL(false)"],
 		];
 		impl.axNode = async () => node;

@@ -644,14 +644,19 @@ async function enabledGeckoNode(s, ref, attributes) {
 	return node;
 }
 
-/** Gecko advertises the parent's Invoke action on some of its non-focusable content. */
-async function geckoContentOwner(s, node) {
+/** Resolve Gecko's inherited Invoke on direct link content or a group's anonymous text. */
+async function geckoContentOwner(s, node, ownerRole) {
 	if (!PASSIVE_HIT_ROLES.has(node?.role) || node.enabled === false ||
 		!node.actions?.every(action => ["press", "invoke", "scrollintoview"].includes(action))) return;
+	// Gecko advertises Invoke on both passive and independently clickable images
+	// under a group. Keep those hits distinct and let the caller look for exposed points.
+	if (ownerRole === "group" && (node.role !== "statictext" || node.childCount !== 0)) return;
 	const attributes = await s.axAttributes(node.ref);
 	if (axAttribute(attributes, "IsKeyboardFocusable") !== "BOOL(false)") return;
+	if (ownerRole === "group" && (axAttribute(attributes, "AutomationId") !== "STRING()" ||
+		axAttribute(attributes, "AriaRole") !== "STRING()")) return;
 	const parent = await s.axParent(node.ref);
-	if (parent?.role === "link" || parent?.role === "group") return parent;
+	if (parent?.role === ownerRole) return parent;
 }
 
 /** Ignore layout wrappers when looking for an ancestor that owns activation. */
@@ -675,6 +680,8 @@ async function requireGeckoActivationTarget(s, node, attributes) {
 	// Gecko can put Invoke on labels and nested images. An untyped group may be
 	// a label even when focusable. Accept an explicit group or image with its
 	// own advertised action and no ancestor that can own that action.
+	// An associated HTML label with role="group" can still look like an
+	// actionable group because these UIA attributes omit its label association.
 	const explicitGroup = node.role === "group" && axAttribute(attributes, "AriaRole") === "STRING(group)";
 	if (!ancestor && (node.role === "image" || explicitGroup) && node.actions?.some(action => action === "invoke" || action === "press"))
 		return;
@@ -700,7 +707,7 @@ async function checkedClickPoint(ctx, s, node, ref, attributes, bounds, disabled
 		const seen = new Set();
 		let hit = await s.axElementAt(scope ?? "desktop", x, y);
 		if (gecko && (node.role === "link" || node.role === "group"))
-			hit = await geckoContentOwner(s, hit) ?? hit;
+			hit = await geckoContentOwner(s, hit, node.role) ?? hit;
 		while (hit?.ref && !seen.has(hit.ref)) {
 			if (hit.ref === ref || (id && runtimeId(await s.axAttributes(hit.ref)) === id)) {
 				if (hit.enabled === false) throw new Error(disabledError);
@@ -798,7 +805,11 @@ async function clickBrowserElement(ctx, s, ref, attributes, engine, browser, opt
 		// Prepare the native frame before the hit-test, so a capture cannot interpose before the click.
 		await framePoints(s, ctx, { target, frame: "window" }, [], win);
 		const point = await checkedClickPoint(ctx, s, node, ref, attributes, bounds, disabled, target);
-		if (!point) throw new Error(noPoint);
+		if (!point) {
+			if (gecko && node.role === "group" && plainPrimaryClick(opts))
+				throw new Error(`InputFailed: no checked pointer point reaches the Gecko group itself. Use element_press on ${ref} with its window in the foreground.`);
+			throw new Error(noPoint);
+		}
 		const [p] = await framePoints(s, ctx, { target, frame: "window" }, [{ x: point.x - win.x, y: point.y - win.y }], win);
 		const current = (await snapshotWindows(browser.probe))?.find(w =>
 			String(w.id) === target && (opts.takeover !== true || w.focused));

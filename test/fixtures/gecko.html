@@ -21,6 +21,8 @@
   #stack.exposed #overlay { display: none; }
   #check { width: auto; }
   #imageLink { padding: 0; }
+  #card { display: grid; place-items: center; width: 144px; height: 48px; background: #cde; }
+  #card.full img { width: 100%; height: 100%; }
   #status { font-family: monospace; height: 19px; }
 </style>
 <main id="jump-destination">
@@ -56,6 +58,10 @@
     <img id="preview" tabindex="0" alt="Dogfood Preview" width="65" height="32"
       src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='65' height='32'%3E%3Crect width='65' height='32' fill='gold'/%3E%3C/svg%3E">
     <div id="gallery" role="group" tabindex="0" aria-label="Dogfood Gallery">Gallery preview</div>
+    <div id="card" role="group" tabindex="0" aria-label="Dogfood Gallery Card">
+      <img id="cardPhoto" alt="Dogfood Gallery Image" width="74" height="26"
+        src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='74' height='26'%3E%3Crect width='74' height='26' fill='teal'/%3E%3C/svg%3E">
+    </div>
   </section>
   <div id="image-destination"></div>
   <p id="status">Ready</p>
@@ -64,11 +70,15 @@
 const ids = ["plain", "press", "jump", "disabled", "value", "typing", "decoy", "list", "row", "child", "covered", "overlay", "caption", "check", "imageLink", "thumb", "readonly", "preview", "gallery"];
 const el = id => document.getElementById(id);
 const latest = [];
-const activations = {preview: 0, gallery: 0};
-for (const id of ["preview", "gallery"]) {
+const activations = {preview: 0, gallery: 0, card: 0, cardPhoto: 0};
+for (const id of ["preview", "gallery", "card"]) {
   el(id).addEventListener("click", () => activations[id]++);
   el(id).addEventListener("keydown", event => { if (event.key === "Enter") el(id).click(); });
 }
+el("cardPhoto").addEventListener("click", event => {
+  event.stopPropagation();
+  activations.cardPhoto++;
+});
 let trial = -1;
 let sequence = 0;
 let sending = false;
@@ -116,9 +126,10 @@ async function poll() {
       history.replaceState(null, "", location.pathname);
       el("stack").classList.toggle("full", c.full === true);
       el("stack").classList.toggle("exposed", c.exposed === true);
+      el("card").classList.toggle("full", c.full_card === true);
       el("readonly").value = "retained";
       el("check").checked = false;
-      activations.preview = activations.gallery = 0;
+      for (const id of Object.keys(activations)) activations[id] = 0;
       if (c.focus) el(c.focus).focus();
       else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       latest.length = 0;
