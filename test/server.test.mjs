@@ -1836,6 +1836,72 @@ test("#57 a timed-out Gecko write tells the caller to inspect before retrying", 
 	assert.equal(called("typeText").length, 0);
 });
 
+test("#60 a late Chromium readback confirms a committed write without replaying input", async () => {
+	await chromiumClickFixture("1");
+	let value = "old";
+	let stale = false;
+	impl.axNode = async () => {
+		const node = { ...webButton, role: "textfield", value: stale ? "old" : value };
+		stale = false;
+		return node;
+	};
+	impl.axSetValue = async (_ref, wanted) => {
+		value = wanted;
+		stale = true;
+		throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+	};
+	impl.keyChord = async () => {
+		throw new Error("BackgroundUnavailable: embedded Chromium requires system keystrokes; no input was sent");
+	};
+
+	assert.equal(await run("element_set_value", { ref: "e1", value: "New" }), "value set on e1; verified with accessibility");
+	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "New"]]);
+	for (const method of ["axClick", "axKeyChord", "keyChord", "typeText", "raiseWindow"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#60 Chromium distinguishes definite refusals from an unconfirmed write", async () => {
+	await chromiumClickFixture("1");
+	const args = { ref: "e1", value: "new" };
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "old" });
+	assert.equal(await run("element_set_value", { ...args, value: "old" }), "e1 already has the requested value. No write was needed.");
+	assert.equal(called("axSetValue").length, 0);
+
+	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed: Cannot call SetValue on read only value"); };
+	await assert.rejects(start("element_set_value", args), {
+		message: "AxUnsupported: the Chromium field is read-only. Ask the user to make the change in an editable control.",
+	});
+	impl.axSetValue = async () => { throw new Error("AxUnsupported: this control has no writable value"); };
+	await assert.rejects(start("element_set_value", args), {
+		message: "AxUnsupported: this Chromium control does not expose a writable value. Ask the user to make the change in an editable control.",
+	});
+	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed during SetValue"); };
+	assert.equal(await run("element_set_value", args),
+		"ValueUnconfirmed: Chromium did not confirm the accessibility write. Inspect the intended field before retrying.");
+	assert.equal(called("axSetValue").length, 3);
+	for (const method of ["axClick", "axKeyChord", "keyChord", "typeText", "raiseWindow"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#60 stopping Chromium write verification propagates the original error", async () => {
+	await chromiumClickFixture("1");
+	const args = { ref: "e1", value: "new" };
+	for (const message of ["UserStopped: stop after dispatch", "Cancelled: native verification cancelled"]) {
+		let writeStarted = false;
+		impl.axNode = async () => {
+			if (writeStarted) throw new Error(message);
+			return { ...webButton, role: "textfield", value: "old" };
+		};
+		impl.axSetValue = async () => {
+			writeStarted = true;
+			throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+		};
+		await assert.rejects(start("element_set_value", args), { message });
+	}
+	assert.equal(called("axSetValue").length, 2);
+	assert.equal(called("axClick").length, 0);
+});
+
 test("#58 Gecko typing requires the requested element to hold focus", async () => {
 	await geckoClickFixture("1");
 	let focusable = false;

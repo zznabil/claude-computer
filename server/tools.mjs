@@ -636,11 +636,12 @@ const axAttribute = (attributes, name) => attributes.find(([key]) => key === nam
 const windowsAxAttributes = (s, ref) => s.capabilities.backend === "win32" ? s.axAttributes(ref) : [];
 const isGecko = attributes => axAttribute(attributes, "FrameworkId") === "STRING(Gecko)";
 const GECKO_DISABLED = "InputFailed: the Gecko element is disabled. Wait for it to become enabled.";
+const CHROMIUM_VALUE_DISABLED = "InputFailed: the Chromium element is disabled. Wait for it to become enabled.";
 
-async function enabledGeckoNode(s, ref, attributes) {
-	if (axAttribute(attributes, "IsEnabled") === "BOOL(false)") throw new Error(GECKO_DISABLED);
+async function enabledBrowserNode(s, ref, attributes, disabled) {
+	if (axAttribute(attributes, "IsEnabled") === "BOOL(false)") throw new Error(disabled);
 	const node = await s.axNode(ref);
-	if (node.enabled === false) throw new Error(GECKO_DISABLED);
+	if (node.enabled === false) throw new Error(disabled);
 	return node;
 }
 
@@ -830,57 +831,58 @@ async function requireGeckoForeground({ owner, probe }, action) {
 	throw new Error(`${BG}Gecko's accessibility ${action} can bring its window to the foreground. The plugin's takeover setting is "refuse".${foreground} Ask the user to bring ${describeWindow(owner)} to the foreground before retrying.`);
 }
 
-const unconfirmedGeckoValue = note => text("ValueUnconfirmed: Gecko did not confirm the accessibility write." + note +
-	" Inspect the intended field before retrying.");
+const unconfirmedBrowserValue = (engine, note = "") => text(`ValueUnconfirmed: ${engine} did not confirm the accessibility write.${note} Inspect the intended field before retrying.`);
 const INPUT_STOP = /^(?:UserStopped|Cancelled):/;
-const GECKO_NON_VALUE_ROLES = new Set(["button", "checkbox", "group", "link", "list", "listitem", "radio"]);
+const BROWSER_NON_VALUE_ROLES = new Set(["button", "checkbox", "group", "link", "list", "listitem", "radio"]);
 
-function checkGeckoWriteStop(ctx, s) {
+function checkBrowserWriteStop(ctx, s) {
 	checkEscape(s, true);
 	if (ctx.cancelled)
 		throw new Error("Cancelled: element_set_value was cancelled after the write started. It may have applied.");
 }
 
-async function setGeckoValue(ctx, s, ref, value, attributes) {
-	const node = await enabledGeckoNode(s, ref, attributes);
-	const unsupported = "AxUnsupported: this Gecko control does not expose a writable value. Ask the user to make the change in an editable control.";
-	if (GECKO_NON_VALUE_ROLES.has(node.role) || PASSIVE_HIT_ROLES.has(node.role))
+async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
+	const gecko = engine === "Gecko";
+	const node = await enabledBrowserNode(s, ref, attributes, gecko ? GECKO_DISABLED : CHROMIUM_VALUE_DISABLED);
+	const unsupported = `AxUnsupported: this ${engine} control does not expose a writable value. Ask the user to make the change in an editable control.`;
+	if (BROWSER_NON_VALUE_ROLES.has(node.role) || PASSIVE_HIT_ROLES.has(node.role))
 		throw new Error(unsupported);
 	if (node.value === value) return [text(`${ref} already has the requested value. No write was needed.`)];
 
-	await requireGeckoForeground(await browserWindow(ctx, s, ref, attributes), "value write");
+	if (gecko) await requireGeckoForeground(await browserWindow(ctx, s, ref, attributes), "value write");
 	checkInputReady(ctx, s);
-	ctx.geckoWriteStarted = true;
+	ctx.browserWrite = { engine, session: s };
 	try {
 		await s.axSetValue(ref, value);
 	} catch (error) {
 		const message = error?.message ?? String(error);
 		if (INPUT_STOP.test(message)) throw error;
-		checkGeckoWriteStop(ctx, s);
+		checkBrowserWriteStop(ctx, s);
+		if (AX_FOREGROUND_REFUSED.test(message)) throw error;
 		if (/^AxFailed: UI Automation failed: Cannot call SetValue on read[- ]only value/i.test(message))
-			throw new Error("AxUnsupported: the Gecko field is read-only. Ask the user to make the change in an editable control.");
+			throw new Error(`AxUnsupported: the ${engine} field is read-only. Ask the user to make the change in an editable control.`);
 		if (/^(?:AxUnsupported:|AxFailed: field has no writable value pattern\b)/i.test(message))
 			throw new Error(unsupported);
-		if (WORKER_STUCK.test(message)) return [unconfirmedGeckoValue(recycle(ctx))];
+		if (WORKER_STUCK.test(message)) return [unconfirmedBrowserValue(engine, recycle(ctx))];
 		// Read a possible committed write again. Never replay it as a click or as keystrokes.
 		for (const delay of [0, 40, 100, 200]) {
 			if (delay) await sleep(delay);
-			checkGeckoWriteStop(ctx, s);
+			checkBrowserWriteStop(ctx, s);
 			if (ctx.over || performance.now() >= ctx.deadline) break;
 			const current = await s.axNode(ref).catch(readError => {
 				if (INPUT_STOP.test(readError?.message ?? "")) throw readError;
 			});
-			checkGeckoWriteStop(ctx, s);
+			checkBrowserWriteStop(ctx, s);
 			if (current?.value === value) return [text(`value set on ${ref}; verified with accessibility`)];
 		}
-		return [unconfirmedGeckoValue("")];
+		return [unconfirmedBrowserValue(engine)];
 	}
-	checkGeckoWriteStop(ctx, s);
+	checkBrowserWriteStop(ctx, s);
 	return [text(`value set on ${ref}; verify with ax_element`)];
 }
 
 async function typeInGecko(ctx, s, ref, value, attributes, opts) {
-	await enabledGeckoNode(s, ref, attributes);
+	await enabledBrowserNode(s, ref, attributes, GECKO_DISABLED);
 	const canTakeOver = TAKEOVER !== "refuse" && opts.takeover !== false && s.capabilities.takeover;
 	if (canTakeOver && axAttribute(attributes, "IsKeyboardFocusable") !== "BOOL(true)")
 		throw new Error("InputFailed: this Gecko element cannot be confirmed keyboard-focusable. Find the intended editable field with ax_find and retry element_type on that ref.");
@@ -1676,7 +1678,7 @@ const TOOLS = [
 			const gecko = isGecko(attributes);
 			let browser;
 			if (gecko) {
-				const node = await enabledGeckoNode(s, a.ref, attributes);
+				const node = await enabledBrowserNode(s, a.ref, attributes, GECKO_DISABLED);
 				if (key === "axpress" || key === "axinvoke") await requireGeckoActivationTarget(s, node, attributes);
 				browser = await browserWindow(ctx, s, a.ref, attributes);
 			}
@@ -1703,7 +1705,9 @@ const TOOLS = [
 			checkEscape(s);
 			const value = valueText(a.value);
 			const attributes = await windowsAxAttributes(s, a.ref);
-			if (isGecko(attributes)) return setGeckoValue(ctx, s, a.ref, value, attributes);
+			if (isGecko(attributes)) return setBrowserValue(ctx, s, a.ref, value, attributes, "Gecko");
+			if (axAttribute(attributes, "FrameworkId") === "STRING(Chrome)")
+				return setBrowserValue(ctx, s, a.ref, value, attributes, "Chromium");
 			// Native chooses a popup's option by opening its menu.
 			const role = await roleFor(s, a.ref);
 			if (role === "AXPopUpButton") refuseControlMenu(s, "element_set_value", role);
@@ -1778,7 +1782,7 @@ const TOOLS = [
 			const attributes = await windowsAxAttributes(s, a.ref);
 			const chromium = axAttribute(attributes, "FrameworkId") === "STRING(Chrome)";
 			const gecko = isGecko(attributes);
-			const geckoNode = gecko ? await enabledGeckoNode(s, a.ref, attributes) : undefined;
+			const geckoNode = gecko ? await enabledBrowserNode(s, a.ref, attributes, GECKO_DISABLED) : undefined;
 			if (geckoNode) await requireGeckoActivationTarget(s, geckoNode, attributes);
 			if (chromium) {
 				const enabled = attributes.find(([name]) => name === "IsEnabled")?.[1];
@@ -2061,8 +2065,10 @@ async function execute(entry, name, rawArgs, call) {
 	} catch (error) {
 		const message = error?.message ?? String(error);
 		if (INPUT_STOP.test(message)) throw error;
-		if (ctx.geckoWriteStarted && error?.structured?.code === "Timeout")
-			return { content: [unconfirmedGeckoValue(message.includes(RECYCLED) ? ` ${RECYCLED}` : "")] };
+		if (ctx.browserWrite && error?.structured?.code === "Timeout") {
+			checkBrowserWriteStop(ctx, ctx.browserWrite.session);
+			return { content: [unconfirmedBrowserValue(ctx.browserWrite.engine, message.includes(RECYCLED) ? ` ${RECYCLED}` : "")] };
+		}
 		const guarded = await axForegroundRefusal(ctx, message);
 		if (guarded) throw guarded;
 		if (WORKER_STUCK.test(message) && !message.includes(RECYCLED) && !/^Timeout: \w+ did not finish/.test(message))

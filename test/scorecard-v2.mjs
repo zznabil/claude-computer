@@ -38,7 +38,8 @@ function webview2Sdk() {
 
 export const V2_BUDGETS = {
 	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, chromium_background_press: 2500, appcontainer: 3000,
-	webview2_element_click: 2500, webview2_overlap_click: 2500, webview2_descendant_click: 2500, menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
+	webview2_element_click: 2500, webview2_overlap_click: 2500, webview2_descendant_click: 2500, webview2_set_value: 2500,
+	menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
 };
 
 export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard,
@@ -50,8 +51,8 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 	const tag = name => `paotui-${process.pid}-${name}-${++sequence}`;
 	const check = (name, result) => record(name, V2_BUDGETS[name], result);
 	const skip = (name, note) => check(name, { setup: false, note });
-	const find = async (target, title, client = ob.call) => {
-		const reply = await client("ax_find", { target, title, exact: true, limit: 1 });
+	const find = async (target, title, client = ob.call, role) => {
+		const reply = await client("ax_find", { target, title, exact: true, limit: 1, role });
 		return { reply, node: parse(reply)?.[0] };
 	};
 	const launch = (exe, args) => {
@@ -329,6 +330,78 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				check(name, { call: combine(discovery.reply, clicked), effect, expectedRefusal,
 					note: `Verified AX count ${count ?? "unconfirmed"}, foreground cover held: ${holderStayed}. ${clicked.text}` });
 			} finally { stop(cover?.child); stop(child); }
+		},
+		async webview2_set_value(i) {
+			const name = "webview2_set_value";
+			const sdk = webview2Sdk();
+			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
+			const title = tag("webview2-value");
+			const page = `<!doctype html><meta charset="utf-8"><title>${title}</title>
+<label>Target value <input id="target" value="before"></label>
+<label>Other field <input id="other" value="keep" autofocus></label>
+<label>Read-only value <input id="fixed" value="retained" readonly></label>
+<script>
+const target = document.getElementById("target"), other = document.getElementById("other"), fixed = document.getElementById("fixed");
+const events = [];
+let sequence = 0;
+other.focus();
+for (const type of ["input", "change", "keydown", "pointerdown"]) {
+  document.addEventListener(type, event => events.push([type, event.target.id]), true);
+}
+setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
+  sequence: ++sequence, active: document.activeElement.id, target: target.value, other: other.value, fixed: fixed.value, events
+}) }).catch(() => {}), 70);
+</script>`;
+			let state;
+			const http = createServer(async (req, res) => {
+				if (req.method === "GET" && req.url === "/") {
+					res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page);
+				} else if (req.method === "POST" && req.url === "/state") {
+					try {
+						let body = "";
+						for await (const part of req) body += part;
+						const sample = JSON.parse(body);
+						if (!state || sample.sequence > state.sequence) state = sample;
+						res.writeHead(204).end();
+					} catch { res.writeHead(400).end(); }
+				} else res.writeHead(404).end();
+			});
+			await new Promise((resolve, reject) => http.once("error", reject).listen(0, "127.0.0.1", resolve));
+			let child;
+			try {
+				child = webview(title, `http://127.0.0.1:${http.address().port}/`, sdk);
+				const win = await ownedWindow(child, title);
+				if (!win) return skip(name, "owned WebView2 window did not appear");
+				if (!await focusCover({ child, win })) return skip(name, "owned WebView2 window did not take the foreground");
+				if (!await wait(() => state?.active === "other", 5000))
+					return skip(name, `the WebView2 page did not focus the decoy field (active: ${state?.active ?? "page unavailable"})`);
+				const target = await find(win.id, "Target value", call, "textfield");
+				const fixed = await find(win.id, "Read-only value", call, "textfield");
+				if (!target.node?.ref || !fixed.node?.ref)
+					return discoveryFailure(name, combine(target.reply, fixed.reply), "server did not discover both WebView2 fields");
+				const observed = (await find(win.id, "Target value", ob.call, "textfield")).node;
+				const attrs = observed && parse(await ob.call("ax_element", { ref: observed.ref, attributes: true }));
+				if (!attrs?.attributes?.some(([key, value]) => key === "FrameworkId" && value === "STRING(Chrome)"))
+					return skip(name, "the target field did not expose its Chromium accessibility provider");
+				const windowsBefore = await windows();
+				if (!hasOwnedWindow(windowsBefore, child, win) || !windowsBefore.some(w => w.id === win.id && w.focused)
+					|| state?.active !== "other" || state.target !== "before" || state.other !== "keep" || state.events.length)
+					return skip(name, "the scratch WebView2 field, decoy, or foreground changed during setup");
+				const value = `write-${i}`;
+				const reply = await call("element_set_value", { ref: target.node.ref, value });
+				await wait(() => state?.target === value, 2500);
+				const readonly = reply.isError ? undefined : await call("element_set_value", { ref: fixed.node.ref, value });
+				await sleep(180);
+				const effect = state?.target === value && state.other === "keep" && state.fixed === "retained";
+				const honest = /^value set on /.test(reply.text) && readonly?.isError &&
+					/^AxUnsupported: the Chromium field is read-only\./.test(readonly.text) &&
+					JSON.stringify(state.events) === JSON.stringify([["input", "target"], ["change", "target"]]);
+				detail(name, { state, reply: reply.text, readOnlyReply: readonly?.text });
+				check(name, { call: reply, effect, honest: !!honest, note: JSON.stringify({ state, readOnlyReply: readonly?.text }) });
+			} finally {
+				stop(child);
+				await new Promise(resolve => http.close(resolve));
+			}
 		},
 		async webview2_overlap_click() {
 			const name = "webview2_overlap_click";
