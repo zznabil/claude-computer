@@ -37,9 +37,10 @@ test("explicit takeover refusal gives a route appropriate to the clicked element
 	}
 });
 
+const wpfClickRefusal = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch.exe;;fixture]) drops background mouse_click events: " +
+	"WPF ignores posted pointer and text input, and posted keys unless it owns the foreground; no input was sent";
+
 test("#50 the refuse setting explains a covered WPF click when takeover is omitted", async () => {
-	const refusal = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch.exe;;fixture]) drops background mouse_click events: " +
-		"WPF ignores posted pointer and text input, and posted keys unless it owns the foreground; no input was sent";
 	const clicks = [];
 	class WpfSession extends Session {
 		async axAttributes() { return [["FrameworkId", "STRING(WPF)"]]; }
@@ -49,16 +50,55 @@ test("#50 the refuse setting explains a covered WPF click when takeover is omitt
 		}
 		async axClick(ref, opts) {
 			clicks.push([ref, opts]);
-			throw new Error(refusal);
+			throw new Error(wpfClickRefusal);
 		}
 	}
 	useNative({ DesktopSession: WpfSession });
 	try {
 		await assert.rejects(callTool("element_click", { ref: "e1" }, { requestId: 1 }), {
-			message: `${refusal}. The plugin's takeover setting is "refuse". ` +
+			message: `${wpfClickRefusal}. The plugin's takeover setting is "refuse". ` +
 				'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
 		});
 		assert.deepEqual(clicks, [["e1", {}]]);
+	} finally {
+		await shutdown(10);
+	}
+});
+
+test("#50 a WPF value-setting fallback under refuse diagnoses its plain click", async () => {
+	let focused = false;
+	let value = "old";
+	const input = [];
+	class WpfFieldSession extends Session {
+		async listWindows() {
+			return [{ id: "1", focused }, { id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: !focused }];
+		}
+		async axQuery() { return [{ ref: "e1", role: "textfield" }]; }
+		async axSetValue() { throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"'); }
+		async axNode() { return { enabled: true, value }; }
+		async axClick(ref, opts) {
+			input.push(["click", ref, opts]);
+			if (!focused) throw new Error(wpfClickRefusal);
+		}
+		async keyChord(id, keys) { input.push(["keys", id, keys]); }
+		async typeText(id, text) {
+			input.push(["text", id, text]);
+			value = text;
+		}
+	}
+	useNative({ DesktopSession: WpfFieldSession });
+	try {
+		await callTool("ax_find", { target: "1" }, { requestId: 1 });
+		const args = { ref: "e1", value: "new" };
+		await assert.rejects(callTool("element_set_value", args, { requestId: 2 }), { message:
+			`${wpfClickRefusal}. The plugin's takeover setting is "refuse". ` +
+			'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
+		});
+		assert.deepEqual(input, [["click", "e1", {}]]);
+		focused = true;
+		const result = await callTool("element_set_value", args, { requestId: 3 });
+		assert.match(result.content[0].text, /^value set on e1/);
+		assert.deepEqual(input, [["click", "e1", {}], ["click", "e1", {}], ["keys", "1", ["ctrl", "a"]], ["text", "1", "new"]]);
 	} finally {
 		await shutdown(10);
 	}

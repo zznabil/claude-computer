@@ -109,20 +109,28 @@ const noteRefs = (target, refs) => {
 	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
 };
 
-/** Resolve an unscoped Windows AX ref through native handles on its ancestors. */
-async function owningAxWindow(s, ref, attributes, windows) {
+/** Resolve a Windows AX node through native handles on its ancestors. */
+async function owningAxWindow(s, node, attributes, windows, { keepUnlisted = false } = {}) {
 	if (!windows?.length) return;
-	const ids = new Set(windows.map(window => String(window.id)));
-	const seen = new Set([ref]);
+	const listed = new Map(windows.map(window => [String(window.id), window]));
+	const hitTitle = node.title;
+	const seen = new Set([node.ref]);
 	for (;;) {
 		const handle = attributes.find(([name]) => name === "NativeWindowHandle")?.[1];
 		const id = /^I4\(([1-9]\d*)\)$/.exec(handle ?? "")?.[1];
-		if (ids.has(id)) return id;
-		const parent = (await s.axParent(ref))?.ref;
-		if (!parent || seen.has(parent)) return;
-		seen.add(parent);
-		ref = parent;
-		attributes = await s.axAttributes(ref);
+		const window = listed.get(id);
+		if (window) return { id, window };
+		// Child controls can have HWNDs too. Only an AX window or popup marks a distinct surface.
+		if (keepUnlisted && id && ["window", "dialog", "popup"].includes(node.role)) {
+			const rawClass = attributes.find(([name]) => name === "ClassName")?.[1];
+			const className = /^STRING\((.+)\)$/.exec(rawClass ?? "")?.[1];
+			return { id, title: node.title || hitTitle, className };
+		}
+		const parent = await s.axParent(node.ref);
+		if (!parent?.ref || seen.has(parent.ref)) return;
+		seen.add(parent.ref);
+		node = parent;
+		attributes = await s.axAttributes(node.ref);
 	}
 }
 
@@ -336,6 +344,37 @@ function wpfClickPoint(s, args, node, window) {
 	}
 }
 
+function wpfCoverRecovery(hitWindow, target, windows) {
+	const cover = hitWindow.window;
+	const description = cover ? `Window ${describeWindow(cover)}` : [
+		`Unlisted window id ${hitWindow.id}`,
+		hitWindow.title && JSON.stringify(hitWindow.title),
+		hitWindow.className && `(class ${JSON.stringify(hitWindow.className)})`,
+	].filter(Boolean).join(" ");
+	const blocker = ` ${description} covers the click point.`;
+	const foreground = windows.find(w => w.focused);
+	if (target.focused || (!cover && !foreground)) {
+		return cover ? `${blocker} Ask the user to move or close that window.`
+			: `${blocker} Ask the user to dismiss the popup (for example, press Escape or click outside it).`;
+	}
+	// A listed cover above the current foreground may stay above the target after activation.
+	const ifStillOnTop = !cover ? " (and dismiss the popup if it stays on top, for example by pressing Escape or clicking outside it)"
+		: foreground && windows.indexOf(cover) < windows.indexOf(foreground) ? " (and move or close the covering window if it stays on top)" : "";
+	return `${blocker} Ask the user to bring ${describeWindow(target)} to the foreground${ifStillOnTop}.`;
+}
+
+async function wpfNonInvokableRecovery(s, args, hit, target) {
+	const reason = " The element at the click point has no UI Automation press action.";
+	if (args.value !== undefined) return `${reason} Ask the user to enter the value manually in the target field.`;
+	if (target.focused && (hit.role === "statictext" || hit.role === "image")) {
+		const parent = await s.axParent(hit.ref).catch(() => undefined);
+		if (parent?.ref && parent.enabled && parent.actions?.includes("press"))
+			return `${reason} Use element_press on its clickable ancestor ${parent.ref}.`;
+	}
+	if (TAKEOVER === "fallback" && s.capabilities.takeover) return `${reason} Retry the click with takeover: true.`;
+	return `${reason} Ask the user to click manually in the target window.`;
+}
+
 /** Explain a WPF refusal using the requested point and the current desktop hit. */
 async function wpfClickBlocker(s, args, targetId, windows) {
 	const node = args.ref === undefined ? undefined : await s.axNode(args.ref).catch(() => undefined);
@@ -347,18 +386,23 @@ async function wpfClickBlocker(s, args, targetId, windows) {
 		try {
 			const hit = await s.axElementAt("desktop", point.x, point.y);
 			if (hit?.ref) {
-				const hitId = await owningAxWindow(s, hit.ref, await s.axAttributes(hit.ref), windows);
-				if (hitId === targetId) return args.ref === undefined && hit.enabled === false ? WAIT_FOR_ENABLED : undefined;
-				const cover = windows.find(w => String(w.id) === hitId);
-				if (cover && containsPoint(cover, point))
-					return ` Window ${describeWindow(cover)} covers the click point. Ask the user to move or close that window.`;
+				const hitWindow = await owningAxWindow(s, hit, await s.axAttributes(hit.ref), windows, { keepUnlisted: true });
+				if (hitWindow?.id === targetId) {
+					if (args.ref === undefined && hit.enabled === false) return WAIT_FOR_ENABLED;
+					if (!hit.actions?.includes("press")) return await wpfNonInvokableRecovery(s, args, hit, target);
+					return;
+				}
+				if (hitWindow && (!hitWindow.window || containsPoint(hitWindow.window, point)))
+					return wpfCoverRecovery(hitWindow, target, windows);
 			}
 		} catch {} // An unavailable hit-test leaves only the window snapshot to work with.
 	}
 	// Windows above the target can overlap it without holding focus. A rectangle alone does not identify the hit.
 	const above = windows.slice(0, windows.indexOf(target));
-	if (above.some(w => point ? containsPoint(w, point) : overlap(w, target) > 0))
-		return " Window coverage could not be verified at the click point. Ask the user to uncover the target window.";
+	if (above.some(w => point ? containsPoint(w, point) : overlap(w, target) > 0)) {
+		const step = target.focused ? "uncover the target window" : `bring ${describeWindow(target)} to the foreground`;
+		return ` Window coverage could not be verified at the click point. Ask the user to ${step}.`;
+	}
 	if (target.focused)
 		return " The click point could not be verified in the foreground window. Ask the user to perform the click manually in the target window.";
 }
@@ -1488,7 +1532,7 @@ const TOOLS = [
 							opts => s.axClick(a.ref, opts),
 							opts => s.keyChord(win, all, opts),
 							opts => s.typeText(win, value, opts),
-						]))
+						]), a)
 					: await input(ctx, s, "element_set_value", "element", {}, stepped([opts => s.axKeyChord(a.ref, all, opts), opts => s.axType(a.ref, value, opts)]));
 				let now = (await s.axNode(a.ref))?.value;
 				// Classic Win32 RefEdit/Edit controls (e.g. Excel Data Validation Source) ignore Ctrl+A and append; select with End -> Shift+Home -> Backspace.
@@ -1556,7 +1600,7 @@ const TOOLS = [
 				const probe = await getProbe(ctx).catch(() => undefined);
 				const windows = probe && await snapshotWindows(probe);
 				const scope = refTargets.get(a.ref);
-				const target = /^[1-9]\d*$/.test(scope ?? "") ? scope : await owningAxWindow(s, a.ref, attributes, windows);
+				const target = /^[1-9]\d*$/.test(scope ?? "") ? scope : (await owningAxWindow(s, { ref: a.ref }, attributes, windows))?.id;
 				return input(ctx, s, "element_click", "element", o, opts => {
 					// Windows can accept a posted pointer message without delivering it to Chromium.
 					if (opts.takeover !== true || !s.capabilities.takeover) {
