@@ -303,7 +303,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				const win = await ownedWindow(child, title);
 				if (!win || !await wait(async () => (await find(win.id, "Count click")).node, 8000))
 					return skip(name, "owned WebView2 button did not appear");
-				cover = await form(tag("webview2-cover"), "-DesktopProbe");
+				cover = await form(tag("webview2-cover"), "-DesktopProbe", "-HoldForeground");
 				if (!cover.win || !await focusCover(cover)) return skip(name, "owned cover did not take the foreground");
 				const fixtureReady = async () => {
 					const list = await windows();

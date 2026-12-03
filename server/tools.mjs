@@ -109,6 +109,25 @@ const noteRefs = (target, refs) => {
 	for (const ref of refs) if (ref) refTargets.set(ref, String(target));
 };
 
+/** Resolve an unscoped Windows AX ref through native handles on its ancestors. */
+async function owningAxWindow(ctx, s, ref, attributes) {
+	const probe = await getProbe(ctx).catch(() => undefined);
+	const windows = probe && await snapshotWindows(probe);
+	if (!windows?.length) return;
+	const ids = new Set(windows.map(window => String(window.id)));
+	const seen = new Set([ref]);
+	for (;;) {
+		const handle = attributes.find(([name]) => name === "NativeWindowHandle")?.[1];
+		const id = /^I4\(([1-9]\d*)\)$/.exec(handle ?? "")?.[1];
+		if (ids.has(id)) return id;
+		const parent = (await s.axParent(ref))?.ref;
+		if (!parent || seen.has(parent)) return;
+		seen.add(parent);
+		ref = parent;
+		attributes = await s.axAttributes(ref);
+	}
+}
+
 /** How often a pending accessibility action is checked for a window it opened. */
 const WATCH_MS = Math.max(10, Math.min(250, Math.floor(AX_MS / 5)));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -300,6 +319,8 @@ const ACTIVATE_RETRY_MS = [250, 750];
 
 /** Give one recovery step when the action needs the foreground and sent nothing. */
 async function foregroundUnblock(ctx, targetId, manual = false) {
+	if (manual && targetId === undefined)
+		return " The target window could not be identified. Ask the user to perform the action manually.";
 	const probe = await getProbe(ctx).catch(() => undefined);
 	const list = probe && (await snapshotWindows(probe));
 	const holder = list?.find(w => w.focused);
@@ -341,9 +362,7 @@ async function input(ctx, s, method, target, opts, send) {
 	checkEscape(s);
 	const screen = target !== "element" && isScreen(target);
 	if (TAKEOVER === "refuse") {
-		if (opts.takeover === true)
-			refuse(`${method} with takeover: true`, "take the user's keyboard and pointer",
-				method === "element_click" ? "Ask the user to perform the click manually." : undefined);
+		if (opts.takeover === true) refuse(`${method} with takeover: true`, "take the user's keyboard and pointer");
 		if (screen) refuse(`${method} on ${target}`, "drive the user's real pointer and keyboard");
 	}
 	const notes = [];
@@ -1355,15 +1374,25 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
+			checkEscape(s);
 			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
 			refuseMenuPress(s, o);
+			const explicitRefusal = o.takeover === true && TAKEOVER === "refuse";
+			const attributes = s.capabilities.backend === "win32" && (o.takeover !== true || explicitRefusal)
+				? await s.axAttributes(a.ref) : [];
+			const chromium = attributes.some(([name, value]) => name === "FrameworkId" && value === "STRING(Chrome)");
+			if (explicitRefusal)
+				refuse("element_click with takeover: true", "take the user's keyboard and pointer",
+					chromium ? "Ask the user to perform the click manually." : "Try element_click without takeover: true.");
 			try {
 				return await input(ctx, s, "element_click", "element", o, async opts => {
 					// Windows can accept a posted click without delivering it to an embedded Chromium renderer.
-					if (opts.takeover !== true && s.capabilities.backend === "win32" &&
-						(await s.axAttributes(a.ref)).some(([name, value]) => name === "FrameworkId" && value === "STRING(Chrome)")) {
-						const target = refTargets.get(a.ref);
-						const owner = target && !isScreen(target) ? `window ${target}'s` : "the";
+					if (opts.takeover !== true && chromium) {
+						let target = refTargets.get(a.ref);
+						if (!/^[1-9]\d*$/.test(target ?? ""))
+							target = opts.takeover === false || TAKEOVER === "refuse" || !s.capabilities.takeover
+								? await owningAxWindow(ctx, s, a.ref, attributes) : undefined;
+						const owner = target ? `window ${target}'s` : "the";
 						throw new Error(`${BG}${owner} Chromium element requires system pointer input; no input was sent`);
 					}
 					return s.axClick(a.ref, opts);

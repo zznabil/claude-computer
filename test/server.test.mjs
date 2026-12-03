@@ -181,6 +181,44 @@ test("#46 Chromium clicks with no usable takeover send nothing and give one manu
 	assert.equal(called("axPerform").length, 0);
 });
 
+test("#46 unscoped Chromium refs identify the top-level window before describing the foreground", async () => {
+	let foreground = "1";
+	impl.listWindows = async () => [
+		{ id: "1", title: "Scratch host", pid: 42, focused: foreground === "1" },
+		{ id: "2", title: "Cover", app: "Notepad", pid: 42, focused: foreground === "2" },
+	];
+	impl.axQuery = async () => [{ ref: "e1", role: "button" }];
+	impl.axElementAt = async () => ({ ref: "e2", role: "button" });
+	impl.axFocused = async () => ({ ref: "e3", role: "button" });
+	impl.axAttributes = async ref => ref === "e4" ? [["NativeWindowHandle", "I4(8)"]]
+		: ref === "e5" ? [["NativeWindowHandle", "I4(1)"]]
+			: [["FrameworkId", "STRING(Chrome)"], ["NativeWindowHandle", "I4(0)"]];
+	impl.axParent = async ref => ({ ref: ref === "e4" ? "e5" : "e4" });
+	const refusal = "BackgroundUnavailable: window 1's Chromium element requires system pointer input; no input was sent. This call selected background-only input. ";
+	for (const [source, args, ref] of [
+		["ax_find", { target: "desktop" }, "e1"],
+		["ax_element_at", { x: 20, y: 20 }, "e2"],
+		["ax_focused", {}, "e3"],
+	]) {
+		await run(source, args);
+		sessions[0].capabilities.backend = "win32";
+		await assert.rejects(start("element_click", { ref, takeover: false }), {
+			message: `${refusal}The target is already in the foreground. Ask the user to perform the action manually.`,
+		});
+	}
+
+	foreground = "2";
+	await assert.rejects(start("element_click", { ref: "e2", takeover: false }), { message: refusal +
+		'Foreground is currently held by id 2 "Cover" (Notepad, pid 42). Ask the user to perform the action manually in the target window.' });
+
+	impl.axParent = async () => null;
+	await assert.rejects(start("element_click", { ref: "e3", takeover: false }), { message:
+		"BackgroundUnavailable: the Chromium element requires system pointer input; no input was sent. This call selected background-only input. " +
+		"The target window could not be identified. Ask the user to perform the action manually.",
+	});
+	assert.equal(called("axClick").length, 0);
+});
+
 test("#46 explicit takeover skips the background route check", async () => {
 	impl.axQuery = async () => [];
 	await run("ax_find", { target: "desktop" });
