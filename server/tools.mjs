@@ -311,6 +311,7 @@ const ACTIVATE_REFUSED = /refused to activate the exact target window (\d+)[^\n]
 const RAISE_REFUSED = /refused to raise window[^\n]*foreground lock/;
 /** The native AX guard refuses before calling the UI Automation provider. */
 const AX_FOREGROUND_REFUSED = /^BackgroundUnavailable: window (\d+)( \([^\r\n]*\))? can take foreground during UI Automation actions; no action was sent; use coordinate input instead$/;
+const WPF_CLICK_REFUSED = /^BackgroundUnavailable: window (\d+)(?: \([^\r\n]*\))? drops background mouse_click events: WPF ignores posted [^\r\n]*; no input was sent$/;
 const FOREGROUND_ONLY_INPUT = /\b(?:Chrome_WidgetWin(?:_\d+)?|Chromium|WebView2)\b|focusing it would bring the window to the front/i;
 /** Pauses before each retry of a refused activation; two retries. */
 const ACTIVATE_RETRY_MS = [250, 750];
@@ -370,6 +371,10 @@ async function input(ctx, s, method, target, opts, send) {
 		result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
 	} catch (error) {
 		const msg = error?.message ?? String(error);
+		if (method === "element_click" && opts.takeover === false) {
+			const wpfRefusal = WPF_CLICK_REFUSED.exec(msg);
+			if (wpfRefusal) throw new Error(`${msg}.${await foregroundUnblock(ctx, wpfRefusal[1])}`);
+		}
 		const axGuard = AX_FOREGROUND_REFUSED.test(msg);
 		// A background click can try UI Automation first. For a visible native control,
 		// the guard confirms nothing was sent, so the permitted coordinate takeover can still run.

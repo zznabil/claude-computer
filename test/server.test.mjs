@@ -862,6 +862,57 @@ test("#5 element_set_value reports what the field reads when typing did not stic
 	assert.equal(called("axKeyChord").length, 0, "no keys sent");
 });
 
+const wpfClickRefusal = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch (Preview).exe;;fixture]) drops background mouse_click events: " +
+	"WPF ignores posted pointer and text input, and posted keys unless it owns the foreground; no input was sent";
+
+test("#50 a covered WPF button names the foreground holder without retrying the click", async () => {
+	let covered = true;
+	let presses = 0;
+	impl.listWindows = async () => [
+		{ id: "1", title: "WPF button", app: "Scratch", pid: 5, focused: !covered },
+		{ id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: covered },
+	];
+	impl.axQuery = async () => [{ ref: "e1", role: "button" }];
+	await run("ax_find", { target: "1", role: "button" });
+	sessions[0].capabilities.backend = "win32";
+	impl.axAttributes = async () => [["FrameworkId", "STRING(WPF)"]];
+	impl.axClick = async () => {
+		if (covered) throw new Error(wpfClickRefusal);
+		presses++;
+	};
+	const args = { ref: "e1", takeover: false };
+	await assert.rejects(start("element_click", args), { message: `${wpfClickRefusal}. ` +
+		'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
+	});
+	assert.equal(presses, 0);
+	covered = false;
+	assert.match(await run("element_click", args), /^element_click: sent/);
+	assert.equal(presses, 1);
+	assert.deepEqual(called("axClick"), [["axClick", "e1", { takeover: false }], ["axClick", "e1", { takeover: false }]]);
+	assert.deepEqual(log.filter(([method]) => ["click", "raiseWindow", "axPerform"].includes(method)), []);
+});
+
+test("#50 a WPF refusal gives one step for the observed foreground state", async () => {
+	impl.axClick = async () => { throw new Error(wpfClickRefusal); };
+	for (const [windows, recovery] of [
+		[[{ id: "2", focused: false }], "The foreground holder is unavailable in list_windows. Ask the user to bring the target window to the foreground."],
+		[[{ id: "1", focused: true }], "The target is now in the foreground. Retry this action once."],
+	]) {
+		impl.listWindows = async () => windows;
+		await assert.rejects(start("element_click", { ref: "e1", takeover: false }), { message: `${wpfClickRefusal}. ${recovery}` });
+	}
+	assert.deepEqual(called("axClick").map(call => call.at(-1).takeover), [false, false]);
+});
+
+test("#50 a WPF background refusal still permits the default takeover route", async () => {
+	impl.axClick = async (_ref, opts) => {
+		if (!opts.takeover) throw new Error(wpfClickRefusal);
+		return { focusReturn: { handedBack: true } };
+	};
+	assert.match(await run("element_click", { ref: "e1" }), /ran in takeover.*focus was handed back/);
+	assert.deepEqual(called("axClick"), [["axClick", "e1", {}], ["axClick", "e1", { takeover: true, returnFocus: true }]]);
+});
+
 // ---------- #11: pointer input without a screenshot ----------
 const win1 = { id: "1", pid: 10, app: "Excel", title: "Book1", x: 100, y: 50, width: 1000, height: 500 };
 const halfFrame = { target: "1", width: 500, height: 250, sourceWidth: 1000, sourceHeight: 500, coordinateWidth: 500, coordinateHeight: 250, data: new Uint8Array() };
