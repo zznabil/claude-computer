@@ -315,13 +315,64 @@ const WPF_CLICK_REFUSED = /^BackgroundUnavailable: window (\d+)(?: \([^\r\n]*\))
 const FOREGROUND_ONLY_INPUT = /\b(?:Chrome_WidgetWin(?:_\d+)?|Chromium|WebView2)\b|focusing it would bring the window to the front/i;
 /** Pauses before each retry of a refused activation; two retries. */
 const ACTIVATE_RETRY_MS = [250, 750];
+const plainPrimaryClick = ({ button = "left", count = 1, modifiers, menu }) =>
+	button === "left" && count === 1 && !modifiers?.length && menu === undefined;
+const WAIT_FOR_ENABLED = " The target element is disabled. Wait for it to become enabled.";
+
+function containsPoint(window, { x, y }) {
+	return x >= window.x && x < window.x + window.width && y >= window.y && y < window.y + window.height;
+}
+
+function wpfClickPoint(s, args, node, window) {
+	if (args.ref !== undefined)
+		return node?.width > 0 && node?.height > 0 ? { x: node.x + node.width / 2, y: node.y + node.height / 2 } : undefined;
+	if (args.frame === "window") return { x: window.x + args.x, y: window.y + args.y };
+	const frame = inputFrames.get(s)?.get(args.target)?.frame;
+	if (frame && frame.windowWidth === window.width && frame.windowHeight === window.height) {
+		return {
+			x: window.x + args.x * window.width / frame.coordinateWidth,
+			y: window.y + args.y * window.height / frame.coordinateHeight,
+		};
+	}
+}
+
+/** Explain a WPF refusal using the requested point and the current desktop hit. */
+async function wpfClickBlocker(s, args, targetId, windows) {
+	const node = args.ref === undefined ? undefined : await s.axNode(args.ref).catch(() => undefined);
+	if (node?.enabled === false) return WAIT_FOR_ENABLED;
+	const target = windows?.find(w => String(w.id) === targetId);
+	if (!target) return;
+	const point = wpfClickPoint(s, args, node, target);
+	if (point && containsPoint(target, point)) {
+		try {
+			const hit = await s.axElementAt("desktop", point.x, point.y);
+			if (hit?.ref) {
+				const hitId = await owningAxWindow(s, hit.ref, await s.axAttributes(hit.ref), windows);
+				if (hitId === targetId) return args.ref === undefined && hit.enabled === false ? WAIT_FOR_ENABLED : undefined;
+				const cover = windows.find(w => String(w.id) === hitId);
+				if (cover && containsPoint(cover, point))
+					return ` Window ${describeWindow(cover)} covers the click point. Ask the user to move or close that window.`;
+			}
+		} catch {} // An unavailable hit-test leaves only the window snapshot to work with.
+	}
+	// Windows above the target can overlap it without holding focus. A rectangle alone does not identify the hit.
+	const above = windows.slice(0, windows.indexOf(target));
+	if (above.some(w => point ? containsPoint(w, point) : overlap(w, target) > 0))
+		return " Window coverage could not be verified at the click point. Ask the user to uncover the target window.";
+	if (target.focused)
+		return " The click point could not be verified in the foreground window. Ask the user to perform the click manually in the target window.";
+}
 
 /** Give one recovery step when the action needs the foreground and sent nothing. */
-async function foregroundUnblock(ctx, targetId, manual = false) {
+async function foregroundUnblock(ctx, targetId, { manual = false, wpfClick } = {}) {
 	if (manual && targetId === undefined)
 		return " The target window could not be identified. Ask the user to perform the action manually.";
+	if (wpfClick && (!wpfClick.args || !plainPrimaryClick(wpfClick.args)))
+		return " WPF background clicks support only a single unmodified left click. Ask the user to perform this gesture manually in the target window.";
 	const probe = await getProbe(ctx).catch(() => undefined);
 	const list = probe && (await snapshotWindows(probe));
+	const clickBlocker = wpfClick && await wpfClickBlocker(wpfClick.session, wpfClick.args, targetId, list);
+	if (clickBlocker) return clickBlocker;
 	const holder = list?.find(w => w.focused);
 	if (holder && String(holder.id) === String(targetId)) {
 		return manual ? " The target is already in the foreground. Ask the user to perform the action manually."
@@ -357,7 +408,7 @@ async function sendActivating(s, send, opts, notes, pattern = ACTIVATE_REFUSED) 
  * Send one input call: background first; on BackgroundUnavailable (raised only
  * before anything was sent) rerun once in takeover under "fallback".
  */
-async function input(ctx, s, method, target, opts, send) {
+async function input(ctx, s, method, target, opts, send, clickArgs) {
 	checkEscape(s);
 	const screen = target !== "element" && isScreen(target);
 	if (TAKEOVER === "refuse") {
@@ -371,20 +422,20 @@ async function input(ctx, s, method, target, opts, send) {
 		result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
 	} catch (error) {
 		const msg = error?.message ?? String(error);
-		if (method === "element_click" && opts.takeover === false) {
-			const wpfRefusal = WPF_CLICK_REFUSED.exec(msg);
-			if (wpfRefusal) throw new Error(`${msg}.${await foregroundUnblock(ctx, wpfRefusal[1])}`);
-		}
 		const axGuard = AX_FOREGROUND_REFUSED.test(msg);
 		// A background click can try UI Automation first. For a visible native control,
 		// the guard confirms nothing was sent, so the permitted coordinate takeover can still run.
 		if (axGuard && !((method === "click" || method === "element_click") && !FOREGROUND_ONLY_INPUT.test(msg)
 			&& opts.takeover === undefined && TAKEOVER === "fallback" && s.capabilities.takeover)) throw error;
-		if (msg.startsWith(BG) && FOREGROUND_ONLY_INPUT.test(msg) && (opts.takeover === false || TAKEOVER === "refuse" || !s.capabilities.takeover)) {
-			const windowId = /\bwindow (\d+)\b/.exec(msg)?.[1];
+		const wpfRefusal = WPF_CLICK_REFUSED.exec(msg);
+		if (msg.startsWith(BG) && (wpfRefusal || FOREGROUND_ONLY_INPUT.test(msg)) && (opts.takeover === false || TAKEOVER === "refuse" || !s.capabilities.takeover)) {
+			const windowId = wpfRefusal?.[1] ?? /\bwindow (\d+)\b/.exec(msg)?.[1];
 			const mode = opts.takeover === false ? "This call selected background-only input."
 				: TAKEOVER === "refuse" ? 'The plugin\'s takeover setting is "refuse".' : "This backend has no takeover.";
-			throw new Error(`${msg}. ${mode}${await foregroundUnblock(ctx, windowId, true)}`);
+			const recovery = await foregroundUnblock(ctx, windowId, wpfRefusal
+				? { wpfClick: { session: s, args: clickArgs } }
+				: { manual: true });
+			throw new Error(`${msg}. ${mode}${recovery}`);
 		}
 		if (!msg.startsWith(BG) || opts.takeover !== undefined) {
 			const front = await openedByTakeover(ctx, target, msg);
@@ -1264,7 +1315,7 @@ const TOOLS = [
 			refusePointerMenu(s, "click", o);
 			refuseMenuPress(s, o);
 			const [p] = await framePoints(s, ctx, a, [a]);
-			return input(ctx, s, "click", a.target, o, opts => s.click(a.target, p.x, p.y, opts));
+			return input(ctx, s, "click", a.target, o, opts => s.click(a.target, p.x, p.y, opts), a);
 		},
 	),
 	tool(
@@ -1516,9 +1567,9 @@ const TOOLS = [
 				});
 			}
 			try {
-				return await input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts));
+				return await input(ctx, s, "element_click", "element", o, opts => s.axClick(a.ref, opts), a);
 			} catch (error) {
-				const plain = (o.button ?? "left") === "left" && (o.count ?? 1) === 1 && !o.modifiers?.length && o.menu === undefined && o.takeover === undefined;
+				const plain = plainPrimaryClick(o) && o.takeover === undefined;
 				if (!plain || !/occluded or outside the exact target/.test(error?.message ?? "")) throw error;
 				const label = `element_click on ${a.ref}: its centre is covered or outside its window, so the element was pressed through accessibility instead`;
 				const lines = await watchAction(ctx, label, refTargets.get(a.ref), () => s.axPerform(a.ref, "press"));

@@ -36,3 +36,30 @@ test("explicit takeover refusal gives a route appropriate to the clicked element
 		await shutdown(10);
 	}
 });
+
+test("#50 the refuse setting explains a covered WPF click when takeover is omitted", async () => {
+	const refusal = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch.exe;;fixture]) drops background mouse_click events: " +
+		"WPF ignores posted pointer and text input, and posted keys unless it owns the foreground; no input was sent";
+	const clicks = [];
+	class WpfSession extends Session {
+		async axAttributes() { return [["FrameworkId", "STRING(WPF)"]]; }
+		async axNode() { return { enabled: true }; }
+		async listWindows() {
+			return [{ id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: true }, { id: "1", focused: false }];
+		}
+		async axClick(ref, opts) {
+			clicks.push([ref, opts]);
+			throw new Error(refusal);
+		}
+	}
+	useNative({ DesktopSession: WpfSession });
+	try {
+		await assert.rejects(callTool("element_click", { ref: "e1" }, { requestId: 1 }), {
+			message: `${refusal}. The plugin's takeover setting is "refuse". ` +
+				'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
+		});
+		assert.deepEqual(clicks, [["e1", {}]]);
+	} finally {
+		await shutdown(10);
+	}
+});
