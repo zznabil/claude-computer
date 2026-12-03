@@ -103,3 +103,42 @@ test("#50 a WPF value-setting fallback under refuse diagnoses its plain click", 
 		await shutdown(10);
 	}
 });
+
+test("Gecko UI Automation press and value writes honor refuse before invoking the provider", async () => {
+	let foreground;
+	let value = "before";
+	const calls = [];
+	class GeckoSession extends Session {
+		async listWindows() {
+			return [
+				{ id: "1", title: "Waterfox scratch", app: "Waterfox", pid: 5, focused: foreground === "1" },
+				{ id: "2", title: "Cover", app: "Scratch", pid: 6, focused: foreground === "2" },
+			];
+		}
+		async axAttributes() {
+			return [["FrameworkId", "STRING(Gecko)"], ["IsKeyboardFocusable", "BOOL(true)"]];
+		}
+		async axQuery() { return [{ ref: "e1", role: "textfield" }]; }
+		async axNode() { return { enabled: true, value }; }
+		async axPerform(ref, action) { calls.push(["press", ref, action]); }
+		async axSetValue(ref, wanted) { calls.push(["write", ref, wanted]); value = wanted; }
+	}
+	useNative({ DesktopSession: GeckoSession });
+	try {
+		const invoke = (name, args) => callTool(name, args, {});
+		await invoke("ax_find", { target: "1" });
+		for (foreground of ["2", undefined]) {
+			await assert.rejects(invoke("element_press", { ref: "e1" }), /accessibility press can bring its window to the foreground.*Ask the user to bring id 1 .* before retrying\.$/);
+			await assert.rejects(invoke("element_set_value", { ref: "e1", value: "new" }), /accessibility value write can bring its window to the foreground.*Ask the user to bring id 1 .* before retrying\.$/);
+		}
+		assert.deepEqual(calls, []);
+		assert.equal(value, "before");
+
+		foreground = "1";
+		await invoke("element_press", { ref: "e1" });
+		await invoke("element_set_value", { ref: "e1", value: "new" });
+		assert.deepEqual(calls, [["press", "e1", "press"], ["write", "e1", "new"]]);
+	} finally {
+		await shutdown(10);
+	}
+});

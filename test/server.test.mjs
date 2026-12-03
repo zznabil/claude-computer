@@ -1723,3 +1723,96 @@ test("#23 observe seeds a baseline and region cannot be requested with changes",
 		target: "7", changes: true, region: { x: 0, y: 0, width: 10, height: 10 },
 	}), /changes and region cannot be combined/);
 });
+
+test("#54 Gecko background clicks use a checked point and never activate a covering button or a row's child", async () => {
+	await chromiumClickFixture();
+	const row = { ...webButton, role: "listitem" };
+	const child = { ref: "e3", role: "button", enabled: true, actions: ["press"] };
+	impl.axAttributes = async () => [["FrameworkId", "STRING(Gecko)"], ["IsEnabled", "BOOL(true)"]];
+	impl.axNode = async () => row;
+	impl.axElementAt = async (_scope, x) => x === 150 ? row : child;
+	assert.match(await run("element_click", { ref: row.ref, takeover: false }), /^element_click: sent/);
+	assert.deepEqual(called("click"), [["click", "1", 25, 28, { takeover: false }]]);
+
+	impl.axElementAt = async () => child;
+	for (const takeover of [false, true]) {
+		await assert.rejects(start("element_click", { ref: row.ref, takeover }), {
+			message: "InputFailed: no checked pointer point reaches the Gecko element. Ask the user to click the intended control manually.",
+		});
+	}
+	assert.equal(called("click").length, 1);
+	assert.equal(called("axClick").length, 0);
+	assert.equal(called("axPerform").length, 0);
+});
+
+test("#55 disabled Gecko elements cannot dispatch pointer input or invoke UI Automation", async () => {
+	await chromiumClickFixture();
+	impl.axAttributes = async () => [["FrameworkId", "STRING(Gecko)"], ["IsEnabled", "BOOL(false)"]];
+	for (const [name, args] of [
+		["element_click", { ref: "e1", takeover: false }],
+		["element_click", { ref: "e1", takeover: true }],
+		["element_press", { ref: "e1" }],
+	]) {
+		await assert.rejects(start(name, args), { message: "InputFailed: the Gecko element is disabled. Wait for it to become enabled." });
+	}
+	for (const method of ["click", "axClick", "axPerform", "raiseWindow"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#57 Gecko readback confirms a late accessibility write without replaying it", async () => {
+	await chromiumClickFixture();
+	impl.axAttributes = async () => [["FrameworkId", "STRING(Gecko)"]];
+	let written = false;
+	let staleRead = true;
+	impl.axNode = async () => {
+		const node = { ...webButton, role: "textfield", value: written && !staleRead ? "New" : "old" };
+		if (written) staleRead = false;
+		return node;
+	};
+	impl.axSetValue = async () => {
+		written = true;
+		throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+	};
+	assert.equal(await run("element_set_value", { ref: "e1", value: "New" }), "value set on e1; verified with accessibility");
+	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "New"]]);
+	for (const method of ["axClick", "click", "keyChord", "typeText"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#57 a timed-out Gecko write tells the caller to inspect before retrying", async () => {
+	await chromiumClickFixture();
+	impl.axAttributes = async () => [["FrameworkId", "STRING(Gecko)"]];
+	impl.axSetValue = never;
+	const reply = await run("element_set_value", { ref: "e1", value: "New" });
+	assert.match(reply, /^ValueUnconfirmed: Gecko did not confirm the accessibility write\./);
+	assert.match(reply, /Inspect the intended field before retrying\.$/);
+	assert.equal(called("axSetValue").length, 1);
+	assert.equal(called("typeText").length, 0);
+});
+
+test("#58 Gecko typing requires the requested element to hold focus", async () => {
+	await chromiumClickFixture("1");
+	let focusable = false;
+	const id = "ARRAY(42, 1, 4, -1)";
+	impl.axAttributes = async ref => [
+		["FrameworkId", "STRING(Gecko)"],
+		["IsKeyboardFocusable", focusable ? "BOOL(true)" : "BOOL(false)"],
+		["RuntimeId", ref === "e1" || ref === "e4" ? id : "ARRAY(42, 1, 4, -2)"],
+	];
+	impl.axFocus = async () => undefined;
+	impl.axFocused = async () => ({ ref: "e3" });
+	impl.typeText = async () => undefined;
+	const args = { ref: "e1", text: "new", takeover: true };
+	await assert.rejects(start("element_type", args), /cannot be confirmed keyboard-focusable/);
+	assert.equal(called("axFocus").length, 0);
+
+	focusable = true;
+	await assert.rejects(start("element_type", args), {
+		message: "InputFailed: Gecko did not focus the requested element. Ask the user to type into the intended field manually.",
+	});
+	assert.equal(called("typeText").length, 0);
+	impl.axFocused = async () => ({ ref: "e4" }); // Same UIA element in a different ref scope.
+	assert.match(await run("element_type", args), /^element_type: sent/);
+	assert.deepEqual(called("typeText"), [["typeText", "1", "new", { takeover: true }]]);
+	assert.equal(called("axType").length, 0);
+});

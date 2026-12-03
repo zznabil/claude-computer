@@ -1,0 +1,107 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>__DOGFOOD_TITLE__</title>
+<style>
+  body { margin: 0; padding: 16px 22px; color: #142335; background: #edf4fa; font: 16px system-ui, sans-serif; }
+  main { max-width: 710px; }
+  h1 { margin: 0 0 12px; font-size: 25px; }
+  section { display: flex; align-items: center; gap: 14px; margin: 10px 0; }
+  button, input, a { padding: 7px 10px; font: inherit; white-space: nowrap; }
+  input { width: 155px; }
+  label { display: block; font-size: 14px; }
+  ul { margin: 9px 0; padding: 4px 0; width: 420px; border: 1px solid #183e55; }
+  li { display: flex; align-items: center; justify-content: center; height: 48px; }
+  #plain { background: rgb(20,170,91); color: #08190f; min-width: 154px; border: 1px solid #0d6138; }
+  #child { background: #ffd478; }
+  #stack { position: relative; width: 230px; height: 44px; }
+  #covered, #overlay { position: absolute; box-sizing: border-box; }
+  #covered { inset: 0; width: 100%; background: #86c3fb; text-align: left; }
+  #overlay { top: 4px; bottom: 4px; left: 54px; right: 18px; background: #ec8a87; }
+  #stack.full #overlay { inset: 0; }
+  #status { font-family: monospace; height: 19px; }
+</style>
+<main id="jump-destination">
+  <h1>Waterfox local dogfood</h1>
+  <section aria-label="Dogfood actions">
+    <button id="plain">Dogfood Button</button>
+    <button id="press">Dogfood Press</button>
+    <a id="jump" href="#jump-destination">Dogfood Link</a>
+    <button id="disabled" disabled>Dogfood Disabled</button>
+  </section>
+  <section aria-label="Dogfood inputs">
+    <label>Dogfood Value <input id="value" autocomplete="off"></label>
+    <div role="group" aria-label="Dogfood Typing Container"><label>Dogfood Type <input id="typing" autocomplete="off"></label></div>
+    <label>Dogfood Decoy <input id="decoy" autocomplete="off"></label>
+  </section>
+  <ul id="list" aria-label="Dogfood List">
+    <li id="row" aria-label="Dogfood Row"><button id="child">Dogfood Child</button></li>
+  </ul>
+  <div id="stack">
+    <button id="covered">Dogfood Covered</button>
+    <button id="overlay">Dogfood Overlay</button>
+  </div>
+  <p id="status">Ready</p>
+</main>
+<script>
+const ids = ["plain", "press", "jump", "disabled", "value", "typing", "decoy", "list", "row", "child", "covered", "overlay"];
+const el = id => document.getElementById(id);
+const latest = [];
+let trial = -1;
+let sequence = 0;
+let sending = false;
+let resetting = false;
+let dirty = false;
+
+function state() {
+  const rects = Object.fromEntries(ids.map(id => {
+    const rect = el(id).getBoundingClientRect();
+    return [id, [rect.x, rect.y, rect.width, rect.height]];
+  }));
+  return { trial, sequence: ++sequence, events: latest.slice(-40), title: document.title,
+    active: document.activeElement.id || document.activeElement.tagName,
+    focused: document.hasFocus(), visibility: document.visibilityState, hash: location.hash,
+    vals: Object.fromEntries(["value", "typing", "decoy"].map(id => [id, el(id).value])),
+    rects, screen: [screenX, screenY, devicePixelRatio], userAgent: navigator.userAgent };
+}
+async function report() {
+  if (sending) { dirty = true; return; }
+  sending = true;
+  dirty = false;
+  try { await fetch("/state", { method: "POST", body: JSON.stringify(state()) }); }
+  catch {}
+  finally { sending = false; if (dirty) queueMicrotask(report); }
+}
+function record(e) {
+  if (resetting) return;
+  const target = e.target.id || e.target.tagName || "window";
+  latest.push({type: e.type, id: target, detail: e.detail, key: e.key, data: e.data,
+    trusted: e.isTrusted, focused: document.hasFocus()});
+  if (e.type === "click") el("status").textContent = "Clicked " + target + " (" + latest.length + ")";
+  report();
+}
+for (const event of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "keydown", "keyup", "input", "focusin", "focusout"]) {
+  document.addEventListener(event, record, true);
+}
+for (const event of ["hashchange", "focus", "blur"]) window.addEventListener(event, record);
+async function poll() {
+  try {
+    const c = await (await fetch("/control", { cache: "no-store" })).json();
+    if (c.trial !== trial) {
+      resetting = true;
+      trial = c.trial;
+      for (const id of ["value", "typing", "decoy"]) el(id).value = c.vals?.[id] || "";
+      history.replaceState(null, "", location.pathname);
+      el("stack").classList.toggle("full", c.full === true);
+      if (c.focus) el(c.focus).focus();
+      else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      latest.length = 0;
+      el("status").textContent = "Ready " + trial;
+      resetting = false;
+      report();
+    }
+  } catch {}
+  setTimeout(poll, 90);
+}
+poll();
+setInterval(report, 240);
+</script>
