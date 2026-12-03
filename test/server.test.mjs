@@ -1723,3 +1723,263 @@ test("#23 observe seeds a baseline and region cannot be requested with changes",
 		target: "7", changes: true, region: { x: 0, y: 0, width: 10, height: 10 },
 	}), /changes and region cannot be combined/);
 });
+
+async function geckoClickFixture(initialFront) {
+	await chromiumClickFixture(initialFront);
+	const root = { ref: "e10", role: "window" };
+	impl.axParent = async ref => ref === root.ref ? null : root;
+	impl.axAttributes = async ref => ref === root.ref
+		? [["NativeWindowHandle", "I4(1)"], ["ProcessId", "I4(51)"]]
+		: [["FrameworkId", "STRING(Gecko)"]];
+}
+
+test("#54 Gecko background clicks use a checked point and never activate a covering button or a row's child", async () => {
+	await geckoClickFixture();
+	const row = { ...webButton, role: "listitem" };
+	const child = { ref: "e3", role: "button", enabled: true, actions: ["press"] };
+	impl.axNode = async () => row;
+	impl.axElementAt = async (_scope, x) => x === 150 ? row : child;
+	assert.match(await run("element_click", { ref: row.ref, takeover: false }), /^element_click: sent/);
+	assert.deepEqual(called("click"), [["click", "1", 25, 28, { takeover: false }]]);
+
+	impl.axElementAt = async () => child;
+	for (const takeover of [false, true]) {
+		await assert.rejects(start("element_click", { ref: row.ref, takeover }), {
+			message: "InputFailed: no checked pointer point reaches the Gecko element. Ask the user to click the intended control manually.",
+		});
+	}
+	assert.equal(called("click").length, 1);
+	assert.equal(called("axClick").length, 0);
+	assert.equal(called("axPerform").length, 0);
+});
+
+test("Gecko group clicks avoid an actionable child image in both pointer modes", async () => {
+	await geckoClickFixture();
+	const group = { ...webButton, role: "group", actions: ["press", "invoke"] };
+	const image = { ref: "e5", role: "image", enabled: true, actions: ["press", "invoke"] };
+	const parent = impl.axParent;
+	const attributes = impl.axAttributes;
+	let full = false;
+	impl.axNode = async () => group;
+	impl.axParent = async ref => ref === image.ref ? group : parent(ref);
+	impl.axAttributes = async ref => [
+		...await attributes(ref),
+		["IsKeyboardFocusable", ref === image.ref ? "BOOL(false)" : "BOOL(true)"],
+		["AriaRole", ref === group.ref ? "STRING(group)" : "STRING(image)"],
+	];
+	impl.axElementAt = async (_scope, x) => full || x >= 174 ? image : group;
+	impl.axPerform = async () => undefined;
+
+	for (const takeover of [false, true])
+		assert.match(await run("element_click", { ref: group.ref, takeover }), /^element_click: sent/);
+	const clicks = [
+		["click", "1", 25, 28, { takeover: false }],
+		["click", "1", 25, 28, { takeover: true }],
+	];
+	assert.deepEqual(called("click"), clicks);
+
+	full = true;
+	for (const takeover of [false, true])
+		await assert.rejects(start("element_click", { ref: group.ref, takeover }),
+			/no checked pointer point reaches the Gecko group itself\. Use element_press on e1 with its window in the foreground\./);
+	assert.deepEqual(called("click"), clicks);
+	assert.equal(called("axClick").length, 0);
+	assert.equal(called("axPerform").length, 0);
+
+	await impl.raiseWindow("1");
+	assert.match(await run("element_press", { ref: group.ref }), /^press performed on e1/);
+	assert.deepEqual(called("axPerform"), [["axPerform", group.ref, "press", undefined]]);
+});
+
+test("#55 disabled Gecko elements cannot dispatch pointer input or invoke UI Automation", async () => {
+	await geckoClickFixture();
+	const attributes = impl.axAttributes;
+	impl.axAttributes = async ref => [...await attributes(ref), ["IsEnabled", "BOOL(false)"]];
+	for (const [name, args] of [
+		["element_click", { ref: "e1", takeover: false }],
+		["element_click", { ref: "e1", takeover: true }],
+		["element_press", { ref: "e1" }],
+	]) {
+		await assert.rejects(start(name, args), { message: "InputFailed: the Gecko element is disabled. Wait for it to become enabled." });
+	}
+	for (const method of ["click", "axClick", "axPerform", "raiseWindow"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#57 Gecko readback confirms a late accessibility write without replaying it", async () => {
+	await geckoClickFixture();
+	let written = false;
+	let staleRead = true;
+	impl.axNode = async () => {
+		const node = { ...webButton, role: "textfield", value: written && !staleRead ? "New" : "old" };
+		if (written) staleRead = false;
+		return node;
+	};
+	impl.axSetValue = async () => {
+		written = true;
+		throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+	};
+	assert.equal(await run("element_set_value", { ref: "e1", value: "New" }), "value set on e1; verified with accessibility");
+	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "New"]]);
+	for (const method of ["axClick", "click", "keyChord", "typeText"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#57 a timed-out Gecko write tells the caller to inspect before retrying", async () => {
+	await geckoClickFixture();
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "old" });
+	impl.axSetValue = never;
+	const reply = await run("element_set_value", { ref: "e1", value: "New" });
+	assert.match(reply, /^ValueUnconfirmed: Gecko did not confirm the accessibility write\./);
+	assert.match(reply, /Inspect the intended field before retrying\.$/);
+	assert.equal(called("axSetValue").length, 1);
+	assert.equal(called("typeText").length, 0);
+});
+
+test("#58 Gecko typing requires the requested element to hold focus", async () => {
+	await geckoClickFixture("1");
+	let focusable = false;
+	const id = "ARRAY(42, 1, 4, -1)";
+	const attributes = impl.axAttributes;
+	impl.axAttributes = async ref => [
+		...await attributes(ref),
+		["IsKeyboardFocusable", focusable ? "BOOL(true)" : "BOOL(false)"],
+		["RuntimeId", ref === "e1" || ref === "e4" ? id : "ARRAY(42, 1, 4, -2)"],
+	];
+	impl.axFocus = async () => undefined;
+	impl.axFocused = async () => ({ ref: "e3" });
+	impl.typeText = async () => undefined;
+	const args = { ref: "e1", text: "new", takeover: true };
+	await assert.rejects(start("element_type", args), /cannot be confirmed keyboard-focusable/);
+	assert.equal(called("axFocus").length, 0);
+
+	focusable = true;
+	await assert.rejects(start("element_type", args), {
+		message: "InputFailed: Gecko did not focus the requested element. Ask the user to type into the intended field manually.",
+	});
+	assert.equal(called("typeText").length, 0);
+	impl.axFocused = async () => ({ ref: "e4" }); // Same UIA element in a different ref scope.
+	assert.match(await run("element_type", args), /^element_type: sent/);
+	assert.deepEqual(called("typeText"), [["typeText", "1", "new", { takeover: true }]]);
+	assert.equal(called("axType").length, 0);
+});
+
+test("Gecko link content clicks its link only when the link is requested", async () => {
+	await geckoClickFixture("1");
+	const link = { ...webButton, role: "link", actions: ["press", "invoke"] };
+	const image = { ...webButton, ref: "e5", role: "image", actions: ["press", "invoke"] };
+	const label = { ...webButton, ref: "e6", role: "group", actions: ["press", "invoke"] };
+	const labelImage = { ...image, ref: "e7" };
+	const parent = impl.axParent;
+	const attributes = impl.axAttributes;
+	let imageFocusable = true;
+	impl.axParent = async ref => ref === image.ref ? link : ref === labelImage.ref ? label : parent(ref);
+	impl.axAttributes = async ref => [
+		...await attributes(ref),
+		["IsKeyboardFocusable", ref === image.ref && !imageFocusable ? "BOOL(false)" : "BOOL(true)"],
+		["AriaRole", ref === label.ref ? "STRING()" : "STRING(image)"],
+	];
+	impl.axNode = async ref => [image, label, labelImage, link].find(node => node.ref === ref);
+	impl.axElementAt = async () => image;
+	impl.axPerform = async () => undefined;
+
+	for (const name of ["element_click", "element_press"]) {
+		await assert.rejects(start(name, { ref: image.ref }), /belongs to link e1.*use element_press on e1/);
+		for (const ref of [label.ref, labelImage.ref])
+			await assert.rejects(start(name, { ref }), /does not expose a distinct activation target.*manually/);
+	}
+	assert.equal(called("click").length, 0);
+	assert.equal(called("axPerform").length, 0);
+	imageFocusable = false;
+	assert.match(await run("element_press", { ref: link.ref }), /^press performed on e1/);
+	for (const takeover of [false, true])
+		assert.match(await run("element_click", { ref: link.ref, takeover }), /^element_click: sent/);
+	assert.equal(called("click").length, 2);
+});
+
+for (const role of ["image", "group"]) {
+	test(`Gecko can click and invoke an independently actionable ${role}`, async () => {
+		await geckoClickFixture("1");
+		const node = { ...webButton, role, actions: ["press", "invoke", "scrollintoview"] };
+		const layout = { ref: "e12", role: "group", actions: ["scrollintoview"] };
+		const caption = { ref: "e13", role: "statictext", childCount: 0, actions: node.actions };
+		const document = { ref: "e14", role: "textarea" };
+		const tabs = { ref: "e15", role: "group", actions: ["press", "invoke"] };
+		const parent = impl.axParent;
+		const attributes = impl.axAttributes;
+		const parents = { [node.ref]: layout, [caption.ref]: node, [layout.ref]: document, [document.ref]: tabs };
+		impl.axParent = async ref => parents[ref] ?? parent(ref);
+		impl.axAttributes = async ref => [
+			...await attributes(ref),
+			["AriaRole", ref === node.ref ? `STRING(${role})` : ref === document.ref ? "STRING(document)" : "STRING()"],
+			["AutomationId", "STRING()"],
+			["IsKeyboardFocusable", "BOOL(false)"],
+		];
+		impl.axNode = async () => node;
+		impl.axElementAt = async () => role === "image" ? node : caption;
+		impl.axPerform = async () => undefined;
+
+		assert.match(await run("element_press", { ref: node.ref }), /^press performed on e1/);
+		assert.match(await run("element_click", { ref: node.ref, takeover: false }), /^element_click: sent/);
+		assert.deepEqual(called("axPerform"), [["axPerform", node.ref, "press", undefined]]);
+		assert.equal(called("click").length, 1);
+		assert.equal(called("axClick").length, 0);
+	});
+}
+
+test("Gecko rejects definite write refusals and recognizes an already satisfied value", async () => {
+	await geckoClickFixture("1");
+	const args = { ref: "e1", value: "new" };
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "retained" });
+	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed: Cannot call SetValue on read only value"); };
+	await assert.rejects(start("element_set_value", args), /AxUnsupported: the Gecko field is read-only/);
+	assert.equal(await run("element_set_value", { ...args, value: "retained" }), "e1 already has the requested value. No write was needed.");
+
+	impl.axSetValue = async () => { throw new Error("AxFailed: field has no writable value pattern"); };
+	await assert.rejects(start("element_set_value", args), /AxUnsupported: this Gecko control does not expose a writable value/);
+	impl.axNode = async () => webButton;
+	await assert.rejects(start("element_set_value", args), /AxUnsupported: this Gecko control does not expose a writable value/);
+	assert.equal(called("axSetValue").length, 2);
+});
+
+test("a user stop takes priority over a confirmed Gecko value during verification", async () => {
+	await geckoClickFixture("1");
+	let written = false;
+	impl.axNode = async () => {
+		if (written) sessions[0].escapeStops++;
+		return { ...webButton, role: "textfield", value: written ? "new" : "old" };
+	};
+	impl.axSetValue = async () => {
+		written = true;
+		throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+	};
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "new" }), {
+		message: "UserStopped: the user pressed Escape to stop computer input. The value write may have applied. Stop using the computer, tell the user what you did and what remains, and continue only if they ask.",
+	});
+	assert.equal(called("axSetValue").length, 1);
+});
+
+test("a native cancellation during Gecko verification propagates unchanged", async () => {
+	await geckoClickFixture("1");
+	const reading = deferred();
+	let rejectRead;
+	let written = false;
+	impl.axNode = async () => {
+		if (!written) return { ...webButton, role: "textfield", value: "old" };
+		reading.resolve();
+		return new Promise((_, reject) => { rejectRead = reject; });
+	};
+	impl.axSetValue = async () => {
+		written = true;
+		throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+	};
+	sessions[0].cancel = () => rejectRead?.(new Error("Cancelled: native request was cancelled"));
+	const id = ++nextId;
+	const result = assert.rejects(start("element_set_value", { ref: "e1", value: "new" }, id), {
+		message: "Cancelled: native request was cancelled",
+	});
+	await reading.promise;
+	cancelRequest(id);
+	await result;
+	assert.equal(called("axSetValue").length, 1);
+});

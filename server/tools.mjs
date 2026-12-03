@@ -110,7 +110,7 @@ const noteRefs = (target, refs) => {
 };
 
 /** Resolve a Windows AX node through native handles on its ancestors. */
-async function owningAxWindow(s, node, attributes, windows, { keepUnlisted = false } = {}) {
+async function owningAxWindow(s, node, attributes, windows, { keepUnlisted = false, verifyPid = false } = {}) {
 	if (!windows?.length) return;
 	const listed = new Map(windows.map(window => [String(window.id), window]));
 	const hitTitle = node.title;
@@ -119,7 +119,10 @@ async function owningAxWindow(s, node, attributes, windows, { keepUnlisted = fal
 		const handle = attributes.find(([name]) => name === "NativeWindowHandle")?.[1];
 		const id = /^I4\(([1-9]\d*)\)$/.exec(handle ?? "")?.[1];
 		const window = listed.get(id);
-		if (window) return { id, window };
+		if (window) {
+			const pid = /^I4\(([1-9]\d*)\)$/.exec(axAttribute(attributes, "ProcessId") ?? "")?.[1];
+			return !verifyPid || (pid && Number(pid) === window.pid) ? { id, window } : undefined;
+		}
 		// Child controls can have HWNDs too. Only an AX window or popup marks a distinct surface.
 		if (keepUnlisted && id && ["window", "dialog", "popup"].includes(node.role)) {
 			const rawClass = attributes.find(([name]) => name === "ClassName")?.[1];
@@ -271,12 +274,14 @@ function valueText(value) {
 }
 
 /** The user's physical Escape stops takeover input; refuse the next input call once so the agent stops and reports. */
-function checkEscape(s) {
+function checkEscape(s, writeStarted = false) {
 	const stops = s.escapeStops;
 	if (stops > escapeSeen) {
 		escapeSeen = stops;
 		throw new Error(
-			"UserStopped: the user pressed Escape to stop computer input. Nothing was sent. Stop using the computer, tell the user what you did and what remains, and continue only if they ask.",
+			"UserStopped: the user pressed Escape to stop computer input. " +
+			(writeStarted ? "The value write may have applied. " : "Nothing was sent. ") +
+			"Stop using the computer, tell the user what you did and what remains, and continue only if they ask.",
 		);
 	}
 }
@@ -320,7 +325,7 @@ const RAISE_REFUSED = /refused to raise window[^\n]*foreground lock/;
 /** The native AX guard refuses before calling the UI Automation provider. */
 const AX_FOREGROUND_REFUSED = /^BackgroundUnavailable: window (\d+)( \([^\r\n]*\))? can take foreground during UI Automation actions; no action was sent; use coordinate input instead$/;
 const WPF_CLICK_REFUSED = /^BackgroundUnavailable: window (\d+)(?: \([^\r\n]*\))? drops background mouse_click events: WPF ignores posted [^\r\n]*; no input was sent$/;
-const FOREGROUND_ONLY_INPUT = /\b(?:Chrome_WidgetWin(?:_\d+)?|Chromium|WebView2)\b|focusing it would bring the window to the front/i;
+const FOREGROUND_ONLY_INPUT = /\b(?:Chrome_WidgetWin(?:_\d+)?|Chromium|WebView2)\b|Gecko element needs system keystrokes|focusing it would bring the window to the front/i;
 /** Pauses before each retry of a refused activation; two retries. */
 const ACTIVATE_RETRY_MS = [250, 750];
 const plainPrimaryClick = ({ button = "left", count = 1, modifiers, menu }) =>
@@ -626,33 +631,91 @@ const DISABLED_CLICK = "InputFailed: the element is disabled; no input was sent.
 const UNCOVER_CLICK = "InputFailed: no checked pointer point reaches the Chromium element; no input was sent. Expose the element and retry element_click.";
 // Chromium's synchronous UIA result can still be the previous hit while its renderer checks the new point.
 const CHROMIUM_HIT_SETTLE_MS = 50;
-const CHROMIUM_PASSIVE_ROLES = new Set(["statictext", "image", "icon"]);
+const PASSIVE_HIT_ROLES = new Set(["statictext", "image", "icon"]);
+const axAttribute = (attributes, name) => attributes.find(([key]) => key === name)?.[1];
+const windowsAxAttributes = (s, ref) => s.capabilities.backend === "win32" ? s.axAttributes(ref) : [];
+const isGecko = attributes => axAttribute(attributes, "FrameworkId") === "STRING(Gecko)";
+const GECKO_DISABLED = "InputFailed: the Gecko element is disabled. Wait for it to become enabled.";
+
+async function enabledGeckoNode(s, ref, attributes) {
+	if (axAttribute(attributes, "IsEnabled") === "BOOL(false)") throw new Error(GECKO_DISABLED);
+	const node = await s.axNode(ref);
+	if (node.enabled === false) throw new Error(GECKO_DISABLED);
+	return node;
+}
+
+/** Resolve Gecko's inherited Invoke on direct link content or a group's anonymous text. */
+async function geckoContentOwner(s, node, ownerRole) {
+	if (!PASSIVE_HIT_ROLES.has(node?.role) || node.enabled === false ||
+		!node.actions?.every(action => ["press", "invoke", "scrollintoview"].includes(action))) return;
+	// Gecko advertises Invoke on both passive and independently clickable images
+	// under a group. Keep those hits distinct and let the caller look for exposed points.
+	if (ownerRole === "group" && (node.role !== "statictext" || node.childCount !== 0)) return;
+	const attributes = await s.axAttributes(node.ref);
+	if (axAttribute(attributes, "IsKeyboardFocusable") !== "BOOL(false)") return;
+	if (ownerRole === "group" && (axAttribute(attributes, "AutomationId") !== "STRING()" ||
+		axAttribute(attributes, "AriaRole") !== "STRING()")) return;
+	const parent = await s.axParent(node.ref);
+	if (parent?.role === ownerRole) return parent;
+}
+
+/** Ignore layout wrappers when looking for an ancestor that owns activation. */
+async function geckoActivationAncestor(s, node) {
+	const seen = new Set([node.ref]);
+	for (let parent = await s.axParent(node.ref); parent?.ref && !seen.has(parent.ref); parent = await s.axParent(parent.ref)) {
+		// Gecko's UIA text pattern can make a web document read as a textarea.
+		if (["document", "window", "dialog"].includes(parent.role) ||
+			(parent.role === "textarea" && axAttribute(await s.axAttributes(parent.ref), "AriaRole") === "STRING(document)")) return;
+		if (["link", "button", "checkbox", "radio"].includes(parent.role) || parent.actions?.includes("invoke"))
+			return parent;
+		seen.add(parent.ref);
+	}
+}
+
+async function requireGeckoActivationTarget(s, node, attributes) {
+	if (!PASSIVE_HIT_ROLES.has(node.role) && node.role !== "group") return;
+	const ancestor = await geckoActivationAncestor(s, node);
+	if (ancestor?.role === "link" && ancestor.enabled === true)
+		throw new Error(`InputFailed: this Gecko element belongs to link ${ancestor.ref}. Bring its window to the foreground and use element_press on ${ancestor.ref} to open the link.`);
+	// Gecko can put Invoke on labels and nested images. An untyped group may be
+	// a label even when focusable. Accept an explicit group or image with its
+	// own advertised action and no ancestor that can own that action.
+	// An associated HTML label with role="group" can still look like an
+	// actionable group because these UIA attributes omit its label association.
+	const explicitGroup = node.role === "group" && axAttribute(attributes, "AriaRole") === "STRING(group)";
+	if (!ancestor && (node.role === "image" || explicitGroup) && node.actions?.some(action => action === "invoke" || action === "press"))
+		return;
+	throw new Error("InputFailed: Gecko does not expose a distinct activation target for this element. Ask the user to activate the intended control manually.");
+}
 const runtimeId = attributes => attributes.find(([name, value]) =>
 	name === "RuntimeId" && /^ARRAY\(-?\d+(?:, -?\d+)*\)$/.test(value))?.[1];
 
-function checkClickReady(ctx, s) {
+function checkInputReady(ctx, s) {
 	if (ctx.cancelled || ctx.over || performance.now() >= ctx.deadline)
-		throw new Error("Cancelled: element_click stopped before sending pointer input");
+		throw new Error(`Cancelled: ${ctx.name} stopped before sending ${ctx.name === "element_click" ? "pointer input" : "input"}`);
 	checkEscape(s);
 }
 
 /** Find an integer screen point that UI Automation resolves to this element or its passive content. */
-async function chromiumClickPoint(ctx, s, ref, attributes, bounds) {
-	const scope = refTargets.get(ref);
-	// Refs are scoped by the addon. A ref returned outside a tree (e.g. ax_element_at) may use a different scope.
-	const id = scope === undefined ? runtimeId(attributes) : undefined;
+async function checkedClickPoint(ctx, s, node, ref, attributes, bounds, disabledError, target) {
+	const gecko = isGecko(attributes);
+	const scope = gecko ? target : refTargets.get(ref);
+	// Refs are scoped by the addon; Gecko may be hit-tested in a different scope than the original lookup.
+	const id = gecko || scope === undefined ? runtimeId(attributes) : undefined;
 	const hitsElement = async (x, y) => {
-		checkClickReady(ctx, s);
+		checkInputReady(ctx, s);
 		const seen = new Set();
 		let hit = await s.axElementAt(scope ?? "desktop", x, y);
+		if (gecko && (node.role === "link" || node.role === "group"))
+			hit = await geckoContentOwner(s, hit, node.role) ?? hit;
 		while (hit?.ref && !seen.has(hit.ref)) {
 			if (hit.ref === ref || (id && runtimeId(await s.axAttributes(hit.ref)) === id)) {
-				if (hit.enabled === false) throw new Error(DISABLED_CLICK);
+				if (hit.enabled === false) throw new Error(disabledError);
 				return true;
 			}
 			// A separate control owns the hit even when disabled or when its label was hit.
 			// A group may wrap passive content if it has no action of its own.
-			const passive = CHROMIUM_PASSIVE_ROLES.has(hit.role) || (seen.size > 0 && hit.role === "group");
+			const passive = PASSIVE_HIT_ROLES.has(hit.role) || (!gecko && seen.size > 0 && hit.role === "group");
 			if (!passive || !hit.actions?.every(action => action === "scrollintoview")) return false;
 			seen.add(hit.ref);
 			hit = await s.axParent(hit.ref);
@@ -676,24 +739,35 @@ async function chromiumClickPoint(ctx, s, ref, attributes, bounds) {
 
 const exactWindow = (a, b) => !!a && !!b && String(a.id) === String(b.id) && a.pid !== undefined && a.pid === b.pid;
 
-/** The addon checks the native window again when it sends. Check the Chromium content after activation, in that window's current frame. */
-async function clickChromium(ctx, s, probe, ref, attributes, windows, target, opts) {
-	const owner = windows?.find(w => String(w.id) === target);
+async function browserWindow(ctx, s, ref, attributes) {
+	const probe = await getProbe(ctx).catch(() => undefined);
+	const windows = probe && await snapshotWindows(probe);
+	const scope = refTargets.get(ref);
+	// A subtree read can return a ref even when the caller supplied a different window ID.
+	const gecko = isGecko(attributes);
+	const target = !gecko && /^[1-9]\d*$/.test(scope ?? "") ? scope
+		: (await owningAxWindow(s, { ref }, attributes, windows, { verifyPid: gecko }))?.id;
+	return { probe, target, owner: windows?.find(w => String(w.id) === target), windows };
+}
+
+/** Check the HWND and PID before input. Takeover also requires that exact window to own foreground. */
+async function withBrowserWindow(ctx, s, engine, { probe, target, owner }, opts, send) {
 	if (!owner)
-		throw new Error("InputFailed: the Chromium element's window could not be identified; no input was sent. Find the element again in its window.");
+		throw new Error(`InputFailed: the ${engine} element's window could not be identified; no input was sent. Find the element again in its window.`);
 	const current = await snapshotWindows(probe);
-	if (!current?.some(w => exactWindow(w, owner)))
-		throw new Error("InputFailed: the Chromium element's window is no longer available; no input was sent. Find the element again in its window.");
+	const window = current?.find(w => exactWindow(w, owner));
+	if (!window)
+		throw new Error(`InputFailed: the ${engine} element's window is no longer available; no input was sent. Find the element again in its window.`);
 	const previous = current.find(w => w.focused);
-	if (!previous)
-		throw new Error("InputFailed: Windows reports no foreground window; no input was sent. Bring the target window to the foreground and retry element_click.");
-	const activate = !exactWindow(previous, owner);
+	if (opts.takeover === true && !previous)
+		throw new Error(`InputFailed: Windows reports no foreground window; no input was sent. Bring the target window to the foreground and retry ${ctx.name}.`);
+	const activate = opts.takeover === true && !exactWindow(previous, owner);
 	let raised = false;
 	let result;
 	let front;
 	try {
 		if (activate) {
-			checkClickReady(ctx, s);
+			checkInputReady(ctx, s);
 			try {
 				await s.raiseWindow(target);
 				raised = true;
@@ -702,23 +776,10 @@ async function clickChromium(ctx, s, probe, ref, attributes, windows, target, op
 				throw new Error(`InputFailed: Windows refused to activate the exact target window ${target}; no input was sent`);
 			}
 		}
-		const win = (await snapshotWindows(probe))?.find(w => w.focused);
+		const win = opts.takeover === true ? (await snapshotWindows(probe))?.find(w => w.focused) : window;
 		if (!exactWindow(win, owner))
-			throw new Error("InputFailed: the Chromium element's window lost foreground; no input was sent. Bring it forward and retry element_click.");
-		const node = await s.axNode(ref);
-		if (node.enabled === false) throw new Error(DISABLED_CLICK);
-		const bounds = intersectRects(node, win);
-		if (!(bounds.width >= 1 && bounds.height >= 1)) throw new Error(UNCOVER_CLICK);
-		// Prepare the native coordinate frame before the hit-test, so a capture cannot interpose between the hit and the click.
-		await framePoints(s, ctx, { target, frame: "window" }, [], win);
-		const point = await chromiumClickPoint(ctx, s, ref, attributes, bounds);
-		if (!point) throw new Error(UNCOVER_CLICK);
-		const [p] = await framePoints(s, ctx, { target, frame: "window" }, [{ x: point.x - win.x, y: point.y - win.y }], win);
-		front = (await snapshotWindows(probe))?.find(w => w.focused);
-		if (!exactWindow(front, win) || ["x", "y", "width", "height"].some(key => front[key] !== win[key]))
-			throw new Error("InputFailed: the Chromium element's window changed during the hit-test; no input was sent. Retry element_click when the window has settled.");
-		checkClickReady(ctx, s);
-		result = await s.click(target, p.x, p.y, opts);
+			throw new Error(`InputFailed: the ${engine} element's window lost foreground; no input was sent. Bring it forward and retry ${ctx.name}.`);
+		result = await send(target, win);
 	} finally {
 		if (raised && !ctx.over) {
 			const now = await snapshotWindows(probe);
@@ -729,7 +790,118 @@ async function clickChromium(ctx, s, probe, ref, attributes, windows, target, op
 			}
 		}
 	}
-	return raised ? { focusReturn: { handedBack: exactWindow(front, previous), previousPid: previous.pid, frontPid: front?.pid } } : result;
+	return raised ? { ...result, focusReturn: { handedBack: exactWindow(front, previous), previousPid: previous.pid, frontPid: front?.pid } } : result;
+}
+
+async function clickBrowserElement(ctx, s, ref, attributes, engine, browser, opts) {
+	const gecko = engine === "Gecko";
+	const disabled = gecko ? GECKO_DISABLED : DISABLED_CLICK;
+	const noPoint = gecko ? "InputFailed: no checked pointer point reaches the Gecko element. Ask the user to click the intended control manually." : UNCOVER_CLICK;
+	return withBrowserWindow(ctx, s, engine, browser, opts, async (target, win) => {
+		const node = await s.axNode(ref);
+		if (node.enabled === false) throw new Error(disabled);
+		const bounds = intersectRects(node, win);
+		if (!(bounds.width >= 1 && bounds.height >= 1)) throw new Error(noPoint);
+		// Prepare the native frame before the hit-test, so a capture cannot interpose before the click.
+		await framePoints(s, ctx, { target, frame: "window" }, [], win);
+		const point = await checkedClickPoint(ctx, s, node, ref, attributes, bounds, disabled, target);
+		if (!point) {
+			if (gecko && node.role === "group" && plainPrimaryClick(opts))
+				throw new Error(`InputFailed: no checked pointer point reaches the Gecko group itself. Use element_press on ${ref} with its window in the foreground.`);
+			throw new Error(noPoint);
+		}
+		const [p] = await framePoints(s, ctx, { target, frame: "window" }, [{ x: point.x - win.x, y: point.y - win.y }], win);
+		const current = (await snapshotWindows(browser.probe))?.find(w =>
+			String(w.id) === target && (opts.takeover !== true || w.focused));
+		if (!exactWindow(current, win) || ["x", "y", "width", "height"].some(key => current[key] !== win[key]))
+			throw new Error(`InputFailed: the ${engine} element's window changed during the hit-test; no input was sent. Retry element_click when the window has settled.`);
+		checkInputReady(ctx, s);
+		return s.click(target, p.x, p.y, opts);
+	});
+}
+
+async function requireGeckoForeground({ owner, probe }, action) {
+	if (!owner)
+		throw new Error("InputFailed: the Gecko element's window could not be identified. Find the element again in its window.");
+	if (TAKEOVER !== "refuse") return;
+	const holder = (await snapshotWindows(probe))?.find(w => w.focused);
+	if (exactWindow(holder, owner)) return;
+	const foreground = holder ? ` Foreground is currently held by ${describeWindow(holder)}.` : "";
+	throw new Error(`${BG}Gecko's accessibility ${action} can bring its window to the foreground. The plugin's takeover setting is "refuse".${foreground} Ask the user to bring ${describeWindow(owner)} to the foreground before retrying.`);
+}
+
+const unconfirmedGeckoValue = note => text("ValueUnconfirmed: Gecko did not confirm the accessibility write." + note +
+	" Inspect the intended field before retrying.");
+const INPUT_STOP = /^(?:UserStopped|Cancelled):/;
+const GECKO_NON_VALUE_ROLES = new Set(["button", "checkbox", "group", "link", "list", "listitem", "radio"]);
+
+function checkGeckoWriteStop(ctx, s) {
+	checkEscape(s, true);
+	if (ctx.cancelled)
+		throw new Error("Cancelled: element_set_value was cancelled after the write started. It may have applied.");
+}
+
+async function setGeckoValue(ctx, s, ref, value, attributes) {
+	const node = await enabledGeckoNode(s, ref, attributes);
+	const unsupported = "AxUnsupported: this Gecko control does not expose a writable value. Ask the user to make the change in an editable control.";
+	if (GECKO_NON_VALUE_ROLES.has(node.role) || PASSIVE_HIT_ROLES.has(node.role))
+		throw new Error(unsupported);
+	if (node.value === value) return [text(`${ref} already has the requested value. No write was needed.`)];
+
+	await requireGeckoForeground(await browserWindow(ctx, s, ref, attributes), "value write");
+	checkInputReady(ctx, s);
+	ctx.geckoWriteStarted = true;
+	try {
+		await s.axSetValue(ref, value);
+	} catch (error) {
+		const message = error?.message ?? String(error);
+		if (INPUT_STOP.test(message)) throw error;
+		checkGeckoWriteStop(ctx, s);
+		if (/^AxFailed: UI Automation failed: Cannot call SetValue on read[- ]only value/i.test(message))
+			throw new Error("AxUnsupported: the Gecko field is read-only. Ask the user to make the change in an editable control.");
+		if (/^(?:AxUnsupported:|AxFailed: field has no writable value pattern\b)/i.test(message))
+			throw new Error(unsupported);
+		if (WORKER_STUCK.test(message)) return [unconfirmedGeckoValue(recycle(ctx))];
+		// Read a possible committed write again. Never replay it as a click or as keystrokes.
+		for (const delay of [0, 40, 100, 200]) {
+			if (delay) await sleep(delay);
+			checkGeckoWriteStop(ctx, s);
+			if (ctx.over || performance.now() >= ctx.deadline) break;
+			const current = await s.axNode(ref).catch(readError => {
+				if (INPUT_STOP.test(readError?.message ?? "")) throw readError;
+			});
+			checkGeckoWriteStop(ctx, s);
+			if (current?.value === value) return [text(`value set on ${ref}; verified with accessibility`)];
+		}
+		return [unconfirmedGeckoValue("")];
+	}
+	checkGeckoWriteStop(ctx, s);
+	return [text(`value set on ${ref}; verify with ax_element`)];
+}
+
+async function typeInGecko(ctx, s, ref, value, attributes, opts) {
+	await enabledGeckoNode(s, ref, attributes);
+	const canTakeOver = TAKEOVER !== "refuse" && opts.takeover !== false && s.capabilities.takeover;
+	if (canTakeOver && axAttribute(attributes, "IsKeyboardFocusable") !== "BOOL(true)")
+		throw new Error("InputFailed: this Gecko element cannot be confirmed keyboard-focusable. Find the intended editable field with ax_find and retry element_type on that ref.");
+	const browser = await browserWindow(ctx, s, ref, attributes);
+	return input(ctx, s, "element_type", "element", opts, async send => {
+		if (send.takeover !== true || !s.capabilities.takeover)
+			throw new Error(`${BG}${browser.target ? `window ${browser.target}'s` : "the"} Gecko element needs system keystrokes; nothing was sent`);
+		return withBrowserWindow(ctx, s, "Gecko", browser, send, async (target, win) => {
+			const refusal = "InputFailed: Gecko did not focus the requested element. Ask the user to type into the intended field manually.";
+			checkInputReady(ctx, s);
+			await s.axFocus(ref).catch(() => { throw new Error(refusal); });
+			if (!exactWindow((await snapshotWindows(browser.probe))?.find(w => w.focused), win))
+				throw new Error("InputFailed: the Gecko window lost foreground while focusing the element. Bring it forward and retry element_type.");
+			const focused = await s.axFocused().catch(() => undefined);
+			const id = runtimeId(attributes);
+			if (!focused?.ref || (focused.ref !== ref && (!id || runtimeId(await s.axAttributes(focused.ref).catch(() => [])) !== id)))
+				throw new Error(refusal);
+			checkInputReady(ctx, s);
+			return s.typeText(target, value, send);
+		});
+	});
 }
 
 function overlap(a, b) {
@@ -1500,9 +1672,22 @@ const TOOLS = [
 					if (key === "axpress") refuseControlMenu(s, call, await roleFor(s, a.ref));
 				}
 			}
-			const lines = await watchAction(ctx, `${a.action ?? "press"} performed on ${a.ref}`, refTargets.get(a.ref), () =>
-				s.axPerform(a.ref, action, a.menu),
-			);
+			const attributes = await windowsAxAttributes(s, a.ref);
+			const gecko = isGecko(attributes);
+			let browser;
+			if (gecko) {
+				const node = await enabledGeckoNode(s, a.ref, attributes);
+				if (key === "axpress" || key === "axinvoke") await requireGeckoActivationTarget(s, node, attributes);
+				browser = await browserWindow(ctx, s, a.ref, attributes);
+			}
+			const target = gecko ? browser.target : refTargets.get(a.ref);
+			const lines = await watchAction(ctx, `${a.action ?? "press"} performed on ${a.ref}`, target, async () => {
+				if (browser) {
+					await requireGeckoForeground(browser, "press");
+					checkInputReady(ctx, s);
+				}
+				return s.axPerform(a.ref, action, a.menu);
+			});
 			if (!lines.includes(RECYCLED)) lines.push("Verify with a fresh read.");
 			return [text(lines.join("\n"))];
 		},
@@ -1517,6 +1702,8 @@ const TOOLS = [
 			const s = await getSession(ctx);
 			checkEscape(s);
 			const value = valueText(a.value);
+			const attributes = await windowsAxAttributes(s, a.ref);
+			if (isGecko(attributes)) return setGeckoValue(ctx, s, a.ref, value, attributes);
 			// Native chooses a popup's option by opening its menu.
 			const role = await roleFor(s, a.ref);
 			if (role === "AXPopUpButton") refuseControlMenu(s, "element_set_value", role);
@@ -1578,7 +1765,7 @@ const TOOLS = [
 	tool(
 		"element_click",
 		"Click element",
-		"Click an element by ref (no screenshot needed). On Windows, Chromium content such as WebView2 needs takeover and a pointer point that hits the element. For other controls, a plain left click covered by another window can press the element through accessibility instead.",
+		"Click an element by ref (no screenshot needed). On Windows, Chromium content such as WebView2 needs takeover and a pointer point that hits the element. Gecko supports background clicks at a point verified against the element. Other covered controls can use an accessibility press for a plain left click.",
 		obj({ ref: REF, ...POINTER }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
@@ -1588,28 +1775,36 @@ const TOOLS = [
 			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
 			refuseMenuPress(s, o);
 			const explicitRefusal = o.takeover === true && TAKEOVER === "refuse";
-			const attributes = s.capabilities.backend === "win32" ? await s.axAttributes(a.ref) : [];
-			const chromium = attributes.some(([name, value]) => name === "FrameworkId" && value === "STRING(Chrome)");
+			const attributes = await windowsAxAttributes(s, a.ref);
+			const chromium = axAttribute(attributes, "FrameworkId") === "STRING(Chrome)";
+			const gecko = isGecko(attributes);
+			const geckoNode = gecko ? await enabledGeckoNode(s, a.ref, attributes) : undefined;
+			if (geckoNode) await requireGeckoActivationTarget(s, geckoNode, attributes);
 			if (chromium) {
 				const enabled = attributes.find(([name]) => name === "IsEnabled")?.[1];
 				if (enabled === "BOOL(false)" || (enabled !== "BOOL(true)" && (await s.axNode(a.ref)).enabled === false))
 					throw new Error(DISABLED_CLICK);
 			}
-			if (explicitRefusal)
-				refuse("element_click with takeover: true", "take the user's keyboard and pointer",
-					chromium ? "Ask the user to perform the click manually." : "Try element_click without takeover: true.");
-			if (chromium) {
-				const probe = await getProbe(ctx).catch(() => undefined);
-				const windows = probe && await snapshotWindows(probe);
-				const scope = refTargets.get(a.ref);
-				const target = /^[1-9]\d*$/.test(scope ?? "") ? scope : (await owningAxWindow(s, { ref: a.ref }, attributes, windows))?.id;
+			if (explicitRefusal) {
+				const manual = "Ask the user to perform the click manually.";
+				const recovery = gecko
+					? (plainPrimaryClick(o) && ["button", "link", "checkbox", "textfield"].includes(geckoNode.role)
+						? "Expose the intended element and retry element_click with takeover: false." : manual)
+					: chromium ? manual : "Try element_click without takeover: true.";
+				refuse("element_click with takeover: true", "take the user's keyboard and pointer", recovery);
+			}
+			if (chromium || gecko) {
+				const browser = await browserWindow(ctx, s, a.ref, attributes);
+				const { target } = browser;
 				return input(ctx, s, "element_click", "element", o, opts => {
+					if (gecko && opts.takeover === true && !s.capabilities.takeover)
+						throw new Error("BackgroundUnavailable: this backend has no takeover. Ask the user to perform the click manually.");
 					// Windows can accept a posted pointer message without delivering it to Chromium.
-					if (opts.takeover !== true || !s.capabilities.takeover) {
+					if (chromium && (opts.takeover !== true || !s.capabilities.takeover)) {
 						const owner = target ? `window ${target}'s` : "the";
 						throw new Error(`${BG}${owner} Chromium element requires system pointer input; no input was sent`);
 					}
-					return clickChromium(ctx, s, probe, a.ref, attributes, windows, target, opts);
+					return clickBrowserElement(ctx, s, a.ref, attributes, chromium ? "Chromium" : "Gecko", browser, opts);
 				});
 			}
 			try {
@@ -1631,7 +1826,10 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(ctx, s, "element_type", "element", pick(a, ["takeover"]), opts => s.axType(a.ref, a.text, opts));
+			const options = pick(a, ["takeover"]);
+			const attributes = await windowsAxAttributes(s, a.ref);
+			if (isGecko(attributes)) return typeInGecko(ctx, s, a.ref, a.text, attributes, options);
+			return input(ctx, s, "element_type", "element", options, opts => s.axType(a.ref, a.text, opts));
 		},
 	),
 	tool(
@@ -1862,6 +2060,9 @@ async function execute(entry, name, rawArgs, call) {
 		return { content: await Promise.race([running, stop]) };
 	} catch (error) {
 		const message = error?.message ?? String(error);
+		if (INPUT_STOP.test(message)) throw error;
+		if (ctx.geckoWriteStarted && error?.structured?.code === "Timeout")
+			return { content: [unconfirmedGeckoValue(message.includes(RECYCLED) ? ` ${RECYCLED}` : "")] };
 		const guarded = await axForegroundRefusal(ctx, message);
 		if (guarded) throw guarded;
 		if (WORKER_STUCK.test(message) && !message.includes(RECYCLED) && !/^Timeout: \w+ did not finish/.test(message))

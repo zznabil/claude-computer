@@ -103,3 +103,53 @@ test("#50 a WPF value-setting fallback under refuse diagnoses its plain click", 
 		await shutdown(10);
 	}
 });
+
+test("Gecko refuses press and writes based on their native HWND and PID even after a mismatched subtree lookup", async () => {
+	let foreground;
+	let value = "before";
+	let ownerPid = 5;
+	const calls = [];
+	class GeckoSession extends Session {
+		async listWindows() {
+			return [
+				{ id: "1", title: "Waterfox scratch", app: "Waterfox", pid: 5, focused: foreground === "1" },
+				{ id: "2", title: "Cover", app: "Scratch", pid: 6, focused: foreground === "2" },
+			];
+		}
+		async axAttributes(ref) {
+			if (ref === "e10") return [["NativeWindowHandle", "I4(1)"], ["ProcessId", `I4(${ownerPid})`]];
+			return [["FrameworkId", "STRING(Gecko)"], ["NativeWindowHandle", "I4(0)"]];
+		}
+		async axParent(ref) { return ref === "e10" ? null : { ref: "e10", role: "window" }; }
+		async axQuery() { return [{ ref: "e1", role: "textfield" }]; }
+		async axChildren(ref) { return ref === "e10" ? [{ ref: "e1", role: "textfield", title: "Field" }] : []; }
+		async axNode(ref) { return { ref, role: "textfield", enabled: true, value }; }
+		async axPerform(ref, action) { calls.push(["press", ref, action]); }
+		async axSetValue(ref, wanted) { calls.push(["write", ref, wanted]); value = wanted; }
+	}
+	useNative({ DesktopSession: GeckoSession });
+	try {
+		const invoke = (name, args) => callTool(name, args, {});
+		await invoke("ax_find", { target: "1" });
+		const result = await invoke("ax_find", { target: "2", within: "e10", title: "Field" });
+		assert.equal(JSON.parse(result.content[0].text)[0].ref, "e1");
+		for (foreground of ["2", undefined]) {
+			await assert.rejects(invoke("element_press", { ref: "e1" }), /accessibility press can bring its window to the foreground.*Ask the user to bring id 1 .* before retrying\.$/);
+			await assert.rejects(invoke("element_set_value", { ref: "e1", value: "new" }), /accessibility value write can bring its window to the foreground.*Ask the user to bring id 1 .* before retrying\.$/);
+		}
+		assert.deepEqual(calls, []);
+		assert.equal(value, "before");
+
+		foreground = "1";
+		ownerPid = 6;
+		await assert.rejects(invoke("element_press", { ref: "e1" }), /Gecko element's window could not be identified/);
+		await assert.rejects(invoke("element_set_value", { ref: "e1", value: "new" }), /Gecko element's window could not be identified/);
+		assert.deepEqual(calls, []);
+		ownerPid = 5;
+		await invoke("element_press", { ref: "e1" });
+		await invoke("element_set_value", { ref: "e1", value: "new" });
+		assert.deepEqual(calls, [["press", "e1", "press"], ["write", "e1", "new"]]);
+	} finally {
+		await shutdown(10);
+	}
+});
