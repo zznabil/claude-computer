@@ -351,8 +351,11 @@ async function input(ctx, s, method, target, opts, send) {
 		result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
 	} catch (error) {
 		const msg = error?.message ?? String(error);
-		// This guard refuses the AX action itself. A takeover retry would alternate input routes.
-		if (AX_FOREGROUND_REFUSED.test(msg)) throw error;
+		const axGuard = AX_FOREGROUND_REFUSED.test(msg);
+		// A background click can try UI Automation first. For a visible native control,
+		// the guard confirms nothing was sent, so the permitted coordinate takeover can still run.
+		if (axGuard && !((method === "click" || method === "element_click") && !FOREGROUND_ONLY_INPUT.test(msg)
+			&& opts.takeover === undefined && TAKEOVER === "fallback" && s.capabilities.takeover)) throw error;
 		if (msg.startsWith(BG) && FOREGROUND_ONLY_INPUT.test(msg) && (opts.takeover === false || TAKEOVER === "refuse")) {
 			const windowId = /\bwindow (\d+)\b/.exec(msg)?.[1];
 			const mode = opts.takeover === false ? "This call selected background-only input." : 'The plugin\'s takeover setting is "refuse".';
@@ -378,7 +381,8 @@ async function input(ctx, s, method, target, opts, send) {
 		if (TAKEOVER === "refuse")
 			throw new Error(`${msg}; the plugin's takeover setting is "refuse", so no takeover happened`);
 		if (!s.capabilities.takeover) throw new Error(`${msg}; this backend has no takeover, so no takeover happened`);
-		const why = msg.slice(BG.length).replace(/(?:;|,? so) (?:nothing|no input) was sent$/, "");
+		const why = axGuard ? "the background click's accessibility action requires the foreground"
+			: msg.slice(BG.length).replace(/(?:;|,? so) (?:nothing|no input) was sent$/, "");
 		try {
 			result = await sendActivating(s, send, { ...opts, takeover: true, returnFocus: true }, notes);
 		} catch (rerun) {
@@ -390,7 +394,7 @@ async function input(ctx, s, method, target, opts, send) {
 			if (refused) {
 				throw new Error(`${m} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx, refused[1])}`);
 			}
-			if (/cannot save the current foreground window/.test(m) && FOREGROUND_ONLY_INPUT.test(why)) {
+			if (/cannot save the current foreground window/.test(m) && (axGuard || FOREGROUND_ONLY_INPUT.test(why))) {
 				throw new Error(`${m}. No window is in the foreground to hand focus back to. Ask the user to bring the target window to the foreground.`);
 			}
 			const hint = /cannot save the current foreground window/.test(m)

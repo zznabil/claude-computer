@@ -640,6 +640,42 @@ test("#5 element_set_value reports what the field reads when typing did not stic
 const win1 = { id: "1", pid: 10, app: "Excel", title: "Book1", x: 100, y: 50, width: 1000, height: 500 };
 const halfFrame = { target: "1", width: 500, height: 250, sourceWidth: 1000, sourceHeight: 500, coordinateWidth: 500, coordinateHeight: 250, data: new Uint8Array() };
 
+for (const [tool, args, method] of [
+	["element_click", { ref: "e5" }, "axClick"],
+	["click", { target: "1", x: 100, y: 50, frame: "window" }, "click"],
+]) {
+	test(`#39 ${tool} falls back to coordinate takeover when a visible WPF button's AX action is guarded`, async () => {
+		impl.listWindows = async () => [{ ...win1, app: "Scratch (Preview)" }, { id: "2", pid: 42, title: "Scratch note", app: "Notepad", focused: true }];
+		impl.capture = async () => halfFrame;
+		const guard = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch (Preview).exe;;fixture]) can take foreground during UI Automation actions; no action was sent; use coordinate input instead";
+		let presses = 0;
+		impl[method] = async (...nativeArgs) => {
+			if (!nativeArgs.at(-1).takeover) throw new Error(guard);
+			presses++;
+			return { focusReturn: { handedBack: true } };
+		};
+		assert.match(await run(tool, args), /ran in takeover.*focus was handed back/);
+		assert.equal(presses, 1);
+		assert.deepEqual(called(method).map(call => call.at(-1).takeover), [undefined, true]);
+		assert.equal(called(method).at(-1).at(-1).returnFocus, true);
+		await assert.rejects(start(tool, { ...args, takeover: false }), /UI Automation action\. No action was sent.*Notepad.*Ask the user/);
+		assert.equal(presses, 1);
+		assert.deepEqual(called(method).map(call => call.at(-1).takeover), [undefined, true, false]);
+	});
+
+	test(`#39 ${tool} keeps the guarded Chromium refusal`, async () => {
+		impl.listWindows = async () => [{ ...win1, app: "Chromium" }, { id: "2", pid: 42, title: "Scratch note", app: "Notepad", focused: true }];
+		impl.capture = async () => halfFrame;
+		impl[method] = async () => {
+			throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+		};
+		await assert.rejects(start(tool, args), { message: "BackgroundUnavailable: Window 1 (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. " +
+			'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
+		});
+		assert.deepEqual(called(method).map(call => call.at(-1).takeover), [undefined]);
+	});
+}
+
 test("#11 frame: window maps window pixels into a silent capture's frame", async () => {
 	impl.listWindows = async () => [win1];
 	impl.capture = async () => halfFrame;
