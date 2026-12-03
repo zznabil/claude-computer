@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromiumPressOutcome, classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, pressKeysDelivery, refusalNote, sameAxRows, scorecardNotes, seededAxRows, seededTitle, windowListing } from "./scorecard-checks.mjs";
+import { chromiumPressOutcome, classifyAxLookup, earlyKeyRelease, failureAfterObservation, matchesObservedCell, pressKeysDelivery, refusalNote, sameAxRows, scorecardNotes, seededAxRows, seededTitle, webview2ClickOutcome, windowListing } from "./scorecard-checks.mjs";
 import { recordActivity, scoreMetrics, startActivity, successfulForegroundRetries, summarizeActivity } from "./scorecard-metrics.mjs";
 import { scorecardV2 } from "./scorecard-v2.mjs";
 import { excelOwnership } from "./scorecard-excel.mjs";
@@ -25,6 +25,22 @@ test("Chromium scorecard requires a settled AX count and one refusal naming the 
 	assert.equal(check([zero, zero], text.replace("Notepad, ", "")).expectedRefusal, false);
 	assert.equal(check([zero, zero], text.replace(" Ask the user", " Close the covering app. Ask the user")).expectedRefusal, false);
 	assert.equal(check([one, one], "press performed", false).effect, true);
+});
+
+test("WebView2 scorecard rejects a sent click with zero presses and checks the foreground-lock refusal", () => {
+	const text = "InputFailed: Windows refused to activate the exact target window 1; no input was sent (Windows' foreground lock refused it 3 times in a row). " +
+		'Foreground is currently held by id 2 "Cover" (WinForms, pid 42). Ask the user to bring the target window to the foreground.';
+	const check = (counts, clicked, holderStayed = true) => webview2ClickOutcome({ counts, clicked, holderStayed,
+		win: { id: "1" }, holder: { id: "2", title: "Cover", app: "WinForms", pid: 42 } });
+	const zero = ["Press count 0"], one = ["Press count 1"];
+	const sent = { isError: false, text: "element_click: sent" };
+	const refused = { isError: true, text };
+	assert.deepEqual(check([zero, zero], sent), { count: 0, effect: false, expectedRefusal: false });
+	assert.equal(check([one, one], sent).effect, true);
+	assert.equal(check([zero, zero], refused).expectedRefusal, true);
+	assert.equal(check([zero, one], refused).expectedRefusal, false);
+	assert.equal(check([zero, zero], { ...refused, text: text + " Retry the click." }).expectedRefusal, false);
+	assert.equal(check([zero, zero], refused, false).expectedRefusal, false);
 });
 
 test("scorecard distinguishes a failed or truncated listing from an empty listing", () => {

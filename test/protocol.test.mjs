@@ -79,6 +79,11 @@ test("refuse setting blocks takeover, desktop input, raises and reveal before se
 			assert.equal(r.isError, true, name);
 			assert.match(textOf(r), /^BackgroundUnavailable: .*"refuse".*nothing was sent/, `${name} ${JSON.stringify(args)}`);
 		}
+		if (caps.backend === "win32") {
+			const r = await s.call("element_click", { ref: "e999999", takeover: true });
+			assert.equal(r.isError, true);
+			assert.match(textOf(r), /^StaleRef: e999999 expired/);
+		}
 		if (caps.backend === "quartz") {
 			for (const [name, args] of [
 				["click", { target: "no-such-window", x: 1, y: 1, button: "right" }],

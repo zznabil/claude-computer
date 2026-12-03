@@ -1,15 +1,17 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cropScale, decodePng, isUniform } from "../server/blank.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
-import { chromiumPressOutcome, classifyAxLookup, earlyKeyRelease, pressKeysDelivery, sameAxRows, seededAxRows, seededTitle } from "./scorecard-checks.mjs";
+import { chromiumPressOutcome, classifyAxLookup, earlyKeyRelease, pressKeysDelivery, sameAxRows, seededAxRows, seededTitle, webview2ClickOutcome } from "./scorecard-checks.mjs";
 import { chromiumPath } from "./scorecard-machine.mjs";
 
 const formPath = fileURLToPath(new URL("./scorecard-form.ps1", import.meta.url));
 const clipboardPath = fileURLToPath(new URL("./scorecard-clipboard.ps1", import.meta.url));
+const webviewPath = fileURLToPath(new URL("./scorecard-webview2.ps1", import.meta.url));
 const frame = reply => /input coordinate frame (\d+x\d+)/.exec(reply.text)?.[1];
 const images = reply => reply.content.filter(block => block.type === "image").map(block => Buffer.from(block.data, "base64"));
 const image = reply => {
@@ -25,9 +27,18 @@ const windowOwner = id => execFileSync("powershell.exe", ["-NoProfile", "-Comman
 	"Add-Type -Name Native -Namespace Scorecard -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetWindow(IntPtr h,uint cmd);'; " +
 		`[Scorecard.Native]::GetWindow([IntPtr]${Number(id)},4).ToInt64()`], { encoding: "utf8", windowsHide: true }).trim();
 
+function webview2Sdk() {
+	const cache = path.join(process.env.NUGET_PACKAGES || path.join(homedir(), ".nuget", "packages"), "microsoft.web.webview2");
+	if (!existsSync(cache)) return undefined;
+	return readdirSync(cache).map(version => path.join(cache, version)).find(sdk => [
+		"lib/net462/Microsoft.Web.WebView2.Core.dll", "lib/net462/Microsoft.Web.WebView2.WinForms.dll",
+		`runtimes/win-${process.arch}/native/WebView2Loader.dll`,
+	].every(file => existsSync(path.join(sdk, file))));
+}
+
 export const V2_BUDGETS = {
 	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, chromium_background_press: 2500, appcontainer: 3000,
-	menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
+	webview2_element_click: 2500, webview2_overlap_click: 2500, webview2_descendant_click: 2500, menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
 };
 
 export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard,
@@ -61,6 +72,8 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		const child = launch("powershell.exe", ["-NoProfile", "-STA", "-File", formPath, "-Title", title, ...options]);
 		return { child, win: await ownedWindow(child, title) };
 	};
+	const webview = (title, page, sdk) => launch("powershell.exe", ["-NoProfile", "-STA", "-File", webviewPath,
+		"-Title", title, "-Page", page, "-Profile", path.join(dir, title), "-Sdk", sdk, "-Arch", process.arch]);
 	const hasOwnedWindow = (list, child, win) => child.exitCode === null && child.signalCode === null && list.some(current =>
 		current.id === win.id && current.pid === child.pid && current.title === win.title);
 	const localPoint = (win, node) => ({ x: node.x + node.width / 2 - win.x, y: node.y + node.height / 2 - win.y });
@@ -85,6 +98,25 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		if ((await windows()).some(w => w.id === target && w.focused)) return true;
 		if (node?.ref) await ob.call("element_focus", { ref: node.ref });
 		return !!await foreground(target);
+	};
+	const focusCover = async ({ child, win }) => {
+		const list = await windows();
+		if (!hasOwnedWindow(list, child, win)) return false;
+		if (list.some(w => w.id === win.id && w.focused)) return true;
+		await ob.call("raise_window", { id: win.id });
+		if ((await windows()).some(w => w.id === win.id && w.focused)) return true;
+		const tree = await ob.call("ax_tree", { target: win.id, maxNodes: 1 });
+		const ref = /^- window [^\r\n]*?\[ref=(e\d+)\]/.exec(tree.text)?.[1];
+		return !tree.isError && !!ref && hasOwnedWindow(await windows(), child, win) && await focus(win.id, { ref });
+	};
+	const readCounts = async (target, title) => {
+		const counts = [];
+		for (let i = 0; i < 2; i++) {
+			await sleep(250);
+			const read = await ob.call("ax_find", { target, title, limit: 12 });
+			counts.push(parse(read)?.map(node => node.title));
+		}
+		return counts;
 	};
 	const exactButton = (children, title) => children?.filter(node => node.role === "button" && node.title === title) ?? [];
 	const positionBrowser = (target, maximize = false) => {
@@ -238,13 +270,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				if (!win) return skip(name, "owned Chromium app window did not appear");
 				cover = await form(tag("foreground-holder"), "-DesktopProbe", "-HoldForeground");
 				if (!cover.win) return skip(name, "owned foreground fixture did not appear");
-				if (!cover.win.focused) await ob.call("raise_window", { id: cover.win.id });
-				if (!(await windows()).some(w => w.id === cover.win.id && w.focused)) {
-					const tree = await ob.call("ax_tree", { target: cover.win.id, maxNodes: 1 });
-					const ref = /^- window [^\r\n]*?\[ref=(e\d+)\]/.exec(tree.text)?.[1];
-					if (tree.isError || !ref || !hasOwnedWindow(await windows(), cover.child, cover.win) || !await focus(cover.win.id, { ref }))
-						return skip(name, "owned fixture did not take the foreground");
-				}
+				if (!await focusCover(cover)) return skip(name, "owned fixture did not take the foreground");
 				const fixtureReady = async () => {
 					const list = await windows();
 					return hasOwnedWindow(list, child, win) && hasOwnedWindow(list, cover.child, cover.win)
@@ -257,17 +283,166 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				if (discovery.node?.role !== "button" || !discovery.node.ref) return discoveryFailure(name, discovery.reply, "server did not discover the button");
 				if (!await fixtureReady()) throw new Error("scratch window identity or foreground changed before the press");
 				const pressed = await call("element_press", { ref: discovery.node.ref });
-				const counts = [];
-				for (let i = 0; i < 2; i++) {
-					await sleep(250);
-					const read = await ob.call("ax_find", { target: win.id, title: "Press count ", limit: 12 });
-					counts.push(parse(read)?.map(node => node.title));
-				}
+				const counts = await readCounts(win.id, "Press count ");
 				const holderStayed = await fixtureReady();
 				const { count, effect, expectedRefusal } = chromiumPressOutcome({ counts, pressed, win, holder: cover.win, holderStayed });
 				detail(name, { holderStayed, count, counts, reply: pressed.text });
 				check(name, { call: combine(discovery.reply, pressed), effect, expectedRefusal, note: pressed.text });
 			} finally { stop(cover?.child); stop(child); }
+		},
+		async webview2_element_click() {
+			const name = "webview2_element_click";
+			const sdk = webview2Sdk();
+			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
+			const title = tag("webview2-click");
+			const page = path.join(dir, `${title}.html`);
+			writeFileSync(page, `<title>${title}</title><button onclick="count.textContent = 'Press count ' + ++presses">Count click</button>
+<p id="count">Press count 0</p><script>let presses = 0; const count = document.querySelector('#count');</script>`);
+			const child = webview(title, page, sdk);
+			let cover;
+			try {
+				const win = await ownedWindow(child, title);
+				if (!win || !await wait(async () => (await find(win.id, "Count click")).node, 8000))
+					return skip(name, "owned WebView2 button did not appear");
+				cover = await form(tag("webview2-cover"), "-DesktopProbe", "-HoldForeground");
+				if (!cover.win || !await focusCover(cover)) return skip(name, "owned cover did not take the foreground");
+				const fixtureReady = async () => {
+					const list = await windows();
+					return hasOwnedWindow(list, child, win) && hasOwnedWindow(list, cover.child, cover.win)
+						&& list.some(w => w.id === cover.win.id && w.focused);
+				};
+				const button = (await find(win.id, "Count click")).node;
+				if (!button || !(await find(win.id, "Press count 0")).node || !await fixtureReady())
+					return skip(name, "observer could not establish the covered button and initial count");
+				const point = localPoint(cover.win, button);
+				if (!(point.x >= 0 && point.y >= 0 && point.x < cover.win.width && point.y < cover.win.height))
+					return skip(name, "the foreground fixture does not cover the button centre");
+				const discovery = await find(win.id, "Count click", call);
+				if (discovery.node?.role !== "button" || !discovery.node.ref)
+					return discoveryFailure(name, discovery.reply, "server did not discover the WebView2 button");
+				if (!await fixtureReady()) throw new Error("scratch window identity or foreground changed before the click");
+				const clicked = await call("element_click", { ref: discovery.node.ref });
+				const counts = await readCounts(win.id, "Press count ");
+				const holderStayed = await fixtureReady();
+				const { count, effect, expectedRefusal } = webview2ClickOutcome({ counts, clicked, win, holder: cover.win, holderStayed });
+				detail(name, { sdk: path.basename(sdk), holderStayed, count, counts, reply: clicked.text });
+				check(name, { call: combine(discovery.reply, clicked), effect, expectedRefusal,
+					note: `Verified AX count ${count ?? "unconfirmed"}, foreground cover held: ${holderStayed}. ${clicked.text}` });
+			} finally { stop(cover?.child); stop(child); }
+		},
+		async webview2_overlap_click() {
+			const name = "webview2_overlap_click";
+			const sdk = webview2Sdk();
+			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
+			const title = tag("webview2-overlap");
+			const page = path.join(dir, `${title}.html`);
+			writeFileSync(page, `<title>${title}</title>
+<style>body { margin: 15px } .stack { position: relative; display: inline-block }
+button { width: 170px; height: 42px } .overlay { position: absolute; inset: 0 auto 0 42%; width: 58% }</style>
+<div class="stack">
+  <button onclick="target.textContent = 'Target count ' + ++targetClicks">Target button</button>
+  <button class="overlay" onclick="overlay.textContent = 'Overlay count ' + ++overlayClicks">Overlapping button</button>
+</div>
+<p id="target">Target count 0</p><p id="overlay">Overlay count 0</p>
+<script>
+let targetClicks = 0, overlayClicks = 0;
+const target = document.getElementById('target'), overlay = document.getElementById('overlay');
+</script>`);
+			const child = webview(title, page, sdk);
+			try {
+				const win = await ownedWindow(child, title);
+				const button = win && await wait(async () => (await find(win.id, "Target button")).node, 8000);
+				if (!button || !await focusCover({ child, win }))
+					return skip(name, "owned WebView2 fixture and foreground button unavailable");
+				const centre = { x: Math.floor(button.x + button.width / 2), y: Math.floor(button.y + button.height / 2) };
+				const hit = await ob.call("ax_element_at", { target: win.id, ...centre });
+				if (parse(hit)?.title !== "Overlapping button" || !(await find(win.id, "Target count 0")).node || !(await find(win.id, "Overlay count 0")).node)
+					return skip(name, "observer could not confirm the overlapping centre and both initial counters");
+				const discovery = await find(win.id, "Target button", call);
+				if (discovery.node?.role !== "button" || !discovery.node.ref)
+					return discoveryFailure(name, discovery.reply, "server did not discover the underlaid button");
+				// Prime Chromium's hit-test cache at the exposed edge before clicking by ref.
+				const exposed = await call("ax_element_at", { target: win.id, x: Math.floor(button.x + button.width / 8), y: centre.y });
+				const exposedButton = parse(exposed);
+				if (exposedButton?.title !== "Target button" || !exposedButton.ref)
+					return discoveryFailure(name, exposed, "server did not hit the exposed edge of the target button");
+				const before = await windows();
+				if (!hasOwnedWindow(before, child, win) || !before.some(w => w.id === win.id && w.focused))
+					throw new Error("scratch WebView2 window identity or foreground changed before the click");
+				const clicked = await call("element_click", { ref: exposedButton.ref });
+				const counts = (await readCounts(win.id, " count ")).map(titles => [...new Set(titles)].sort());
+				const effect = !clicked.isError && /^element_click: sent\b/.test(clicked.text)
+					&& counts.every(sample => sample.join(", ") === "Overlay count 0, Target count 1");
+				detail(name, { centreHit: parse(hit)?.title, counts, reply: clicked.text });
+				check(name, { call: combine(discovery.reply, exposed, clicked), effect, note: `AX counters: ${JSON.stringify(counts)}. ${clicked.text}` });
+			} finally { stop(child); }
+		},
+		async webview2_descendant_click() {
+			const name = "webview2_descendant_click";
+			const sdk = webview2Sdk();
+			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
+			const title = tag("webview2-descendant");
+			const page = path.join(dir, `${title}.html`);
+			writeFileSync(page, `<title>${title}</title>
+<style>
+ul { list-style: none; padding: 0 } li { position: relative; width: 170px; height: 42px; margin: 5px }
+button { position: absolute; inset: 0 auto 0 42%; width: 58%; height: 100% }
+.label { display: block; line-height: 42px }
+</style>
+<ul>
+  <li aria-label="Enabled row" tabindex="0" onclick="count('enabled-row', event)">
+    <span class="label">Label</span>
+    <button onpointerdown="count('enabled-child', event)" onclick="event.stopPropagation()">Enabled child</button>
+  </li>
+  <li aria-label="Disabled row" tabindex="0" onclick="count('disabled-row', event)">
+    <span class="label" role="img" aria-label="Row icon">Icon</span>
+    <button disabled onpointerdown="count('disabled-child', event)" onclick="event.stopPropagation()">Disabled child</button>
+  </li>
+</ul>
+<p id="enabled-row">Enabled row count 0</p><p id="enabled-child">Enabled child count 0</p>
+<p id="disabled-row">Disabled row count 0</p><p id="disabled-child">Disabled child count 0</p>
+<script>
+function count(id, event) {
+  event.stopPropagation();
+  const counter = document.getElementById(id);
+  counter.textContent = counter.textContent.replace(/\\d+$/, n => Number(n) + 1);
+}
+</script>`);
+			const child = webview(title, page, sdk);
+			try {
+				const win = await ownedWindow(child, title);
+				if (!win || !await wait(async () => (await find(win.id, "Enabled row")).node, 8000) || !await focusCover({ child, win }))
+					return skip(name, "owned WebView2 rows or foreground unavailable");
+				const states = ["Enabled", "Disabled"];
+				for (const state of states) {
+					const row = (await find(win.id, `${state} row`)).node;
+					if (row?.role !== "listitem") return skip(name, `${state} row was not exposed as a list item`);
+					const centre = { x: Math.floor(row.x + row.width / 2), y: Math.floor(row.y + row.height / 2) };
+					const hit = parse(await ob.call("ax_element_at", { target: win.id, ...centre }));
+					if (hit?.title !== `${state} child` || hit.enabled !== (state === "Enabled")
+						|| !(await find(win.id, `${state} row count 0`)).node || !(await find(win.id, `${state} child count 0`)).node)
+						return skip(name, `observer could not verify the ${state.toLowerCase()} child and initial counters`);
+				}
+				const calls = [];
+				const results = [];
+				for (const state of states) {
+					const discovery = await find(win.id, `${state} row`, call);
+					if (discovery.node?.role !== "listitem" || !discovery.node.ref)
+						return discoveryFailure(name, discovery.reply, `server did not discover the ${state.toLowerCase()} row`);
+					const list = await windows();
+					if (!hasOwnedWindow(list, child, win) || !list.some(w => w.id === win.id && w.focused))
+						throw new Error("scratch WebView2 window identity or foreground changed before the click");
+					const clicked = await call("element_click", { ref: discovery.node.ref });
+					const counts = (await readCounts(win.id, `${state} `)).map(titles =>
+						[...new Set(titles?.filter(label => label.startsWith(`${state} `) && label.includes(" count ")))].sort());
+					const effect = !clicked.isError && /^element_click: sent\b/.test(clicked.text)
+						&& counts.every(sample => sample.join(", ") === `${state} child count 0, ${state} row count 1`);
+					calls.push(discovery.reply, clicked);
+					results.push({ state, effect, counts, reply: clicked.text });
+				}
+				detail(name, { rows: results });
+				check(name, { call: combine(...calls), effect: results.every(row => row.effect), note: JSON.stringify(results.map(row => row.counts)) });
+			} finally { stop(child); }
 		},
 		async browser_chrome() {
 			if (!chrome) return skip("browser_chrome", "no Chromium binary found");
