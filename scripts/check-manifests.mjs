@@ -59,7 +59,14 @@ if (!exists("rules/AGENTS.md")) fail("rules/AGENTS.md missing");
 else if (statSync(path.join(root, "rules/AGENTS.md")).size > 24000) fail("rules/AGENTS.md exceeds agy's 24,000-byte rule limit");
 
 // Shared files.
-if (!exists("server/index.mjs")) fail("server/index.mjs missing");
+const serverModules = [
+	"ax-frames", "ax-glyphs", "blank", "config", "delta", "image-cost",
+	"index", "mcp", "native", "session", "session-worker", "tools", "windows",
+];
+for (const moduleName of serverModules) {
+	const file = `server/${moduleName}.mjs`;
+	if (!statSync(path.join(root, file), { throwIfNoEntry: false })?.isFile()) fail(`${file} missing`);
+}
 const png = readFileSync(path.join(root, "assets/icon.png"));
 const [w, h] = [png.readUInt32BE(16), png.readUInt32BE(20)];
 if (png.toString("ascii", 1, 4) !== "PNG" || w !== h || w < 512 || w > 2048) fail(`assets/icon.png must be a square PNG of 512-2048 px (got ${w}x${h})`);

@@ -50,4 +50,4 @@ jobs:
       # Check both hosts' manifests in the working tree. Release also checks the packaged copies.
       - run: node scripts/check-manifests.mjs
       # Claude Code's own validator; it needs no login.
-      - run: npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate .
+      - run: npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate --strict .

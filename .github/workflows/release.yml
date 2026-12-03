@@ -41,6 +41,8 @@ jobs:
           git archive --format=zip --prefix=paotui/ -o "dist/paotui-$version.zip" HEAD
           git archive --format=tar.gz --prefix=paotui/ -o "dist/paotui-$version.tar.gz" HEAD
           (cd dist && sha256sum paotui-* > SHA256SUMS)
+      - name: Check the built archive checksums
+        run: (cd dist && sha256sum --check SHA256SUMS)
       - name: Set up pinned Antigravity CLI
         env:
           # Linux x64 build and checksum from Google's Antigravity CLI manifest.
@@ -65,6 +67,7 @@ jobs:
           mkdir -p pkg/zip pkg/tar
           unzip -q "dist/paotui-$version.zip" -d pkg/zip
           tar -xzf "dist/paotui-$version.tar.gz" -C pkg/tar
+          diff -rq pkg/zip/paotui pkg/tar/paotui
           for package in pkg/{zip,tar}/paotui; do
             echo "Validating $package"
             node "$package/scripts/check-manifests.mjs" --tag "$PAOTUI_RELEASE_TAG"
