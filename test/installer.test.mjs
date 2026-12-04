@@ -178,6 +178,33 @@ test("installer detects Windows command aliases and leaves unselected hosts alon
 	for (const [host, config] of Object.entries(configs)) if (host !== "opencode") assert.ok(!existsSync(config.dir));
 });
 
+for (const endpoint of ["serverUrl", "url", "httpUrl"]) test(`Antigravity migrates a bundled ${endpoint} entry to stdio and restores it`, t => {
+	const { configs, launcher, invoke } = scratch(t);
+	const { dir, file } = configs.agy;
+	const bundled = path.join(dir, "plugins", "paotui", "mcp_config.json");
+	const options = {
+		timeoutSeconds: 37, disabled: true, enabledTools: ["capabilities"], disabledTools: ["click"],
+		tools: { capabilities: { eager: true } },
+	};
+	const auth = endpoint === "url" ? { oauth: { clientId: "fixture-client" } } : { authProviderType: "google_credentials" };
+	const unrelated = { serverUrl: "http://127.0.0.1:9/other", timeoutSeconds: 11 };
+	const original = win(JSON.stringify({ mcpServers: {
+		paotui: { [endpoint]: "http://127.0.0.1:9/mcp", headers: { "X-Fixture": "keep on restoration" }, ...auth, ...options },
+		unrelated,
+	} }, null, 2) + "\n");
+	write(bundled, original);
+	invoke(["install", "agy"]);
+	assert.deepEqual(parse(bundled), { mcpServers: { paotui: { ...options, command: process.execPath, args: [launcher] }, unrelated } });
+	assert.ok(!existsSync(file), "the server remains bundled in the plugin");
+	const installed = read(bundled);
+	const reinstall = invoke(["install", "agy"]);
+	assert.equal(reinstall[0], "agy: already configured");
+	assert.ok(!reinstall.some(line => line.startsWith("Backup:")));
+	assert.equal(read(bundled), installed);
+	invoke(["uninstall", "agy"]);
+	assert.equal(read(bundled), original);
+});
+
 test("install retains OMP environment, working directory and client timeout", t => {
 	const { configs, launcher, temp, invoke } = scratch(t);
 	const { file } = configs.omp;

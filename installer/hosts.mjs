@@ -180,7 +180,10 @@ export const hostWriters = {
 		const server = ["mcpServers", "paotui"];
 		const direct = plan.value(file, "json").mcpServers?.paotui;
 		const existing = plan.value(mcp, "json").mcpServers?.paotui ?? {};
-		const changes = [...stdioFields(server, ctx), ...dropFields(server, existing, "type", "url", "headers")];
+		const changes = [
+			...stdioFields(server, ctx),
+			...dropFields(server, existing, "type", "serverUrl", "url", "httpUrl", "headers", "authProviderType", "oauth"),
+		];
 		for (const [key, value] of Object.entries(paotuiEnv(direct?.env))) {
 			if (!Object.hasOwn(existing.env ?? {}, key)) changes.push(put([...server, "env", key], value));
 		}
