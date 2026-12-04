@@ -660,19 +660,51 @@ const isGecko = attributes => axAttribute(attributes, "FrameworkId") === "STRING
 const GECKO_DISABLED = "InputFailed: the Gecko element is disabled. Wait for it to become enabled.";
 const CHROMIUM_VALUE_DISABLED = "InputFailed: the Chromium element is disabled. Wait for it to become enabled.";
 
-/** Chromium can advertise Invoke on a hidden tab Close button and then do nothing. */
-async function requireVisibleTabClose(s, ref, attributes) {
-	let cause = "is offscreen";
-	if (axAttribute(attributes, "IsOffscreen") !== "BOOL(true)") {
-		const { width, height } = await s.axNode(ref);
-		if (width > 0 && height > 0) return;
-		cause = "has empty bounds";
+const isChromiumTabClose = attributes => axAttribute(attributes, "FrameworkId") === "STRING(Chrome)" &&
+	axAttribute(attributes, "ClassName") === "STRING(TabCloseButton)";
+
+/** ClassName and tab roles alone are not proof: Chromium exposes HTML classes and ARIA roles too. */
+async function nativeTabCloseOwner(s, ref) {
+	const tab = await s.axParent(ref);
+	if (tab?.role !== "tab" || !tab.ref) return;
+	const seen = new Set([ref, tab.ref]);
+	let inStrip = false;
+	for (let node = await s.axParent(tab.ref); node?.ref && !seen.has(node.ref); node = await s.axParent(node.ref)) {
+		if (node.nativeRole === "Document" || node.nativeRole === "RootWebArea" || node.role === "document" || node.role === "webarea")
+			return;
+		if (node.role === "tabgroup") inStrip = true;
+		if (node.role === "window") {
+			if (!inStrip) return;
+			const root = await s.axAttributes(node.ref);
+			if (axAttribute(root, "FrameworkId") === "STRING(Win32)" &&
+				/^STRING\(Chrome_WidgetWin(?:_\d+)?\)$/.test(axAttribute(root, "ClassName")) &&
+				/^I4\([1-9]\d*\)$/.test(axAttribute(root, "NativeWindowHandle")))
+				return { tabRef: tab.ref, windowRef: node.ref };
+			return;
+		}
+		seen.add(node.ref);
 	}
-	const parent = await s.axParent(ref);
-	const select = parent?.role === "tab" && parent.ref
-		? `Select tab ${parent.ref} with element_press (action "select")`
-		: "Select the owning tab in the browser";
-	throw new Error(`InputFailed: the browser tab's Close button ${cause}; no input was sent. ${select}, verify it is active, then press Ctrl+W in its window.`);
+}
+
+/** Re-run inside the modal watch's preflight, after any takeover activation. */
+function prepareTabClose(s, ref) {
+	let previous;
+	const stale = () => new Error(`StaleRef: ${ref} expired; read the element again with ax_tree or ax_find`);
+	return async () => {
+		const owner = await nativeTabCloseOwner(s, ref);
+		const attributes = owner && await s.axAttributes(ref);
+		const current = attributes && isChromiumTabClose(attributes) ? owner : undefined;
+		if (previous && (current?.tabRef !== previous.tabRef || current?.windowRef !== previous.windowRef)) throw stale();
+		if (!current) return;
+		previous = current;
+		const node = await s.axNode(ref);
+		if (!node) throw stale();
+		const { width, height } = node;
+		const cause = axAttribute(attributes, "IsOffscreen") === "BOOL(true)" ? "is offscreen"
+			: Number.isFinite(width) && Number.isFinite(height) && (width <= 0 || height <= 0) ? "has empty bounds" : undefined;
+		if (cause)
+			throw new Error(`InputFailed: the browser tab's Close button ${cause}; no input was sent. Select tab ${current.tabRef} with element_press (action "select"). Verify that tab is active. Re-read it with ax_element (children: true) and press its visible Close button with element_press.`);
+	};
 }
 
 async function enabledBrowserNode(s, ref, attributes, disabled) {
@@ -1843,8 +1875,6 @@ const TOOLS = [
 			const framework = axAttribute(attributes, "FrameworkId");
 			const gecko = framework === "STRING(Gecko)";
 			const activate = key === "press" || key === "invoke";
-			if (activate && framework === "STRING(Chrome)" && axAttribute(attributes, "ClassName") === "STRING(TabCloseButton)")
-				await requireVisibleTabClose(s, a.ref, attributes);
 			let browser;
 			if (gecko) {
 				const node = await enabledBrowserNode(s, a.ref, attributes, GECKO_DISABLED);
@@ -1852,7 +1882,8 @@ const TOOLS = [
 				browser = await browserWindow(ctx, s, a.ref, attributes);
 			}
 			const target = gecko ? browser.target : refTargets.get(a.ref);
-			const prepare = browser && (windows => requireGeckoForeground(browser, "press", windows));
+			const prepare = browser ? windows => requireGeckoForeground(browser, "press", windows)
+				: activate && isChromiumTabClose(attributes) ? prepareTabClose(s, a.ref) : undefined;
 			const lines = await watchAction(ctx, s, `${action} performed on ${a.ref}`, target,
 				() => s.axPerform(a.ref, action), prepare);
 			if (!lines.includes(RECYCLED)) lines.push("Verify with a fresh read.");

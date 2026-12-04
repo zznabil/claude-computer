@@ -772,7 +772,8 @@ function count(id, event) {
 				const offscreen = props.get("IsOffscreen");
 				const buttonState = closeInfo?.node;
 				const cause = offscreen === "BOOL(true)" ? "is offscreen"
-					: buttonState && (buttonState.width <= 0 || buttonState.height <= 0) ? "has empty bounds" : undefined;
+					: Number.isFinite(buttonState?.width) && Number.isFinite(buttonState.height) &&
+						(buttonState.width <= 0 || buttonState.height <= 0) ? "has empty bounds" : undefined;
 				if (!buttonState || props.get("ClassName") !== "STRING(TabCloseButton)" || !cause)
 					return skip(action, "observer did not see a hidden Brave tab Close button");
 
@@ -800,9 +801,10 @@ function count(id, event) {
 				const after = await pages();
 				const unchanged = sameTabs(after, inventory);
 				Object.assign(trace, { pressReply: pressed.text, afterPress: after.length, unchanged, targetStillOpen: after.some(page => page.id === target.id) });
-				const recoveryRef = /Select tab (e\d+) with element_press \(action "select"\), verify it is active, then press Ctrl\+W in its window/.exec(pressed.text)?.[1];
+				const recoveryRef = /Select tab (e\d+) with element_press \(action "select"\)/.exec(pressed.text)?.[1];
+				const recoveryAdvice = pressed.text.includes("Re-read it with ax_element (children: true) and press its visible Close button");
 				const afterPress = await ownWindow();
-				if (!pressed.isError || !recoveryRef || !pressed.text.includes(`${cause}; no input was sent.`) || !unchanged ||
+				if (!pressed.isError || recoveryRef !== tab.ref || !recoveryAdvice || !pressed.text.includes(`${cause}; no input was sent.`) || !unchanged ||
 					!afterPress?.focused || afterPress.title !== before.title) {
 					const effect = !pressed.isError
 						? !!await wait(async () => sameTabs(await pages(), survivors), 1800)
@@ -818,15 +820,24 @@ function count(id, event) {
 				const verifiedActive = !selected.isError && active?.focused && isTargetActive(active);
 				Object.assign(trace, { selectReply: selected.text, afterSelect: afterSelect.length, verifiedActive });
 				if (!verifiedActive || !sameTabs(afterSelect, inventory))
-					return check(action, { call: combine(...calls), effect: false, note: "recovery did not activate just the intended tab; Ctrl+W not sent" });
+					return check(action, { call: combine(...calls), effect: false, note: "recovery did not activate just the intended tab; Close not pressed" });
 
-				const closed = await press(w.id, "ctrl+w", call);
+				const refreshed = await call("ax_element", { ref: recoveryRef, children: true });
+				calls.push(refreshed);
+				const freshTab = parse(refreshed);
+				const [visibleClose, extraClose] = exactButton(freshTab?.children, "Close");
+				const stillActive = await ownWindow();
+				if (refreshed.isError || freshTab?.node?.title !== target.title || !visibleClose?.ref || extraClose ||
+					!(visibleClose.width > 0 && visibleClose.height > 0) || !stillActive?.focused || !isTargetActive(stillActive))
+					return check(action, { call: combine(...calls), effect: false, note: "could not confirm the active tab's visible Close; no press sent" });
+				trace.recoveryCloseBounds = sign(visibleClose);
+				const closed = await call("element_press", { ref: visibleClose.ref });
 				calls.push(closed);
-				const exactSurvivors = !!await wait(async () => sameTabs(await pages(), survivors), 2100);
+				const exactSurvivors = !!await wait(async () => sameTabs(await pages(), survivors) && !!await ownWindow(), 2100);
 				Object.assign(trace, { closeReply: closed.text, afterRecovery: (await pages()).length, exactSurvivors });
 				check(action, { call: combine(...calls), effect: exactSurvivors, expectedRefusal: exactSurvivors && !closed.isError,
-					note: !exactSurvivors ? "Ctrl+W did not leave the exact surviving tab IDs and URLs"
-						: closed.isError ? "Ctrl+W reported an error after the intended tab closed" : "" });
+					note: !exactSurvivors ? "pressing the visible Close did not leave the exact surviving tab IDs and URLs"
+						: closed.isError ? "the visible Close press reported an error after the intended tab closed" : "" });
 			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
 		},
 		async menustrip() {

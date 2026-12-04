@@ -43,7 +43,7 @@ async function withBrowser(test) {
 			state.keys.push(keys);
 		}
 		async axAttributes(ref) { return state.elements?.[ref]?.attributes ?? [["FrameworkId", "STRING(Chrome)"]]; }
-		async axNode(ref) { return state.elements?.[ref]; }
+		async axNode(ref) { return state.missingNode === ref ? null : state.elements?.[ref]; }
 		async axParent(ref) { return state.elements?.[ref]?.parent; }
 		async axPerform(ref, action) {
 			state.pressAttempts.push([ref, action]);
@@ -54,6 +54,7 @@ async function withBrowser(test) {
 		async raiseWindow(id) {
 			if (id === "2" && state.blockRestore) throw new Error("could not restore previous focus");
 			state.front = id;
+			state.afterRaise?.(id);
 		}
 	}
 	useNative({ DesktopSession: Session });
@@ -207,9 +208,16 @@ const tabClose = (width, height, offscreen) => ({
 		["IsOffscreen", `BOOL(${offscreen})`], ["IsEnabled", "BOOL(true)"]],
 });
 
+const chromeTabStrip = {
+	e9: { parent: { ref: "e10", role: "tabgroup" } },
+	e10: { parent: { ref: "e11", role: "window" } },
+	e11: { attributes: [["FrameworkId", "STRING(Win32)"], ["ClassName", "STRING(Chrome_WidgetWin_1)"],
+		["NativeWindowHandle", "I4(1)"]] },
+};
+
 test("#20 hidden tab Close refuses without sending input or taking focus", async () => {
 	await withBrowser(async state => {
-		state.elements = { e1: tabClose(0, 0, false), e2: tabClose(28, 0, false), e3: tabClose(28, 28, true) };
+		state.elements = { ...chromeTabStrip, e1: tabClose(0, 0, false), e2: tabClose(28, 0, false), e3: tabClose(28, 28, true) };
 		for (const [args, cause] of [
 			[{ ref: "e1" }, /has empty bounds/],
 			[{ ref: "e2", action: "invoke" }, /has empty bounds/],
@@ -218,7 +226,7 @@ test("#20 hidden tab Close refuses without sending input or taking focus", async
 			await assert.rejects(invoke("element_press", args), error => {
 				assert.match(error.message, cause);
 				assert.match(error.message, /no input was sent/);
-				assert.match(error.message, /Select tab e9 with element_press.*"select".*verify it is active.*Ctrl\+W in its window/);
+				assert.match(error.message, /Select tab e9 with element_press.*"select".*Verify that tab is active.*ax_element \(children: true\).*press its visible Close button/);
 				return true;
 			});
 		}
@@ -230,6 +238,7 @@ test("#20 a visible tab Close and another Chromium Close control keep their AX a
 	await withBrowser(async state => {
 		state.front = "1";
 		state.elements = {
+			...chromeTabStrip,
 			e1: tabClose(28, 28, false),
 			e2: { title: "Close", width: 0, height: 0, attributes: [["FrameworkId", "STRING(Chrome)"], ["ClassName", "STRING(Button)"]] },
 		};
@@ -238,5 +247,58 @@ test("#20 a visible tab Close and another Chromium Close control keep their AX a
 			assert.match(result.content[0].text, new RegExp(`^press performed on ${ref}\\b`));
 		}
 		assert.deepEqual(state.pressAttempts, [["e1", "press"], ["e2", "press"]]);
+	});
+});
+
+test("#20 matching Chromium page classes do not make a button a native tab Close", async () => {
+	await withBrowser(async state => {
+		state.front = "1";
+		state.elements = {
+			...chromeTabStrip,
+			e1: { ...tabClose(1, 1, true), parent: { ref: "e12", role: "group" } },
+			e2: { ...tabClose(1, 1, true), parent: { ref: "e13", role: "tab" } },
+			e13: { parent: { ref: "e14", role: "tabgroup" } },
+			e14: { parent: { ref: "e15", role: "textarea", nativeRole: "Document" } },
+			e15: { parent: { ref: "e11", role: "window" } },
+		};
+		for (const ref of ["e1", "e2"]) {
+			const result = await invoke("element_press", { ref });
+			assert.match(result.content[0].text, new RegExp(`^press performed on ${ref}\\b`));
+		}
+		assert.deepEqual(state.pressAttempts, [["e1", "press"], ["e2", "press"]]);
+	});
+});
+
+test("#20 takeover rechecks the tab Close before a second attempt", async () => {
+	for (const [change, error] of [
+		[button => { button.width = 0; }, /has empty bounds; no input was sent/],
+		[button => { button.attributes[2][1] = "BOOL(true)"; }, /is offscreen; no input was sent/],
+		[button => { button.parent = { ref: "e12", role: "tab" }; }, /^Error: StaleRef: e1 expired/],
+	]) {
+		await withBrowser(async state => {
+			state.elements = { ...chromeTabStrip, e1: tabClose(28, 28, false), e12: chromeTabStrip.e9 };
+			state.afterRaise = id => { if (id === "1") change(state.elements.e1); };
+			await assert.rejects(invoke("element_press", { ref: "e1" }), error);
+			assert.deepEqual([state.pressAttempts, state.presses, state.front], [[["e1", "press"]], 0, "2"]);
+		});
+	}
+});
+
+test("#20 a missing node is stale, but incomplete bounds alone do not refuse a press", async () => {
+	await withBrowser(async state => {
+		state.front = "1";
+		state.elements = {
+			...chromeTabStrip,
+			e1: tabClose(28, 28, false),
+			e2: tabClose(undefined, 0, false),
+			e3: tabClose(28, -Infinity, false),
+		};
+		state.missingNode = "e1";
+		await assert.rejects(invoke("element_press", { ref: "e1" }), /^Error: StaleRef: e1 expired/);
+		for (const ref of ["e2", "e3"]) {
+			const result = await invoke("element_press", { ref });
+			assert.match(result.content[0].text, new RegExp(`^press performed on ${ref}\\b`));
+		}
+		assert.deepEqual(state.pressAttempts, [["e2", "press"], ["e3", "press"]]);
 	});
 });
