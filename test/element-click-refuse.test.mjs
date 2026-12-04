@@ -70,6 +70,7 @@ test("#50 a WPF value-setting fallback under refuse diagnoses its plain click", 
 	let value = "old";
 	const input = [];
 	class WpfFieldSession extends Session {
+		async axAttributes() { return [["FrameworkId", "STRING(WPF)"]]; }
 		async listWindows() {
 			return [{ id: "1", focused }, { id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: !focused }];
 		}

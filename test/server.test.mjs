@@ -49,7 +49,8 @@ class FakeSession {
 		return impl.close ? impl.close() : Promise.resolve();
 	}
 }
-useNative({ DesktopSession: FakeSession, readImageFromClipboard: () => impl.readImageFromClipboard() });
+const fakeNative = { DesktopSession: FakeSession, readImageFromClipboard: () => impl.readImageFromClipboard() };
+useNative(fakeNative);
 
 let nextId = 0;
 const start = (name, args = {}, requestId = ++nextId) => callTool(name, args, { requestId });
@@ -1335,6 +1336,52 @@ test("E worker IPC preserves Uint8Array frames in capture and observe", async ()
 	}
 });
 
+test("#60 a hung native worker reports Escape on the write that was stopped", async () => {
+	const { createWorkerSession } = await import("../server/session.mjs");
+	const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { pathToFileURL } = await import("node:url");
+	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-write-stop-"));
+	const addon = path.join(dir, "addon.mjs");
+	writeFileSync(addon, `export const native = { DesktopSession: class {
+		escapeStops = 0;
+		capabilities = { backend: "win32" };
+		value = "before";
+		setRunDeadline() {} cancel() {} close() {}
+		axAttributes() { return [["FrameworkId", "STRING(Chrome)"]]; }
+		axNode() { return { ref: "e1", role: "textfield", enabled: true, value: this.value }; }
+		async axSetValue(_ref, value) {
+			if (value === "hang") {
+				this.escapeStops++;
+				await new Promise(() => {});
+			}
+			this.value = value;
+		}
+	} };`);
+	const previous = process.env.PAOTUI_TEST_ADDON;
+	process.env.PAOTUI_TEST_ADDON = pathToFileURL(addon).href;
+	const workers = [createWorkerSession(), createWorkerSession()];
+	const [first, replacement] = workers;
+	try {
+		await Promise.all(workers.map(worker => worker.ready));
+		let next = 0;
+		useNative({ DesktopSession: class { constructor() { return workers[next++]; } } });
+		await assert.rejects(start("element_set_value", { ref: "e1", value: "hang" }),
+			/UserStopped: .*The value write may have applied\./);
+		assert.equal(first.escapeStops, 1);
+		assert.match(await run("element_set_value", { ref: "e1", value: "next" }), /^value set on e1; verified/);
+		assert.equal((await replacement.axNode("e1")).value, "next");
+	} finally {
+		await shutdown(10);
+		await Promise.all(workers.map(worker => worker.close()));
+		useNative(fakeNative);
+		if (previous === undefined) delete process.env.PAOTUI_TEST_ADDON;
+		else process.env.PAOTUI_TEST_ADDON = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---------- Round 5: Item F (RefEdit End+Shift+Home+Backspace) and Item G (value query retry) ----------
 test("F element_set_value retries with End+Shift+Home+Backspace when Ctrl+A appends", async () => {
 	impl.listWindows = async () => [main];
@@ -1829,11 +1876,156 @@ test("#57 a timed-out Gecko write tells the caller to inspect before retrying", 
 	await geckoClickFixture();
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "old" });
 	impl.axSetValue = never;
-	const reply = await run("element_set_value", { ref: "e1", value: "New" });
-	assert.match(reply, /^ValueUnconfirmed: Gecko did not confirm the accessibility write\./);
-	assert.match(reply, /Inspect the intended field before retrying\.$/);
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "New" }),
+		/^Error: ValueUnconfirmed: the Gecko accessibility write did not finish before the worker deadline\..*Inspect the intended field before retrying\.$/);
 	assert.equal(called("axSetValue").length, 1);
 	assert.equal(called("typeText").length, 0);
+});
+
+test("#60 a late Chromium readback confirms a committed write without replaying input", async () => {
+	await chromiumClickFixture("1");
+	let value = "old";
+	let stale = false;
+	impl.axNode = async () => {
+		const node = { ...webButton, role: "textfield", value: stale ? "old" : value };
+		stale = false;
+		return node;
+	};
+	impl.axSetValue = async (_ref, wanted) => {
+		value = wanted;
+		stale = true;
+		throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+	};
+	impl.keyChord = async () => {
+		throw new Error("BackgroundUnavailable: embedded Chromium requires system keystrokes; no input was sent");
+	};
+
+	assert.equal(await run("element_set_value", { ref: "e1", value: "New" }), "value set on e1; verified with accessibility");
+	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "New"]]);
+	for (const method of ["axClick", "axKeyChord", "keyChord", "typeText", "raiseWindow"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#60 Chromium distinguishes definite refusals from an unconfirmed write", async () => {
+	await chromiumClickFixture("1");
+	const args = { ref: "e1", value: "new" };
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "old" });
+	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed: Cannot call SetValue on read only value"); };
+	await assert.rejects(start("element_set_value", args), {
+		message: "AxUnsupported: the Chromium field is read-only. Ask the user to make the change in an editable control.",
+	});
+	impl.axSetValue = async () => { throw new Error("AxUnsupported: this control has no writable value"); };
+	await assert.rejects(start("element_set_value", args), {
+		message: "AxUnsupported: this Chromium control does not expose a writable value. Ask the user to make the change in an editable control.",
+	});
+	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed during SetValue"); };
+	await assert.rejects(start("element_set_value", args), {
+		message: "ValueUnconfirmed: the Chromium field retained its previous value after the write attempt. The page may have reverted the write. Inspect the intended field before retrying.",
+	});
+	assert.equal(called("axSetValue").length, 3);
+	for (const method of ["axClick", "axKeyChord", "keyChord", "typeText", "raiseWindow"])
+		assert.equal(called(method).length, 0, method);
+});
+
+test("#60 browser writes do not skip a matching but stale initial value", async () => {
+	await chromiumClickFixture("1");
+	let actual = "different";
+	const initialReads = ["before", "different"];
+	impl.axNode = async () => {
+		return { ...webButton, role: "textfield", value: initialReads.shift() ?? actual };
+	};
+	impl.axSetValue = async (_ref, value) => { actual = value; };
+	assert.match(await run("element_set_value", { ref: "e1", value: "before" }), /^value set on e1; verified/);
+	assert.equal(actual, "before");
+	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "before"]]);
+});
+
+test("#60 a matching browser cache cannot verify a rejected write", async () => {
+	await chromiumClickFixture("1");
+	let actual = "kept";
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "before" });
+	impl.axSetValue = async (_ref, value) => {
+		// The input validator restores the value while UIA still reports "before".
+		actual = value === "before" ? "kept" : value;
+	};
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "before" }),
+		/ValueUnconfirmed: the Chromium readback still matches its pre-write value/);
+	assert.equal(actual, "kept");
+	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "before"]]);
+	assert.equal(called("axClick").length, 0);
+});
+
+test("#60 reports when a browser field reverts after exposing the requested value", async () => {
+	await chromiumClickFixture("1");
+	const values = ["before", "new", "before"];
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: values.shift() ?? "before" });
+	impl.axSetValue = async () => undefined;
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "new" }),
+		/ValueUnconfirmed: the Chromium field reverted from the requested value during readback/);
+	assert.equal(called("axSetValue").length, 1);
+});
+
+test("#60 provider acceptance does not verify a protected value", async () => {
+	await chromiumClickFixture("1");
+	const attributes = impl.axAttributes;
+	impl.axAttributes = async ref => [...await attributes(ref), ["IsPassword", "BOOL(true)"]];
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: undefined });
+	impl.axSetValue = async () => undefined;
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "synthetic-password" }), {
+		message: "ValueUnconfirmed: the Chromium field is protected and its value cannot be verified through accessibility. Inspect the intended field before retrying.",
+	});
+	assert.equal(called("axSetValue").length, 1);
+	assert.equal(called("axNode").length, 1);
+});
+
+test("#60 an absent browser value alone does not confirm a clear", async () => {
+	await chromiumClickFixture("1");
+	let value = "before";
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value });
+	impl.axSetValue = async () => { value = undefined; };
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "" }),
+		/ValueUnconfirmed: the requested value could not be verified on the Chromium field/);
+	value = "before";
+	impl.axSetValue = async () => { value = ""; };
+	assert.match(await run("element_set_value", { ref: "e1", value: "" }), /^value set on e1; verified/);
+});
+
+test("#60 stop and cancel take priority over browser write preflight decisions", async () => {
+	await chromiumClickFixture("1");
+	const args = { ref: "e1", value: "new" };
+	for (const enabled of [true, false]) {
+		impl.axNode = async () => {
+			sessions[0].escapeStops++;
+			return { ...webButton, role: "textfield", value: "new", enabled };
+		};
+		await assert.rejects(start("element_set_value", args), /UserStopped: .*Nothing was sent\./);
+	}
+	const id = ++nextId;
+	impl.axNode = async () => {
+		cancelRequest(id);
+		return webButton;
+	};
+	await assert.rejects(start("element_set_value", args, id), /Cancelled: .*before writing\. Nothing was sent\./);
+	assert.equal(called("axSetValue").length, 0);
+});
+
+test("#60 stopping Chromium write verification propagates the original error", async () => {
+	await chromiumClickFixture("1");
+	const args = { ref: "e1", value: "new" };
+	for (const message of ["UserStopped: stop after dispatch", "Cancelled: native verification cancelled"]) {
+		let writeStarted = false;
+		impl.axNode = async () => {
+			if (writeStarted) throw new Error(message);
+			return { ...webButton, role: "textfield", value: "old" };
+		};
+		impl.axSetValue = async () => {
+			writeStarted = true;
+			throw new Error('AxFailed: wrote 3 characters, but the field now reads "old"');
+		};
+		await assert.rejects(start("element_set_value", args), { message });
+	}
+	assert.equal(called("axSetValue").length, 2);
+	assert.equal(called("axClick").length, 0);
 });
 
 test("#58 Gecko typing requires the requested element to hold focus", async () => {
@@ -1927,19 +2119,19 @@ for (const role of ["image", "group"]) {
 	});
 }
 
-test("Gecko rejects definite write refusals and recognizes an already satisfied value", async () => {
+test("Gecko rejects definite write refusals even when an unverified value matches", async () => {
 	await geckoClickFixture("1");
 	const args = { ref: "e1", value: "new" };
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "retained" });
 	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed: Cannot call SetValue on read only value"); };
 	await assert.rejects(start("element_set_value", args), /AxUnsupported: the Gecko field is read-only/);
-	assert.equal(await run("element_set_value", { ...args, value: "retained" }), "e1 already has the requested value. No write was needed.");
+	await assert.rejects(start("element_set_value", { ...args, value: "retained" }), /AxUnsupported: the Gecko field is read-only/);
 
 	impl.axSetValue = async () => { throw new Error("AxFailed: field has no writable value pattern"); };
 	await assert.rejects(start("element_set_value", args), /AxUnsupported: this Gecko control does not expose a writable value/);
 	impl.axNode = async () => webButton;
 	await assert.rejects(start("element_set_value", args), /AxUnsupported: this Gecko control does not expose a writable value/);
-	assert.equal(called("axSetValue").length, 2);
+	assert.equal(called("axSetValue").length, 3);
 });
 
 test("a user stop takes priority over a confirmed Gecko value during verification", async () => {

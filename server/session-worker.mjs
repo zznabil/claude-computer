@@ -21,7 +21,8 @@ process.on("message", async msg => {
 	if (!msg || typeof msg !== "object") return;
 	const { id, method, args = [] } = msg;
 	try {
-		const result = await session[method](...args);
+		// The getter is synchronous and can answer while the native command queue is hung.
+		const result = method === "readEscapeStops" ? session.escapeStops : await session[method](...args);
 		process.send?.({ type: "reply", id, ok: true, result, meta: meta() });
 		if (method === "close") process.exit(0);
 	} catch (error) {

@@ -44,6 +44,7 @@ const ESCAPE = argv.includes("--escape-gate");
 const desktopMode = opt("desktop", "diagnostic");
 if (!["quiet", "contention", "diagnostic"].includes(desktopMode)) throw new Error("Unknown desktop scenario");
 const ONLY = desktopMode === "contention" ? new Set(["press_keys_dialog"]) : opt("only") ? new Set(opt("only").split(",")) : null;
+const webview2WriteOnly = ONLY?.size === 1 && ONLY.has("webview2_set_value");
 const ownedPids = new Set();
 const git = (...a) => {
 	try {
@@ -66,7 +67,11 @@ const isTopmost = hwnd =>
 let measured;
 const loadedAddons = new Set();
 function startServer(root, track = false) {
-	const child = spawn(process.execPath, [path.join(root, "server", "index.mjs")], { stdio: ["pipe", "pipe", track ? "pipe" : "ignore"], windowsHide: true });
+	// The observer can foreground its own fixture while the server under test reproduces #60 in refuse mode.
+	const env = webview2WriteOnly
+		? { ...process.env, PAOTUI_TAKEOVER: track ? "refuse" : "fallback" }
+		: process.env;
+	const child = spawn(process.execPath, [path.join(root, "server", "index.mjs")], { stdio: ["pipe", "pipe", track ? "pipe" : "ignore"], windowsHide: true, env });
 	if (child.pid) ownedPids.add(child.pid);
 	if (track) createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", line => {
 		const version = loadedAddonVersion(line);
@@ -651,13 +656,14 @@ const BASE_ORDER = [
 	["drag_takeover", Math.min(RUNS, 5)], ["aliases", RUNS], ["ax_find_within", RUNS], ["uia_stall", STALL_RUNS],
 	["type_text_tab_stress", STRESS_TAB], ["element_press_modal", RUNS],
 ];
-const V2_ORDER = Object.keys(V2_BUDGETS).map(name => [name,
+// The WebView2 value regression is opt-in so it does not change the standard score.
+const V2_ORDER = Object.keys(V2_BUDGETS).filter(name => name !== "webview2_set_value" || ONLY?.has(name)).map(name => [name,
 	name === "escape_gate" ? Number(ESCAPE) : ["multi_monitor_dpi", "ax_frames", "clipboard", "browser_crowded_close", "appcontainer"].includes(name) ? 1 : RUNS]);
 const ORDER = [...BASE_ORDER, ...V2_ORDER];
 const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6], press_keys_dialog: [2],
 	element_press_modal: [4], set_value_format_type: [5], set_value_dv_source: [5], click_window_frame: [11],
 	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23], chromium_background_press: [39],
-	webview2_element_click: [46], webview2_overlap_click: [46], webview2_descendant_click: [46] };
+	webview2_element_click: [46], webview2_overlap_click: [46], webview2_descendant_click: [46], webview2_set_value: [60] };
 const addDetail = (name, value) => (rec(name, V2_BUDGETS[name]).detail ??= []).push(value);
 const started = new Date().toISOString();
 const harnessHash = createHash("sha256");
@@ -866,4 +872,5 @@ if (failure) {
 	process.exit(1);
 }
 if (leakCheck.error || leakCheck.failureToClean?.length || excelCleanup?.status === "left-open" ||
-	(desktopMode === "quiet" && !desktop.qualified)) process.exitCode = 1;
+	(desktopMode === "quiet" && !desktop.qualified) ||
+	(webview2WriteOnly && out.per.webview2_set_value?.ok !== RUNS)) process.exitCode = 1;

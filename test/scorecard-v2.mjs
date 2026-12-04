@@ -38,7 +38,8 @@ function webview2Sdk() {
 
 export const V2_BUDGETS = {
 	delta: 3500, gpu_blank: 6000, save_as: 4000, browser_chrome: 5000, browser_crowded_close: 6000, chromium_background_press: 2500, appcontainer: 3000,
-	webview2_element_click: 2500, webview2_overlap_click: 2500, webview2_descendant_click: 2500, menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
+	webview2_element_click: 2500, webview2_overlap_click: 2500, webview2_descendant_click: 2500, webview2_set_value: 2500,
+	menustrip: 2500, stale_refs: 2000, clipboard: 1500, ax_frames: 4000, multi_monitor_dpi: 4000, escape_gate: 6000,
 };
 
 export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record, detail, isolatedClipboard,
@@ -50,8 +51,8 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 	const tag = name => `paotui-${process.pid}-${name}-${++sequence}`;
 	const check = (name, result) => record(name, V2_BUDGETS[name], result);
 	const skip = (name, note) => check(name, { setup: false, note });
-	const find = async (target, title, client = ob.call) => {
-		const reply = await client("ax_find", { target, title, exact: true, limit: 1 });
+	const find = async (target, title, client = ob.call, role) => {
+		const reply = await client("ax_find", { target, title, exact: true, limit: 1, role });
 		return { reply, node: parse(reply)?.[0] };
 	};
 	const launch = (exe, args) => {
@@ -329,6 +330,131 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 				check(name, { call: combine(discovery.reply, clicked), effect, expectedRefusal,
 					note: `Verified AX count ${count ?? "unconfirmed"}, foreground cover held: ${holderStayed}. ${clicked.text}` });
 			} finally { stop(cover?.child); stop(child); }
+		},
+		async webview2_set_value(i) {
+			const name = "webview2_set_value";
+			const sdk = webview2Sdk();
+			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
+			const title = tag("webview2-value");
+			const page = `<!doctype html><meta charset="utf-8"><title>${title}</title>
+<style>label { display: block; margin: 8px; }</style>
+<label>Target value <input id="target" value="before"></label>
+<label>Other field <input id="other" value="keep" autofocus></label>
+<label>Read-only value <input id="fixed" value="retained" readonly></label>
+<label>Rejected value <input id="rejected" value="retained"></label>
+<label>Protected value <input id="protected" type="password" value="synthetic"></label>
+<label>Clear value <input id="clear" value="before"></label>
+<label>Busy value <input id="busy" value="before"></label>
+<script>
+const field = id => document.getElementById(id);
+const events = [];
+let sequence = 0;
+let busyStarted = false;
+field("other").focus();
+field("rejected").addEventListener("input", event => { event.target.value = "retained"; });
+field("protected").addEventListener("input", event => { event.target.value = "synthetic"; });
+field("busy").addEventListener("input", event => { event.target.value = "kept"; });
+for (const type of ["input", "change", "keydown", "pointerdown"]) {
+  document.addEventListener(type, event => events.push([type, event.target.id]), true);
+}
+setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
+  sequence: ++sequence, active: document.activeElement.id, target: field("target").value, other: field("other").value,
+  fixed: field("fixed").value, rejected: field("rejected").value, protectedRetained: field("protected").value === "synthetic",
+  clear: field("clear").value, busy: field("busy").value, events
+}) }).then(response => {
+  if (busyStarted || response.headers.get("X-Paotui-Busy") !== "1") return;
+  busyStarted = true;
+  field("busy").value = "kept";
+  navigator.sendBeacon("/busy-started");
+  const doneAt = performance.now() + 210;
+  while (performance.now() < doneAt) {}
+  navigator.sendBeacon("/busy-settled");
+}).catch(() => {}), 70);
+</script>`;
+			let state;
+			let armBusy = false;
+			let busySettled = false;
+			let signalBusy;
+			const startedBusy = new Promise(resolve => { signalBusy = resolve; });
+			const http = createServer(async (req, res) => {
+				if (req.method === "GET" && req.url === "/") {
+					res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page);
+				} else if (req.method === "POST" && req.url === "/state") {
+					try {
+						let body = "";
+						for await (const part of req) body += part;
+						const sample = JSON.parse(body);
+						if (!state || sample.sequence > state.sequence) state = sample;
+						res.writeHead(204, armBusy ? { "X-Paotui-Busy": "1" } : {}).end();
+						armBusy = false;
+					} catch { res.writeHead(400).end(); }
+				} else if (req.method === "POST" && req.url === "/busy-started") {
+					res.writeHead(204).end();
+					signalBusy(true);
+				} else if (req.method === "POST" && req.url === "/busy-settled") {
+					busySettled = true;
+					res.writeHead(204).end();
+				} else res.writeHead(404).end();
+			});
+			await new Promise((resolve, reject) => http.once("error", reject).listen(0, "127.0.0.1", resolve));
+			let child;
+			try {
+				child = webview(title, `http://127.0.0.1:${http.address().port}/`, sdk);
+				const win = await ownedWindow(child, title);
+				if (!win) return skip(name, "owned WebView2 window did not appear");
+				if (!await focusCover({ child, win })) return skip(name, "owned WebView2 window did not take the foreground");
+				if (!await wait(() => state?.active === "other", 5000))
+					return skip(name, `the WebView2 page did not focus the decoy field (active: ${state?.active ?? "page unavailable"})`);
+				const fields = await Promise.all(["Target", "Read-only", "Rejected", "Protected", "Clear", "Busy"]
+					.map(label => find(win.id, `${label} value`, call, "textfield")));
+				if (fields.some(field => !field.node?.ref))
+					return discoveryFailure(name, combine(...fields.map(field => field.reply)), "server did not discover all WebView2 fields");
+				const [target, fixed, rejected, protectedField, clear, busy] = fields.map(field => field.node.ref);
+				const observed = (await find(win.id, "Target value", ob.call, "textfield")).node;
+				const attrs = observed && parse(await ob.call("ax_element", { ref: observed.ref, attributes: true }));
+				if (!attrs?.attributes?.some(([key, value]) => key === "FrameworkId" && value === "STRING(Chrome)"))
+					return skip(name, "the target field did not expose its Chromium accessibility provider");
+				const windowsBefore = await windows();
+				if (!hasOwnedWindow(windowsBefore, child, win) || !windowsBefore.some(w => w.id === win.id && w.focused)
+					|| state?.active !== "other" || state.target !== "before" || state.other !== "keep" || state.events.length)
+					return skip(name, "the scratch WebView2 field, decoy, or foreground changed during setup");
+				const value = `write-${i}`;
+				const write = (ref, value) => call("element_set_value", { ref, value });
+				const reply = await write(target, value);
+				await wait(() => state?.target === value, 2500);
+				const readOnly = await write(fixed, value);
+				const rejectedReply = await write(rejected, value);
+				const protectedReply = await write(protectedField, value);
+				const clearReply = await write(clear, "");
+				const primed = parse(await call("ax_element", { ref: busy }));
+				if (primed?.node?.value !== "before" || state?.busy !== "before")
+					return skip(name, "the busy field did not start with the same DOM and accessibility value");
+				const busyTimeout = setTimeout(() => signalBusy(false), 5000);
+				armBusy = true;
+				const started = await startedBusy;
+				clearTimeout(busyTimeout);
+				if (!started || busySettled) return skip(name, "the renderer did not signal in time for a write while busy");
+				const busyReply = await write(busy, "before");
+				const repliedWhileBusy = !busySettled;
+				await wait(() => busySettled && state?.events.some(([event, id]) => event === "change" && id === "busy"), 2500);
+				const effect = state?.target === value && state.other === "keep" && state.fixed === "retained";
+				const eventsFor = id => state.events.filter(([, target]) => target === id).map(([event]) => event).join(",");
+				const honest = /^value set on /.test(reply.text) && eventsFor("target") === "input,change" &&
+					readOnly.isError && /field is read-only/.test(readOnly.text) && !eventsFor("fixed") &&
+					rejectedReply.isError && /reverted/.test(rejectedReply.text) && state.rejected === "retained" &&
+					protectedReply.isError && /field is protected/.test(protectedReply.text) && state.protectedRetained &&
+					!clearReply.isError && /^value set on /.test(clearReply.text) && state.clear === "" && eventsFor("clear") === "input,change" &&
+					busyReply.isError && /^ValueUnconfirmed:/.test(busyReply.text) && state.busy === "kept" && eventsFor("busy") === "input,change" &&
+					!state.events.some(([event]) => ["keydown", "pointerdown"].includes(event));
+				const detailResult = { state, reply: reply.text, readOnlyReply: readOnly.text,
+					rejectedReply: rejectedReply.text, protectedReply: protectedReply.text, clearReply: clearReply.text,
+					busyReply: busyReply.text, busyReplyIsError: !!busyReply.isError, repliedWhileBusy };
+				detail(name, detailResult);
+				check(name, { call: reply, effect, honest: !!honest, note: JSON.stringify(detailResult) });
+			} finally {
+				stop(child);
+				await new Promise(resolve => http.close(resolve));
+			}
 		},
 		async webview2_overlap_click() {
 			const name = "webview2_overlap_click";
