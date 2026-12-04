@@ -213,6 +213,64 @@ for (const type of ["stdio", "http"]) test(`Claude keeps direct ${type} registra
 	assert.ok(!existsSync(skill));
 });
 
+for (const identity of ["paotui@paotui", "paotui@skills-dir"]) test(`Claude preserves ${identity} disablement through adoption and upgrade`, t => {
+	const { configs, launcher, invoke, temp } = scratch(t);
+	const { dir } = configs.claude;
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	const policy = { deny: ["mcp__plugin_paotui_paotui__click"] };
+	const original = win(JSON.stringify({ enabledPlugins: { [identity]: false, "unrelated@local": true }, permissions: policy }, null, 2) + "\n");
+	write(settings, original);
+	invoke(["install", "claude"]);
+	const installed = read(settings);
+	assert.deepEqual(parse(settings), {
+		enabledPlugins: { [identity]: false, "unrelated@local": true, "paotui@skills-dir": false },
+		permissions: policy,
+	});
+	assert.deepEqual(parse(manifest).mcpServers.paotui.args, [launcher]);
+	invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+	assert.equal(parse(manifest).version, "99.0.0");
+	assert.equal(read(settings), installed);
+	invoke(["uninstall", "claude"]);
+	assert.equal(read(settings), original);
+});
+
+for (const legacy of [true, false]) test(`Claude refuses conflicting plugin preferences with legacy ${legacy}`, t => {
+	const { configs, launcher, invoke, root } = scratch(t);
+	const settings = path.join(configs.claude.dir, "settings.json");
+	const original = JSON.stringify({ enabledPlugins: { "paotui@paotui": legacy, "paotui@skills-dir": !legacy } });
+	write(settings, original);
+	assert.throws(() => invoke(["install", "hermes", "claude"]), error =>
+		error.message.includes(settings) && error.message.includes("conflicting preferences") && error.message.includes("rerun install"));
+	assert.equal(read(settings), original);
+	assert.ok(!existsSync(launcher));
+	assert.ok(!existsSync(configs.hermes.dir));
+	assert.deepEqual(readdirSync(root), []);
+});
+
+for (const legacy of [true, undefined]) test(`Claude keeps user changes to a managed ${legacy ? "migrated" : "fresh"} plugin preference`, t => {
+	const { configs, invoke, temp } = scratch(t);
+	const { dir } = configs.claude;
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	const id = "paotui@skills-dir";
+	if (legacy) write(settings, JSON.stringify({ enabledPlugins: { "paotui@paotui": true } }));
+	invoke(["install", "claude"]);
+	assert.equal(parse(settings).enabledPlugins[id], true);
+	assert.equal(parse(settings).enabledPlugins["paotui@paotui"], legacy ? false : undefined);
+	const removed = editConfig("json", read(settings), [[["enabledPlugins", id], undefined, "delete"]]);
+	write(settings, removed);
+	invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+	assert.equal(read(settings), removed);
+	assert.equal(parse(manifest).version, "99.0.0");
+	for (const enabled of [false, true]) {
+		const changed = editConfig("json", read(settings), [[["enabledPlugins", id], enabled]]);
+		write(settings, changed);
+		invoke(["install", "claude"]);
+		assert.equal(read(settings), changed);
+	}
+});
+
 for (const endpoint of ["stdio", "serverUrl", "url", "httpUrl"]) test(`Antigravity keeps direct ${endpoint} settings and its existing permission namespace`, t => {
 	const { configs, launcher, invoke, temp, env } = scratch(t);
 	const { dir, file } = configs.agy;
@@ -319,6 +377,23 @@ for (const endpoint of ["serverUrl", "url", "httpUrl"]) test(`Antigravity migrat
 	assert.equal(read(bundled), installed);
 	invoke(["uninstall", "agy"]);
 	assert.equal(read(bundled), original);
+});
+
+for (const scope of ["direct", "bundled"]) test(`Antigravity keeps later disablement when uninstalling an upgraded ${scope} server`, t => {
+	const { configs, invoke, temp } = scratch(t);
+	const { dir, file } = configs.agy;
+	const server = scope === "direct" ? file : path.join(dir, "plugins", "paotui", "mcp_config.json");
+	const original = { mcpServers: { paotui: { command: "old", args: ["old.mjs"] }, review: { command: "keep" } } };
+	write(server, JSON.stringify(original));
+	invoke(["install", "agy"]);
+	const keys = ["mcpServers", "paotui", "disabled"];
+	const disabled = editConfig("json", read(server), [[keys, true]]);
+	write(server, disabled);
+	invoke(["install", "agy"], newerSource(temp, "99.0.0"));
+	assert.equal(read(server), disabled);
+	invoke(["uninstall", "agy"]);
+	original.mcpServers.paotui.disabled = true;
+	assert.deepEqual(parse(server), original);
 });
 
 test("install retains OMP environment, working directory and client timeout", t => {
@@ -447,6 +522,140 @@ for (const style of ["block", "flow"]) for (const boundary of ["sibling", "eof"]
 	write(file, migrated + footer);
 	invoke(["uninstall", "hermes"]);
 	assert.equal(read(file), original + footer);
+});
+
+for (const scope of ["flow args", "block args", "whole server"]) test(`Hermes detaches shared ${scope} without changing sibling values`, t => {
+	const { configs, launcher, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	const args = scope === "block args" ? "    args: &shared\n      - old.mjs # original args" : "    args: &shared [old.mjs] # original args";
+	const entries = scope === "whole server"
+		? `  paotui: &shared {command: node, args: [old.mjs], enabled: false} # original server
+  sibling_a: *shared # first reference
+  sibling_b: {<<: *shared, args: [own.mjs]} # local arguments`
+		: `  paotui:\n    command: node\n${args}
+  sibling_a: {command: node, args: *shared} # first reference
+  sibling_b: {command: node, args: *shared, timeout: 52} # local timeout`;
+	const original = win(`plugins: {enabled: [paotui]}
+mcp_servers:
+${entries}
+  unaffected: {command: node, args: &other [another.mjs]}
+  unaffected_alias: {command: node, args: *other} # unrelated alias
+`);
+	write(file, original);
+	const before = parse(file, "yaml").mcp_servers;
+	invoke(["install", "hermes"]);
+	const installed = read(file);
+	const after = parse(file, "yaml").mcp_servers;
+	assert.deepEqual(after.paotui, { ...before.paotui, command: process.execPath, args: [launcher] });
+	for (const name of ["sibling_a", "sibling_b", "unaffected", "unaffected_alias"]) assert.deepEqual(after[name], before[name]);
+	assert.match(installed, /sibling_b: .*?\*shared/);
+	assert.match(installed, /unaffected_alias: \{command: node, args: \*other\} # unrelated alias/);
+	for (const comment of original.match(/#[^\r\n]+/g)) assert.ok(installed.includes(comment), comment);
+	invoke(["install", "hermes"]);
+	assert.equal(read(file), installed);
+	const footer = "\r\n# Keep the later footer.\r\n";
+	write(file, installed + footer);
+	invoke(["uninstall", "hermes"]);
+	assert.equal(read(file), original + footer);
+});
+
+test("Hermes detaches incoming registration and argument aliases at their use sites", t => {
+	const { configs, launcher, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	const original = `defaults: &server {command: node, args: &args [old.mjs], timeout: 52}
+mcp_servers:
+  paotui: *server # replace only this reference
+  sibling: *server
+  other: {command: node, args: *args}
+`;
+	write(file, original);
+	const before = parse(file, "yaml");
+	invoke(["install", "hermes"]);
+	const after = parse(file, "yaml");
+	assert.deepEqual(after.mcp_servers.paotui, { command: process.execPath, args: [launcher], timeout: 52 });
+	assert.deepEqual(after.defaults, before.defaults);
+	assert.deepEqual(after.mcp_servers.sibling, before.mcp_servers.sibling);
+	assert.deepEqual(after.mcp_servers.other, before.mcp_servers.other);
+	assert.match(read(file), /sibling: \*server\n {2}other: \{command: node, args: \*args\}/);
+	assert.match(read(file), /# replace only this reference/);
+	invoke(["uninstall", "hermes"]);
+	assert.equal(read(file), original);
+});
+
+for (const flag of ["false", "no"]) test(`Hermes respects inherited enabled: ${flag} and migrates inherited environment`, t => {
+	const { configs, launcher, invoke, root, temp } = scratch(t);
+	const { file } = configs.hermes;
+	const data = path.join(temp, "old settings");
+	write(path.join(data, "settings.json"), '{"max_width":888}\n');
+	const original = `defaults: &base
+  enabled: ${flag}
+  command: node
+  env: {PAOTUI_DATA_DIR: ${JSON.stringify(data)}, KEEP: sample}
+mcp_servers:
+  paotui:
+    <<: *base
+    args: [old.mjs]
+  sibling: {<<: *base, args: [sibling.mjs]}
+`;
+	write(file, original);
+	assert.throws(() => invoke(["install", "hermes", "--exclusive"]), /paotui is disabled; rerun install without --exclusive/);
+	assert.equal(read(file), original);
+	assert.ok(!existsSync(launcher));
+	const before = readConfig("yaml", original, "1.1");
+	invoke(["install", "hermes"]);
+	const after = readConfig("yaml", read(file), "1.1");
+	assert.deepEqual(after.mcp_servers.paotui, { ...before.mcp_servers.paotui, command: process.execPath, args: [launcher] });
+	assert.deepEqual(after.mcp_servers.sibling, before.mcp_servers.sibling);
+	assert.deepEqual(parse(path.join(root, "data", "settings.json")), { max_width: 888 });
+	invoke(["uninstall", "hermes"]);
+	assert.equal(read(file), original);
+});
+
+for (const [name, original] of [
+	["inherited root server table", "defaults: &base {mcp_servers: {sibling: {command: node, args: [other.mjs]}}}\n<<: *base\n"],
+	["inherited registration", "defaults: &base {paotui: {command: node, env: {KEEP: sample}}, sibling: {command: node}}\nmcp_servers: {<<: *base}\n"],
+	["inherited plugin list", "defaults: &base {enabled: [other-addon]}\nplugins: {<<: *base}\n"],
+	["inherited URL", "defaults: &base {url: 'http://127.0.0.1:9/old'}\nmcp_servers: {paotui: {<<: *base}}\n"],
+	["inherited URL behind a local override", "defaults: &base {url: 'http://127.0.0.1:9/old'}\nmcp_servers: {paotui: {<<: *base, url: 'http://127.0.0.1:9/explicit'}}\n"],
+	["shared mapping containing an alias", "defaults: &env {KEEP: sample}\nmcp_servers: {paotui: &server {command: node, env: *env}, sibling: *server}\n"],
+]) test(`Hermes refuses an unsafe edit to ${name} before writing`, t => {
+	const { configs, invoke, root } = scratch(t);
+	const { file } = configs.hermes;
+	write(file, original);
+	assert.throws(() => invoke(["install", "omp", "hermes"]), /Cannot edit .*expand the YAML alias or merge into explicit values and retry/);
+	assert.equal(read(file), original);
+	assert.ok(!existsSync(configs.omp.dir));
+	assert.deepEqual(readdirSync(root), []);
+});
+
+for (const scope of ["command alias", "server merge"]) test(`Hermes uninstall keeps the effective command of a later sibling ${scope}`, t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	write(file, "plugins: {enabled: [paotui]}\nmcp_servers:\n  paotui:\n    command: old-adapter\n    args: [old.mjs]\n");
+	invoke(["install", "hermes"]);
+	const installed = read(file);
+	const live = scope === "command alias"
+		? installed.replace("    command:", "    command: &live") + "  sibling: {command: *live, args: [other.mjs]} # later sibling\n"
+		: installed.replace("  paotui:", "  paotui: &live") + "  sibling: {<<: *live, args: [other.mjs]} # later sibling\n";
+	write(file, live);
+	const sibling = parse(file, "yaml").mcp_servers.sibling;
+	assert.equal(sibling.command, process.execPath);
+	invoke(["uninstall", "hermes"]);
+	assert.deepEqual(parse(file, "yaml").mcp_servers, { paotui: { command: "old-adapter", args: ["old.mjs"] }, sibling });
+	assert.match(read(file), /# later sibling/);
+});
+
+test("Hermes refuses uninstall when detachment would break a later sibling's alias chain", t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	const original = "defaults: &env {KEEP: sample}\nplugins: {enabled: [paotui]}\nmcp_servers:\n  paotui:\n    command: old\n    env: *env\n";
+	write(file, original);
+	invoke(["install", "hermes"]);
+	const live = read(file).replace("  paotui:", "  paotui: &live") + "  sibling: *live # later sibling\n";
+	write(file, live);
+	assert.throws(() => invoke(["uninstall", "hermes"]), /Cannot edit .*expand the YAML alias or merge into explicit values and retry/);
+	assert.equal(read(file), live);
+	assert.ok(existsSync(path.join(configs.hermes.dir, "plugins", "paotui", "plugin.yaml")));
 });
 
 test("install keeps effective cache and plugin settings without copying other files", t => {

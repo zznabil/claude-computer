@@ -148,12 +148,12 @@ function keepsComments(format, text, required) {
 	return false;
 }
 
-function rebaseBooleans(current, history, paths) {
+function rebaseBooleans(current, history, paths, yamlVersion) {
 	const { format, before, after } = history;
 	if (!paths || !format || current === null || current === after) return history;
-	const original = readConfig(format, before);
-	const installed = readConfig(format, after);
-	const live = readConfig(format, current);
+	const original = readConfig(format, before, yamlVersion);
+	const installed = readConfig(format, after, yamlVersion);
+	const live = readConfig(format, current, yamlVersion);
 	const beforeChanges = [], afterChanges = [];
 	for (const keys of paths) {
 		const parents = keys.slice(0, -1);
@@ -172,8 +172,8 @@ function rebaseBooleans(current, history, paths) {
 	if (!afterChanges.length) return history;
 	return {
 		...history,
-		before: beforeChanges.length ? editConfig(format, before, beforeChanges) : before,
-		after: editConfig(format, after, afterChanges),
+		before: beforeChanges.length ? editConfig(format, before, beforeChanges, yamlVersion) : before,
+		after: editConfig(format, after, afterChanges, yamlVersion),
 	};
 }
 
@@ -213,7 +213,7 @@ function mergeText(current, { before, after }) {
 		i + 1 < result.length && line && !line.endsWith("\n") ? `${line}${nl}` : line).join("");
 }
 
-function undo(file, current, history) {
+function undo(file, current, history, yamlVersion) {
 	const { format, before, after } = history;
 	if (current === after) return before;
 	if (current === before || current === null) return current;
@@ -223,9 +223,9 @@ function undo(file, current, history) {
 		return merged === "" && before === null ? null : merged;
 	}
 
-	const original = readConfig(format, before);
-	const installed = readConfig(format, after);
-	const live = readConfig(format, current);
+	const original = readConfig(format, before, yamlVersion);
+	const installed = readConfig(format, after, yamlVersion);
+	const live = readConfig(format, current, yamlVersion);
 	const registration = registrationOverlap(original, installed, live);
 	if (registration) throw overlappingEdit(file, history, registration);
 
@@ -240,7 +240,12 @@ function undo(file, current, history) {
 	const overlap = configInverse(format, original, installed, live, [], changes);
 	if (overlap) throw overlappingEdit(file, history, overlap);
 	if (!changes.length) return current;
-	const restored = editConfig(format, current, changes);
+	let restored;
+	try {
+		restored = editConfig(format, current, changes, yamlVersion);
+	} catch (error) {
+		throw new Error(`${file}: ${error.message}`, { cause: error });
+	}
 	const comments = configComments(format, current);
 	if (before !== null) {
 		// Reuse the original spelling and layout only if the textual merge
@@ -248,7 +253,7 @@ function undo(file, current, history) {
 		const merged = mergeText(current, history);
 		if (merged !== undefined && keepsComments(format, merged, comments)) {
 			try {
-				if (isDeepStrictEqual(readConfig(format, merged), readConfig(format, restored))) return merged;
+				if (isDeepStrictEqual(readConfig(format, merged, yamlVersion), readConfig(format, restored, yamlVersion))) return merged;
 			} catch {
 				// A textual merge can be invalid even when the edits do not overlap.
 			}
@@ -259,9 +264,10 @@ function undo(file, current, history) {
 }
 
 export class FilePlan {
-	constructor(stateFile, backupDir) {
+	constructor(stateFile, backupDir, yamlVersion) {
 		this.stateFile = stateFile;
 		this.backupDir = backupDir;
+		this.yamlVersion = yamlVersion;
 		const previous = stateFile && readText(stateFile);
 		this.history = new Map(previous ? JSON.parse(previous) : []);
 		this.files = new Map();
@@ -284,7 +290,7 @@ export class FilePlan {
 	config(file, format, changes, userBooleans) {
 		const entry = this.file(file);
 		try {
-			entry.after = editConfig(format, entry.after, changes);
+			entry.after = editConfig(format, entry.after, changes, this.yamlVersion);
 			entry.format = format;
 			entry.userBooleans = userBooleans;
 		} catch (error) {
@@ -294,7 +300,7 @@ export class FilePlan {
 
 	value(file, format) {
 		try {
-			return readConfig(format, this.file(file).after);
+			return readConfig(format, this.file(file).after, this.yamlVersion);
 		} catch (error) {
 			throw new Error(`${file}: ${error.message}`, { cause: error });
 		}
@@ -304,7 +310,7 @@ export class FilePlan {
 		if (uninstall) {
 			for (const [file, history] of this.history) {
 				const entry = this.file(file);
-				entry.after = undo(file, entry.before.text, history);
+				entry.after = undo(file, entry.before.text, history, this.yamlVersion);
 			}
 			if (this.history.size) this.text(this.stateFile, null);
 		} else if (this.stateFile) {
@@ -313,8 +319,8 @@ export class FilePlan {
 				const previous = this.history.get(entry.file);
 				const changed = entry.before.text !== entry.after;
 				if (!changed && (!previous || !entry.userBooleans)) continue;
-				const adopted = previous && rebaseBooleans(entry.before.text, previous, entry.userBooleans);
-				const before = adopted ? undo(entry.file, entry.before.text, adopted) : entry.before.text;
+				const adopted = previous && rebaseBooleans(entry.before.text, previous, entry.userBooleans, this.yamlVersion);
+				const before = adopted ? undo(entry.file, entry.before.text, adopted, this.yamlVersion) : entry.before.text;
 				if (!changed && adopted === previous) continue;
 				const backup = previous ? previous.backup : entry.before.text !== null ? this.backupFor(entry.file) : undefined;
 				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup });

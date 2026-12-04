@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { readConfig } from "./config-text.mjs";
 import { json, physicalPath } from "./files.mjs";
 
 const description = "Inspect and act on desktop windows with paotui. Read before using desktop tools.";
@@ -58,6 +59,30 @@ const claudeStdio = (existing, ctx) => [
 	...(Object.hasOwn(existing, "type") ? [put([...paotuiServer, "type"], "stdio")] : []),
 	...dropFields(paotuiServer, existing, "url", "headers", "headersHelper", "oauth"),
 ];
+const claudeLegacy = "paotui@paotui";
+const claudeSkills = "paotui@skills-dir";
+const claudePreferences = [claudeLegacy, claudeSkills].map(id => ["enabledPlugins", id]);
+
+function claudePluginChanges(plan, settings, manifest, plugins) {
+	const legacy = plugins?.[claudeLegacy];
+	const skills = plugins?.[claudeSkills];
+	const previous = plan.history.get(settings);
+	if (typeof legacy === "boolean" && typeof skills === "boolean" && legacy !== skills) {
+		// A completed migration leaves the old identity explicitly off. It is
+		// not a competing preference unless the user has changed it.
+		const retired = legacy === false && previous &&
+			readConfig("json", previous.before).enabledPlugins?.[claudeLegacy] === true &&
+			readConfig("json", previous.after).enabledPlugins?.[claudeLegacy] === false;
+		if (!retired) throw new Error(
+			`${settings}: ${claudeLegacy} and ${claudeSkills} have conflicting preferences; remove the unwanted preference and rerun install`,
+		);
+	}
+	if (skills !== undefined || previous || plan.history.has(manifest)) return [];
+	if (legacy === true) return [put(claudePreferences[0], false), put(claudePreferences[1], true)];
+	if (legacy === false) return [put(claudePreferences[1], false)];
+	return plan.file(manifest).before.text === null ? [put(claudePreferences[1], true)] : [];
+}
+
 const conflictingRegistration = (file, plugin) => new Error(
 	`${file}: direct paotui and ${plugin} use different MCP permission namespaces; remove the unwanted registration and rerun install`,
 );
@@ -151,7 +176,7 @@ export const hostWriters = {
 			}
 			if ((separate.mcpServers ?? separate).paotui !== undefined) throw conflictingRegistration(file, mcp);
 			const enabled = Object.entries(user.enabledPlugins ?? {}).find(([key, value]) =>
-				value === true && key.startsWith("paotui@") && key !== "paotui@skills-dir");
+				value === true && key.startsWith("paotui@") && key !== claudeSkills);
 			if (enabled) throw conflictingRegistration(file, `${enabled[0]} in ${settings}`);
 			ctx.collectSettings?.(direct?.env, file);
 			plan.config(file, "json", claudeStdio(direct ?? {}, ctx));
@@ -160,8 +185,11 @@ export const hostWriters = {
 			return unsupported(exclusive);
 		}
 
+		const preferences = claudePluginChanges(plan, settings, manifestPath, user.enabledPlugins);
 		const { icon, userConfig, mcpServers, ...claude } = JSON.parse(readFileSync(path.join(ctx.source, ".claude-plugin", "plugin.json"), "utf8"));
-		const legacyEnabled = user.enabledPlugins?.["paotui@paotui"] === true;
+		const legacyPreference = user.enabledPlugins?.[claudeLegacy];
+		const skillsPreference = user.enabledPlugins?.[claudeSkills];
+		const skillsAvailable = skillsPreference ?? (legacyPreference !== false);
 		const manifestChanges = [
 			...Object.entries(claude).map(([key, value]) => put([key], value)),
 			...claudeStdio(existing ?? {}, ctx),
@@ -170,25 +198,23 @@ export const hostWriters = {
 			const name = `PAOTUI_${key.toUpperCase()}`;
 			const value = existing?.env?.[name];
 			if (value !== undefined && value !== mcpServers.paotui.env[name]) continue;
-			const saved = user.pluginConfigs?.["paotui@skills-dir"]?.options?.[key] ??
-				(legacyEnabled ? user.pluginConfigs?.["paotui@paotui"]?.options?.[key] : undefined);
+			const saved = user.pluginConfigs?.[claudeSkills]?.options?.[key] ??
+				(legacyPreference === true ? user.pluginConfigs?.[claudeLegacy]?.options?.[key] : undefined);
 			if (typeof saved === "string" || typeof saved === "number") manifestChanges.push(put([...paotuiServer, "env", name], String(saved)));
 			else if (value !== undefined) manifestChanges.push(del([...paotuiServer, "env", name]));
 		}
-		if (!legacyEnabled && !existing) ctx.collectSettings?.(undefined, file);
+		if (legacyPreference !== true && !existing) ctx.collectSettings?.(undefined, file);
 		const data = path.join(dir, "plugins", "data");
-		if (legacyEnabled || !existing && user.enabledPlugins?.["paotui@paotui"] !== false) {
+		if (legacyPreference === true || !existing && skillsAvailable) {
 			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-paotui") }, settings);
 		}
-		if (existing && user.enabledPlugins?.["paotui@skills-dir"] !== false) {
+		if (existing && skillsAvailable) {
 			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-skills-dir"), ...existing.env }, settings);
 		}
 		plan.config(manifestPath, "json", manifestChanges);
 		plan.text(path.join(plugin, "skills", "paotui", "SKILL.md"), skill(ctx.guidance));
 		plan.text(rules, ctx.guidance);
-		const changes = [put(["enabledPlugins", "paotui@skills-dir"], true)];
-		if (legacyEnabled) changes.push(put(["enabledPlugins", "paotui@paotui"], false));
-		plan.config(settings, "json", changes);
+		if (preferences.length || plan.history.has(settings)) plan.config(settings, "json", preferences, claudePreferences);
 		return unsupported(exclusive);
 	},
 
@@ -205,7 +231,7 @@ export const hostWriters = {
 		];
 		ctx.collectSettings?.(direct?.env, file);
 		if (direct === undefined) ctx.collectSettings?.({ PLUGIN_DATA: data, ...bundled?.env }, mcp);
-		plan.config(direct === undefined ? mcp : file, "json", changes);
+		plan.config(direct === undefined ? mcp : file, "json", changes, [[...paotuiServer, "disabled"]]);
 		const { logo, disabled, ...agy } = JSON.parse(readFileSync(path.join(ctx.source, "plugin.json"), "utf8"));
 		plan.config(path.join(plugin, "plugin.json"), "json", Object.entries(agy).map(([key, value]) => put([key], value)));
 		plan.text(path.join(plugin, "rules", "AGENTS.md"), ctx.guidance);

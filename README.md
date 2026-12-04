@@ -42,6 +42,10 @@ npx --offline paotui uninstall omp
 
 Install and upgrade leave disabled servers disabled. If `--exclusive` refuses a disabled server, rerun without `--exclusive` to keep its existing tool access.
 
+The installer keeps an explicitly disabled Claude Code plugin disabled. If its old and new plugin preferences conflict, remove the unwanted preference and retry.
+
+If Hermes reports a shared YAML value it cannot safely edit, expand the indicated alias or merge into explicit values and retry.
+
 Run `install --all` from a newer archive to upgrade all hosts, then restart their sessions. Every host launches the same server and uses the same native addon and data folder under `%LOCALAPPDATA%\paotui`.
 
 On first install, paotui carries forward settings from its previous data folders. If two files disagree on a setting, align that setting in the named files and rerun install. The installer leaves the previous files in place.

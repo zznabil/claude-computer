@@ -127,7 +127,8 @@ export function run(args, { env = process.env, log = console.log, source = packa
 		const plans = selected.map(host => {
 			const config = configs[host];
 			const scope = path.join(root, "hosts", `${host}-${keyFor(config.anchor)}.json`);
-			const plan = new FilePlan(scope, path.join(backups, host));
+			// Hermes loads YAML with PyYAML, including YAML 1.1 boolean values.
+			const plan = new FilePlan(scope, path.join(backups, host), host === "hermes" ? "1.1" : undefined);
 			const hostContext = !removing && (!hasSharedSettings || !plan.history.size) ? {
 				...context,
 				collectSettings: (overrides, file) => collectSettings(sources, env, home, overrides, file),

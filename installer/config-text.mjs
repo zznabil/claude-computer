@@ -1,6 +1,6 @@
 import jsonc from "jsonc-parser";
 import { parseTOML, getStaticTOMLValue } from "toml-eslint-parser";
-import { CST, isMap, isSeq, Lexer, parseDocument, stringify } from "yaml";
+import { CST, isAlias, isMap, isSeq, Lexer, Parser, parseDocument, stringify, visit } from "yaml";
 import { isDeepStrictEqual } from "node:util";
 
 const replace = (src, start, end, value) => src.slice(0, start) + value + src.slice(end);
@@ -113,8 +113,8 @@ function changeJson(text, keys, value, op, at) {
 	}
 }
 
-function parseYaml(text) {
-	const doc = parseDocument(text, { keepSourceTokens: true });
+function parseYaml(text, version = "1.2") {
+	const doc = parseDocument(text, { keepSourceTokens: true, merge: true, version });
 	if (doc.errors.length) throw new Error(doc.errors[0].message);
 	if (doc.contents !== null && !isMap(doc.contents)) throw new Error("Expected a YAML mapping");
 	return doc;
@@ -168,8 +168,144 @@ function setYamlSequence(text, key, seq, values) {
 
 export const yamlListMembers = text => text.split(",").map(name => name.trim()).filter(Boolean);
 
-function changeYaml(text, keys, value, op, at) {
-	const doc = parseYaml(text);
+const yamlOwn = (node, key) => node != null && Object.hasOwn(node, key) ? node[key] : undefined;
+const yamlValueAt = (node, keys) => keys.reduce(yamlOwn, node);
+const yamlPair = (node, key) => node.items.find(pair => pair.key?.value === key);
+
+function sameYamlSiblings(before, after, keys) {
+	for (const key of keys) {
+		for (const name of new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])) {
+			if (name !== key && !isDeepStrictEqual(yamlOwn(before, name), yamlOwn(after, name))) return false;
+		}
+		before = yamlOwn(before, key);
+		after = yamlOwn(after, key);
+	}
+	return true;
+}
+
+function yamlReferenceError(keys, reason) {
+	return new Error(`Cannot edit ${keys.join(".")}: ${reason}; expand the YAML alias or merge into explicit values and retry`);
+}
+
+function yamlAnchorToken(text, name) {
+	let anchor;
+	for (const token of new Parser().parse(text)) {
+		let repeated = false;
+		CST.visit(token, item => {
+			for (const tokens of [item.start, item.sep]) for (const token of tokens ?? []) {
+				if (token.type !== "anchor" || token.source !== `&${name}`) continue;
+				if (anchor) repeated = true;
+				anchor = token;
+			}
+		});
+		if (repeated) return;
+	}
+	return anchor;
+}
+
+function editYamlReference(text, doc, keys, value, op, at, aliases, version) {
+	const before = doc.toJS() ?? {};
+	const old = yamlValueAt(before, keys);
+	if (op === "set" && isDeepStrictEqual(old, value) || op === "delete" && old === undefined) return text;
+	if (op === "add" || op === "remove") {
+		const members = Array.isArray(old) ? old : op === "add" && typeof old === "string" ? yamlListMembers(old) : [];
+		const includes = members.some(entry => isDeepStrictEqual(entry, value));
+		if (op === "add" && at === undefined && includes || op === "remove" && !includes) return text;
+	}
+
+	const route = new Set();
+	let node = doc.contents;
+	let effective = before;
+	let next;
+	for (const [i, key] of keys.entries()) {
+		if (!isMap(node)) break;
+		route.add(node);
+		node = yamlPair(node, key)?.value;
+		effective = yamlOwn(effective, key);
+		const leaf = i === keys.length - 1;
+		if (node === undefined && effective !== undefined && (!leaf || op !== "set")) {
+			throw yamlReferenceError(keys, "a YAML merge supplies an edited value");
+		}
+		if (isAlias(node) && (!leaf || op === "add" || op === "remove")) {
+			const [start, end] = node.range;
+			try {
+				const detached = replace(text, start, end, JSON.stringify(effective));
+				next = changeYaml(detached, keys, value, op, at, version);
+			} catch (error) {
+				if (!(error instanceof TypeError)) throw error;
+				throw yamlReferenceError(keys, `*${node.source} cannot be detached safely`);
+			}
+			break;
+		}
+	}
+	if (node) route.add(node);
+	next ??= changeYamlValue(text, doc, keys, value, op, at);
+	let after;
+	try {
+		after = next === text ? before : parseYaml(next, version).toJS() ?? {};
+	} catch {
+		// An edit can remove a definition while its aliases remain.
+	}
+	if (after && sameYamlSiblings(before, after, keys)) {
+		const result = yamlValueAt(after, keys);
+		if (op === "delete" && result !== undefined) {
+			throw yamlReferenceError(keys, "deleting the local value would expose a value from a YAML merge");
+		}
+		if (op !== "set" || isDeepStrictEqual(result, value)) return next;
+	}
+
+	// Keep the old value at its first use so subsequent aliases and merge
+	// keys still point to it. Keep comments at their original locations.
+	for (const [target, alias] of aliases) {
+		if (!route.has(target) || alias.range[0] < target.range[1]) continue;
+		const anchor = yamlAnchorToken(text, target.anchor);
+		if (!anchor) continue;
+		let nestedAlias = false;
+		visit(target, { Alias() { nestedAlias = true; return visit.BREAK; } });
+		if (nestedAlias) continue;
+		let copy;
+		try {
+			copy = JSON.stringify(target.toJS(doc));
+		} catch {
+			continue;
+		}
+		if (copy === undefined) continue;
+		const [start, end] = alias.range;
+		const detached = replace(replace(text, start, end, `${anchor.source} ${copy}`),
+			anchor.offset, anchor.offset + anchor.source.length, "");
+		// Detachment alone must leave every effective value unchanged.
+		try {
+			if (!isDeepStrictEqual(before, parseYaml(detached, version).toJS())) continue;
+		} catch {
+			continue;
+		}
+		return changeYaml(detached, keys, value, op, at, version);
+	}
+	throw yamlReferenceError(keys, "the edit would change another value that shares this YAML definition");
+}
+
+function changeYaml(text, keys, value, op, at, version) {
+	const doc = parseYaml(text, version);
+	const aliases = new Map();
+	const anchors = new Map();
+	let merges = false;
+	visit(doc, {
+		Value(_, node) {
+			if (node.anchor) anchors.set(node.anchor, node);
+		},
+		Alias(_, node) {
+			const target = anchors.get(node.source);
+			if (target && !aliases.has(target)) aliases.set(target, node);
+		},
+		Pair(_, pair) {
+			if (typeof pair.key?.value === "symbol") merges = true;
+		},
+	});
+	return aliases.size || merges ? editYamlReference(text, doc, keys, value, op, at, aliases, version)
+		: changeYamlValue(text, doc, keys, value, op, at);
+}
+
+function changeYamlValue(text, doc, keys, value, op, at) {
 	let node = doc.contents;
 	if (node === null) {
 		if (op === "delete" || op === "remove" || op === "prune") return text;
@@ -178,7 +314,7 @@ function changeYaml(text, keys, value, op, at) {
 	}
 	for (const [i, key] of keys.entries()) {
 		if (!isMap(node)) throw new Error(`Expected a mapping at ${keys.slice(0, i).join(".")}`);
-		const pair = node.items.find(pair => pair.key?.value === key);
+		const pair = yamlPair(node, key);
 		const item = pair?.value;
 		if (!pair) {
 			if (op === "delete" || op === "remove" || op === "prune") return text;
@@ -248,7 +384,7 @@ function changeYaml(text, keys, value, op, at) {
 			return appendYamlBlock(text, item.items.at(-1).range, column(text, item.range[0]), stringify([value]));
 		}
 		if (op === "add" && typeof item.value !== "string") throw new Error(`Expected a sequence at ${keys.join(".")}`);
-		const old = op === "add" ? yamlListMembers(item.value) : item.toJSON();
+		const old = op === "add" ? yamlListMembers(item.value) : isAlias(item) ? item.toJS(doc) : item.toJSON();
 		if (op === "add" && old.includes(value) || op === "set" && isDeepStrictEqual(old, value)) return text;
 		if (op === "set" && isSeq(item) && Array.isArray(value)) return setYamlSequence(text, pair.key, item, value);
 		return replace(text, item.range[0], item.range[1], JSON.stringify(op === "add" ? [...old, value] : value));
@@ -317,10 +453,10 @@ function changeToml(text, keys, value, op) {
 	return replace(text, at, at, (at && text[at - 1] !== "\n" ? nl : "") + entry + nl + (firstTable ? nl : ""));
 }
 
-export function readConfig(format, text) {
+export function readConfig(format, text, yamlVersion) {
 	if (text === null) return {};
 	if (format === "json") return jsonc.getNodeValue(parseJson(text)) ?? {};
-	if (format === "yaml") return parseYaml(text).toJS() ?? {};
+	if (format === "yaml") return parseYaml(text, yamlVersion).toJS() ?? {};
 	return getStaticTOMLValue(parseTOML(text));
 }
 
@@ -338,10 +474,11 @@ export function configComments(format, text) {
 	return comments;
 }
 
-export function editConfig(format, text, changes) {
+export function editConfig(format, text, changes, yamlVersion) {
+	if (!changes.length) return text;
 	const edit = { json: changeJson, yaml: changeYaml, toml: changeToml }[format];
 	let next = text ?? "";
-	for (const [keys, value, op = "set", at] of changes) next = edit(next, keys, value, op, at);
-	if (next !== text) readConfig(format, next);
+	for (const [keys, value, op = "set", at] of changes) next = edit(next, keys, value, op, at, yamlVersion);
+	if (next !== text) readConfig(format, next, yamlVersion);
 	return next;
 }
