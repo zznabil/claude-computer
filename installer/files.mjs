@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, w
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { diff3Merge, diffIndices } from "node-diff3";
-import { editConfig, readConfig } from "./config-text.mjs";
+import { configComments, editConfig, readConfig } from "./config-text.mjs";
 
 export const json = value => `${JSON.stringify(value, null, 2)}\n`;
 export const keyFor = value => createHash("sha256").update(value).digest("hex").slice(0, 24);
@@ -71,45 +71,92 @@ function mergeAdjacent(a, base, b) {
 
 const isMapping = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
-function addedConfigRemovals(owned, current, prefix, removals) {
-	for (const [key, installed] of Object.entries(owned)) {
-		if (!Object.hasOwn(current, key)) continue;
-		const keys = [...prefix, key];
-		const value = current[key];
-		if (isDeepStrictEqual(value, installed)) removals.push([keys, undefined, "delete"]);
-		else if (isMapping(installed) && isMapping(value)) {
-			const overlap = addedConfigRemovals(installed, value, keys, removals);
-			if (overlap) return overlap;
-		} else return keys.join(".");
+const own = (value, key) => value && Object.hasOwn(value, key) ? value[key] : undefined;
+const registrations = [
+	["mcpServers", "paotui"], ["mcp_servers", "paotui"],
+	["mcp", "paotui"], ["mcp", "servers", "paotui"],
+];
+
+function registrationOverlap(before, after, current) {
+	for (const keys of registrations) {
+		const old = keys.reduce(own, before), installed = keys.reduce(own, after), live = keys.reduce(own, current);
+		// Removing the transport can invalidate a field added to the registration later.
+		if (!isDeepStrictEqual(old, installed) && !isDeepStrictEqual(live, installed) && !isDeepStrictEqual(live, old)) {
+			return keys.join(".");
+		}
 	}
+}
+
+function undoMembership(before, after, current, keys, changes) {
+	// Host writers add or remove one member at each list path.
+	const added = after.length > before.length;
+	const [longer, shorter] = added ? [after, before] : [before, after];
+	if (longer.length !== shorter.length + 1) return false;
+	let index = shorter.findIndex((value, i) => !isDeepStrictEqual(value, longer[i]));
+	if (index === -1) index = shorter.length;
+	for (let i = index; i < shorter.length; i++) {
+		if (!isDeepStrictEqual(shorter[i], longer[i + 1])) return false;
+	}
+	const value = longer[index];
+	const count = list => list.reduce((n, item) => n + Number(isDeepStrictEqual(item, value)), 0);
+	const present = count(current);
+	if (present === count(before)) return true;
+	if (present !== count(after)) return false;
+	if (added) changes.push([keys, value, "remove"]);
+	else {
+		// Restore the removed member before its next surviving neighbour.
+		let next = -1;
+		for (let i = index + 1; i < before.length && next < 0; i++) {
+			next = current.findIndex(item => isDeepStrictEqual(item, before[i]));
+		}
+		changes.push([keys, value, "add", next < 0 ? current.length : next]);
+	}
+	return true;
+}
+
+function configInverse(before, after, current, keys, changes) {
+	if (isDeepStrictEqual(before, after) || isDeepStrictEqual(before, current)) return;
+	const added = before === undefined;
+	const registration = registrations.some(path => path.length === keys.length && path.every((key, i) => key === keys[i]));
+	if (isMapping(after) && isMapping(current) && (isMapping(before) || added && !registration)) {
+		for (const key of new Set([...Object.keys(before ?? {}), ...Object.keys(after)])) {
+			const overlap = configInverse(own(before, key), own(after, key), own(current, key), [...keys, key], changes);
+			if (overlap) return overlap;
+		}
+		if (added) changes.push([keys, undefined, "prune"]);
+		return;
+	}
+	if ((added || Array.isArray(before)) && Array.isArray(after) && Array.isArray(current) &&
+		undoMembership(before ?? [], after, current, keys, changes)) {
+		if (added) changes.push([keys, undefined, "prune"]);
+		return;
+	}
+	if (!isDeepStrictEqual(after, current)) return keys.join(".");
+	changes.push([keys, before, added ? "delete" : "set"]);
+}
+
+function keepsComments(format, text, required) {
+	if (!required.length) return true;
+	let match = 0;
+	for (const comment of configComments(format, text)) {
+		if (comment === required[match] && ++match === required.length) return true;
+	}
+	return false;
 }
 
 function overlappingEdit(file, history, key) {
 	const { backup, before, format } = history;
 	const recovery = backup && lstatSync(backup, { throwIfNoEntry: false })?.isFile()
-		? `compare the overlapping edits with the backup in ${backup}`
+		? `restore the original value of the overlapping edit and retry; backup in ${backup}`
 		: before === null && format ? "remove paotui's entries from this file and retry"
 			: before === null ? "move this file aside and retry"
 				: "restore paotui's installed settings in this file and retry";
 	return new Error(`${file}: changes overlap paotui's edits${key ? ` at ${key}` : ""}; ${recovery}`);
 }
 
-function undo(file, current, history) {
-	if (current === history.after) return history.before;
-	if (current === history.before || current === null) return current;
-	const { format, before, after } = history;
-	if (before === null && (format === "json" || format === "yaml")) {
-		// The installer created the file, but not the entries added to it later.
-		// Remove unchanged owned subtrees without rewriting their siblings.
-		const removals = [];
-		const overlap = addedConfigRemovals(readConfig(format, after), readConfig(format, current), [], removals);
-		if (overlap) throw overlappingEdit(file, history, overlap);
-		return editConfig(format, current, removals);
-	}
-	// Merge the inverse of our change, not a wholesale replacement with an old
-	// config. If the user edited the same lines, keep their file and the backup.
-	const original = history.format === "yaml" ? history.before?.replaceAll("\r\n", "\n") : history.before;
-	const merged = diff3Merge(lines(current), lines(history.after), lines(original));
+function mergeText(current, { format, before, after }) {
+	const original = format === "yaml" ? before?.replaceAll("\r\n", "\n") : before;
+	const merged = diff3Merge(lines(current), lines(after), lines(original));
 	const result = [];
 	for (const chunk of merged) {
 		if (chunk.ok) {
@@ -124,15 +171,57 @@ function undo(file, current, history) {
 		}
 		// Inline JSONC and TOML can hold several independent settings on one line.
 		const chars = diff3Merge(a.join("").split(""), o.join("").split(""), b.join("").split(""));
-		if (chars.some(part => part.conflict)) throw overlappingEdit(file, history);
+		if (chars.some(part => part.conflict)) return;
 		result.push(chars.flatMap(part => part.ok).join(""));
 	}
 	// A restored last line may not have had a terminator before the user
 	// appended more lines (for example, a YAML footer comment).
-	const restored = result.map((line, i) =>
+	return result.map((line, i) =>
 		i + 1 < result.length && line && !line.endsWith("\n") ? `${line}\n` : line).join("");
-	if (restored === "" && history.before === null) return null;
-	if (history.format) readConfig(history.format, restored);
+}
+
+function undo(file, current, history) {
+	const { format, before, after } = history;
+	if (current === after) return before;
+	if (current === before || current === null) return current;
+	if (!format) {
+		const merged = mergeText(current, history);
+		if (merged === undefined) throw overlappingEdit(file, history);
+		return merged === "" && before === null ? null : merged;
+	}
+
+	const original = readConfig(format, before);
+	const installed = readConfig(format, after);
+	const live = readConfig(format, current);
+	const registration = registrationOverlap(original, installed, live);
+	if (registration) throw overlappingEdit(file, history, registration);
+
+	if (format === "toml") {
+		const merged = mergeText(current, history);
+		if (merged === undefined) throw overlappingEdit(file, history);
+		readConfig(format, merged);
+		return merged === "" && before === null ? null : merged;
+	}
+
+	const changes = [];
+	const overlap = configInverse(original, installed, live, [], changes);
+	if (overlap) throw overlappingEdit(file, history, overlap);
+	if (!changes.length) return current;
+	const restored = editConfig(format, current, changes);
+	const comments = configComments(format, current);
+	if (before !== null) {
+		// Reuse the original spelling and layout only if the textual merge
+		// agrees with the scoped inverse and keeps every current comment.
+		const merged = mergeText(current, history);
+		if (merged !== undefined && keepsComments(format, merged, comments)) {
+			try {
+				if (isDeepStrictEqual(readConfig(format, merged), readConfig(format, restored))) return merged;
+			} catch {
+				// A textual merge can be invalid even when the edits do not overlap.
+			}
+		}
+	}
+	if (!keepsComments(format, restored, comments)) throw overlappingEdit(file, history);
 	return restored;
 }
 

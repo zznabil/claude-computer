@@ -306,6 +306,83 @@ test("uninstall keeps MCP servers and comments added to new host configs", t => 
 	for (const text of [ompText, openText, hermesText]) assert.ok(backups.includes(text));
 });
 
+test("uninstall keeps sibling MCP servers added to existing OMP, OpenCode and Hermes configs", t => {
+	const { configs, invoke } = scratch(t);
+	const sibling = { command: "keep" };
+	const original = { command: "original" };
+	const open = { type: "local", command: ["original"] };
+	const remote = { type: "remote", url: "http://127.0.0.1:9" };
+	const note = "Keep this sibling-server comment.";
+	const fixtures = [
+		["omp", "json", '{"instructions":[]}\n', /("mcpServers"\s*:\s*\{)/,
+			`\n  // ${note}\n  "unrelated": ${JSON.stringify(sibling)},\n`,
+			{ instructions: [], mcpServers: { unrelated: sibling } }],
+		["opencode", "json", '{"plugins":["file:///original.js"],"mcp":{"servers":{"original":{"type":"local","command":["original"]}}}}\n', /("servers"\s*:\s*\{)/,
+			`\n  // ${note}\n  "unrelated": ${JSON.stringify(remote)},\n`,
+			{ plugins: ["file:///original.js"], mcp: { servers: { original: open, unrelated: remote } } }],
+		["hermes", "yaml", "model: original\nmcp_servers:\n  original:\n    command: original\n", /(mcp_servers:\n)/,
+			`  # ${note}\n  unrelated:\n    command: keep\n`,
+			{ model: "original", mcp_servers: { original, unrelated: sibling } }],
+	];
+	for (const [host, format, original, anchor, siblingText, expected] of fixtures) {
+		const { file } = configs[host];
+		write(file, original);
+		invoke(["install", host]);
+		const installed = read(file);
+		assert.match(installed, anchor);
+		write(file, installed.replace(anchor, `$1${siblingText}`));
+		invoke(["uninstall", host]);
+		assert.deepEqual(parse(file, format), expected, host);
+		assert.ok(read(file).includes(siblingText.trimEnd().replace(/,$/, "")), host);
+	}
+});
+
+test("uninstall removes only paotui from a newly created plugin list", t => {
+	const { configs, invoke } = scratch(t);
+	const { opencode, hermes } = configs;
+	const openPlugin = '["file:///unrelated.js", {"mode":"keep"}]';
+	const note = "Keep this unrelated plugin and its comment.";
+	invoke(["install", "opencode", "hermes"]);
+	const open = read(opencode.file);
+	const yaml = read(hermes.file);
+	assert.match(open, /"plugin": \[/);
+	assert.match(yaml, /    - paotui\n/);
+	write(opencode.file, open.replace(/("plugin": \[)/, `$1${openPlugin}, /* ${note} */ `));
+	write(hermes.file, win(yaml.replace("    - paotui\n", `    - paotui\n    - unrelated # ${note}\n`)));
+	invoke(["uninstall", "opencode"]);
+	invoke(["uninstall", "hermes"]);
+	assert.deepEqual(parse(opencode.file), { plugin: [JSON.parse(openPlugin)] });
+	assert.ok(read(opencode.file).includes(`/* ${note} */`));
+	assert.equal(read(hermes.file), win(`plugins:\n  enabled:\n    - unrelated # ${note}\n`));
+});
+
+test("uninstall restores a disabled plugin without changing later YAML list members", t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	write(file, "plugins:\n  disabled:\n    - paotui\n    - original # Original plugin.\n");
+	invoke(["install", "hermes"]);
+	const installed = read(file);
+	write(file, win(installed.replace("    - original # Original plugin.\n",
+		"    - unrelated # Added after install.\n    - original # Original plugin.\n")));
+	invoke(["uninstall", "hermes"]);
+	assert.deepEqual(parse(file, "yaml"), { plugins: { disabled: ["unrelated", "paotui", "original"] } });
+	assert.ok(read(file).includes("    - unrelated # Added after install.\r\n"));
+	assert.ok(read(file).includes("    - original # Original plugin.\r\n"));
+});
+
+test("uninstall keeps comments in an otherwise empty MCP collection", t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.omp;
+	invoke(["install", "omp"]);
+	const note = "// Keep this unrelated MCP collection note.";
+	const installed = read(file);
+	assert.match(installed, /"mcpServers": \{/);
+	write(file, installed.replace('"mcpServers": {', `"mcpServers": {\n    ${note}`));
+	invoke(["uninstall", "omp"]);
+	assert.deepEqual(parse(file), { mcpServers: {} });
+	assert.match(read(file), /"mcpServers": \{\n    \/\/ Keep this unrelated MCP collection note\./);
+});
+
 for (const existing of [false, true]) test(`uninstall protects overlapping edits ${existing ? "with" : "without"} an original backup`, t => {
 	const { configs, invoke } = scratch(t);
 	const { file } = configs.omp;
@@ -313,21 +390,27 @@ for (const existing of [false, true]) test(`uninstall protects overlapping edits
 	if (existing) write(file, original);
 	const output = invoke(["install", "omp"]);
 	const installed = read(file);
-	const edited = installed.replace(JSON.stringify(process.execPath), '"MODIFIED"');
-	write(file, edited);
-	assert.throws(() => invoke(["uninstall", "omp"]), error => {
-		assert.match(error.message, /changes overlap paotui's edits/);
-		if (existing) {
-			const backup = /backup in (.+)$/.exec(error.message)?.[1];
-			assert.equal(path.dirname(backup), output.find(line => line.startsWith("Backup: ")).slice("Backup: ".length));
-			assert.equal(read(backup), original);
-		} else {
-			assert.doesNotMatch(error.message, /backup/i);
-			assert.match(error.message, /remove paotui's entries from this file and retry/);
-		}
-		return true;
-	});
-	assert.equal(read(file), edited);
+	const edits = [
+		installed.replace(JSON.stringify(process.execPath), '"MODIFIED"'),
+		installed.replace(/("paotui"\s*:\s*\{)/, '$1 "env":{"EXAMPLE":"keep"},'),
+	];
+	for (const edited of edits) {
+		assert.notEqual(edited, installed);
+		write(file, edited);
+		assert.throws(() => invoke(["uninstall", "omp"]), error => {
+			assert.match(error.message, /changes overlap paotui's edits at mcpServers\.paotui/);
+			if (existing) {
+				const backup = /backup in (.+)$/.exec(error.message)?.[1];
+				assert.equal(path.dirname(backup), output.find(line => line.startsWith("Backup: ")).slice("Backup: ".length));
+				assert.equal(read(backup), original);
+			} else {
+				assert.doesNotMatch(error.message, /backup/i);
+				assert.match(error.message, /remove paotui's entries from this file and retry/);
+			}
+			return true;
+		});
+		assert.equal(read(file), edited);
+	}
 	write(file, installed);
 	invoke(["uninstall", "omp"]);
 	assert.equal(existsSync(file), existing);
