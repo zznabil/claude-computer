@@ -4,10 +4,10 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
-/** Read the exact unprotected ValuePattern without the addon's empty-string elision. */
-export async function win32ValueMatches(window, id, expected, timeout) {
-	if (process.platform !== "win32" || timeout <= 0) return false;
-	if (!/^\d+$/.test(window.id) || !Number.isSafeInteger(window.pid) || !/^ARRAY\(-?\d+(?:, -?\d+)*\)$/.test(id)) return false;
+/** Compare the current unprotected ValuePattern. An unavailable read is distinct from a mismatch. */
+export async function compareWin32Value(window, id, expected, timeout) {
+	if (process.platform !== "win32" || timeout <= 0) return;
+	if (!/^\d+$/.test(window.id) || !Number.isSafeInteger(window.pid) || !/^ARRAY\(-?\d+(?:, -?\d+)*\)$/.test(id)) return;
 	const runtime = id.slice(6, -1);
 	const command = `
 $ErrorActionPreference = 'Stop'
@@ -21,15 +21,17 @@ if (!$node -or ($node.GetRuntimeId() -join ',') -cne ($id -join ',')) { exit 1 }
 if ($node.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::IsPasswordProperty, $true) -ne $false) { exit 1 }
 $value = $node.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty, $true)
 $expected = ConvertFrom-Json -InputObject $env:PAOTUI_UIA_EXPECTED
-if ($value -is [string] -and [string]::Equals($value, $expected, [StringComparison]::Ordinal)) { 'match' }
+if ($value -is [string]) {
+  if ([string]::Equals($value, $expected, [StringComparison]::Ordinal)) { 'match' } else { 'different' }
+}
 `;
 	try {
 		const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 		const { stdout } = await run(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], {
 			timeout, windowsHide: true, env: { ...process.env, PAOTUI_UIA_EXPECTED: JSON.stringify(expected) },
 		});
-		return stdout.trim() === "match";
-	} catch {
-		return false;
-	}
+		const comparison = stdout.trim();
+		if (comparison === "match") return true;
+		if (comparison === "different") return false;
+	} catch {}
 }

@@ -345,11 +345,12 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 <label>Protected value <input id="protected" type="password" value="synthetic"></label>
 <label>Clear value <input id="clear" value="before"></label>
 <label>Busy value <input id="busy" value="before"></label>
+<label>Busy committed value <input id="busyCommit" value="before"></label>
 <script>
 const field = id => document.getElementById(id);
 const events = [];
 let sequence = 0;
-let busyStarted = false;
+const busyStarted = new Set();
 field("other").focus();
 field("rejected").addEventListener("input", event => { event.target.value = "retained"; });
 field("protected").addEventListener("input", event => { event.target.value = "synthetic"; });
@@ -360,22 +361,20 @@ for (const type of ["input", "change", "keydown", "pointerdown"]) {
 setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
   sequence: ++sequence, active: document.activeElement.id, target: field("target").value, other: field("other").value,
   fixed: field("fixed").value, rejected: field("rejected").value, protectedRetained: field("protected").value === "synthetic",
-  clear: field("clear").value, busy: field("busy").value, events
+  clear: field("clear").value, busy: field("busy").value, busyCommit: field("busyCommit").value, events
 }) }).then(response => {
-  if (busyStarted || response.headers.get("X-Paotui-Busy") !== "1") return;
-  busyStarted = true;
-  field("busy").value = "kept";
-  navigator.sendBeacon("/busy-started");
+  const id = response.headers.get("X-Paotui-Busy");
+  if (!["busy", "busyCommit"].includes(id) || busyStarted.has(id)) return;
+  busyStarted.add(id);
+  field(id).value = "kept";
+  navigator.sendBeacon("/busy-started/" + id);
   const doneAt = performance.now() + 210;
   while (performance.now() < doneAt) {}
-  navigator.sendBeacon("/busy-settled");
+  navigator.sendBeacon("/busy-settled/" + id);
 }).catch(() => {}), 70);
 </script>`;
 			let state;
-			let armBusy = false;
-			let busySettled = false;
-			let signalBusy;
-			const startedBusy = new Promise(resolve => { signalBusy = resolve; });
+			let busyTrial;
 			const http = createServer(async (req, res) => {
 				if (req.method === "GET" && req.url === "/") {
 					res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page);
@@ -385,14 +384,14 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 						for await (const part of req) body += part;
 						const sample = JSON.parse(body);
 						if (!state || sample.sequence > state.sequence) state = sample;
-						res.writeHead(204, armBusy ? { "X-Paotui-Busy": "1" } : {}).end();
-						armBusy = false;
+						res.writeHead(204, busyTrial?.armed ? { "X-Paotui-Busy": busyTrial.id } : {}).end();
+						if (busyTrial) busyTrial.armed = false;
 					} catch { res.writeHead(400).end(); }
-				} else if (req.method === "POST" && req.url === "/busy-started") {
+				} else if (busyTrial && req.method === "POST" && req.url === `/busy-started/${busyTrial.id}`) {
 					res.writeHead(204).end();
-					signalBusy(true);
-				} else if (req.method === "POST" && req.url === "/busy-settled") {
-					busySettled = true;
+					busyTrial.signal(true);
+				} else if (busyTrial && req.method === "POST" && req.url === `/busy-settled/${busyTrial.id}`) {
+					busyTrial.settled = true;
 					res.writeHead(204).end();
 				} else res.writeHead(404).end();
 			});
@@ -405,11 +404,11 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 				if (!await focusCover({ child, win })) return skip(name, "owned WebView2 window did not take the foreground");
 				if (!await wait(() => state?.active === "other", 5000))
 					return skip(name, `the WebView2 page did not focus the decoy field (active: ${state?.active ?? "page unavailable"})`);
-				const fields = await Promise.all(["Target", "Read-only", "Rejected", "Protected", "Clear", "Busy"]
+				const fields = await Promise.all(["Target", "Read-only", "Rejected", "Protected", "Clear", "Busy", "Busy committed"]
 					.map(label => find(win.id, `${label} value`, call, "textfield")));
 				if (fields.some(field => !field.node?.ref))
 					return discoveryFailure(name, combine(...fields.map(field => field.reply)), "server did not discover all WebView2 fields");
-				const [target, fixed, rejected, protectedField, clear, busy] = fields.map(field => field.node.ref);
+				const [target, fixed, rejected, protectedField, clear, busy, busyCommit] = fields.map(field => field.node.ref);
 				const observed = (await find(win.id, "Target value", ob.call, "textfield")).node;
 				const attrs = observed && parse(await ob.call("ax_element", { ref: observed.ref, attributes: true }));
 				if (!attrs?.attributes?.some(([key, value]) => key === "FrameworkId" && value === "STRING(Chrome)"))
@@ -426,17 +425,24 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 				const rejectedReply = await write(rejected, value);
 				const protectedReply = await write(protectedField, value);
 				const clearReply = await write(clear, "");
-				const primed = parse(await call("ax_element", { ref: busy }));
-				if (primed?.node?.value !== "before" || state?.busy !== "before")
-					return skip(name, "the busy field did not start with the same DOM and accessibility value");
-				const busyTimeout = setTimeout(() => signalBusy(false), 5000);
-				armBusy = true;
-				const started = await startedBusy;
-				clearTimeout(busyTimeout);
-				if (!started || busySettled) return skip(name, "the renderer did not signal in time for a write while busy");
-				const busyReply = await write(busy, "before");
-				const repliedWhileBusy = !busySettled;
-				await wait(() => busySettled && state?.events.some(([event, id]) => event === "change" && id === "busy"), 2500);
+				const writeWhileBusy = async (ref, id) => {
+					const primed = parse(await call("ax_element", { ref }));
+					if (primed?.node?.value !== "before" || state?.[id] !== "before") return;
+					const trial = { id, armed: true, settled: false };
+					const started = new Promise(resolve => { trial.signal = resolve; });
+					const timeout = setTimeout(() => trial.signal(false), 5000);
+					busyTrial = trial;
+					const ready = await started;
+					clearTimeout(timeout);
+					if (!ready || trial.settled) return;
+					const reply = await write(ref, "before");
+					const repliedWhileBusy = !trial.settled;
+					await wait(() => trial.settled && state?.events.some(([event, field]) => event === "change" && field === id), 2500);
+					return { reply, repliedWhileBusy };
+				};
+				const busyRejected = await writeWhileBusy(busy, "busy");
+				const busyCommitted = await writeWhileBusy(busyCommit, "busyCommit");
+				if (!busyRejected || !busyCommitted) return skip(name, "the renderer did not expose both initial values and signal before settling");
 				const effect = state?.target === value && state.other === "keep" && state.fixed === "retained";
 				const eventsFor = id => state.events.filter(([, target]) => target === id).map(([event]) => event).join(",");
 				const honest = /^value set on /.test(reply.text) && eventsFor("target") === "input,change" &&
@@ -444,11 +450,14 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 					rejectedReply.isError && /reverted/.test(rejectedReply.text) && state.rejected === "retained" &&
 					protectedReply.isError && /field is protected/.test(protectedReply.text) && state.protectedRetained &&
 					!clearReply.isError && /^value set on /.test(clearReply.text) && state.clear === "" && eventsFor("clear") === "input,change" &&
-					busyReply.isError && /^ValueUnconfirmed:/.test(busyReply.text) && state.busy === "kept" && eventsFor("busy") === "input,change" &&
+					busyRejected.reply.isError && /^ValueUnconfirmed:/.test(busyRejected.reply.text) && state.busy === "kept" &&
+					eventsFor("busy") === "input,change" &&
+					!busyCommitted.reply.isError && /^value set on /.test(busyCommitted.reply.text) && state.busyCommit === "before" &&
+					eventsFor("busyCommit") === "input,change" &&
 					!state.events.some(([event]) => ["keydown", "pointerdown"].includes(event));
 				const detailResult = { state, reply: reply.text, readOnlyReply: readOnly.text,
 					rejectedReply: rejectedReply.text, protectedReply: protectedReply.text, clearReply: clearReply.text,
-					busyReply: busyReply.text, busyReplyIsError: !!busyReply.isError, repliedWhileBusy };
+					busyRejected, busyCommitted };
 				detail(name, detailResult);
 				check(name, { call: reply, effect, honest: !!honest, note: JSON.stringify(detailResult) });
 			} finally {

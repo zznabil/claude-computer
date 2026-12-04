@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 process.env.PAOTUI_TAKEOVER = "refuse";
-const { callTool, shutdown, useNative } = await import("../server/tools.mjs");
+const { callTool, cancelRequest, shutdown, useNative } = await import("../server/tools.mjs");
 
 class Session {
 	capabilities = { backend: "win32", takeover: true };
@@ -174,6 +174,33 @@ test("Gecko refuses press and writes based on their native HWND and PID even aft
 		await invoke("element_set_value", { ref: "e1", value: "new" });
 		assert.deepEqual(calls, [["press", "e1", "press"], ["write", "e1", "new"]]);
 	} finally {
+		await shutdown(10);
+	}
+});
+
+test("#63 cancelling during the Chromium settle interval stops before the write", async () => {
+	const requestId = "cancel-chromium-settle";
+	let writes = 0;
+	let cancelTimer;
+	class ChromiumFieldSession extends Session {
+		cancel() {}
+		async axAttributes() {
+			return [["FrameworkId", "STRING(Chrome)"], ["RuntimeId", "ARRAY(42, 1, 2)"]];
+		}
+		async axNode() {
+			cancelTimer ??= setTimeout(() => cancelRequest(requestId), 30);
+			return { ref: "e1", role: "textfield", value: "before", enabled: true };
+		}
+		async axSetValue() { writes++; }
+	}
+	useNative({ DesktopSession: ChromiumFieldSession });
+	try {
+		await assert.rejects(callTool("element_set_value", { ref: "e1", value: "before" }, { requestId }), {
+			message: "Cancelled: element_set_value was cancelled before writing. Nothing was sent.",
+		});
+		assert.equal(writes, 0);
+	} finally {
+		clearTimeout(cancelTimer);
 		await shutdown(10);
 	}
 });

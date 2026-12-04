@@ -1970,7 +1970,7 @@ test("#57 a timed-out Gecko write tells the caller to inspect before retrying", 
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "old" });
 	impl.axSetValue = never;
 	await assert.rejects(start("element_set_value", { ref: "e1", value: "New" }),
-		/^Error: ValueUnconfirmed: the Gecko accessibility write did not finish before the worker deadline\..*Inspect the intended field before retrying\.$/);
+		/^Error: ValueUnconfirmed: the Gecko accessibility write did not finish before the worker deadline\..*The write may have landed\. Re-read the intended field before retrying\.$/);
 	assert.equal(called("axSetValue").length, 1);
 	assert.equal(called("typeText").length, 0);
 });
@@ -2013,7 +2013,7 @@ test("#60 Chromium distinguishes definite refusals from an unconfirmed write", a
 	});
 	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed during SetValue"); };
 	await assert.rejects(start("element_set_value", args), {
-		message: "ValueUnconfirmed: the Chromium field retained its previous value after the write attempt. The page may have reverted the write. Inspect the intended field before retrying.",
+		message: "ValueUnconfirmed: the Chromium field retained its previous value after the write attempt. The page may have reverted the write. The write may have landed. Re-read the intended field before retrying.",
 	});
 	assert.equal(called("axSetValue").length, 3);
 	for (const method of ["axClick", "axKeyChord", "keyChord", "typeText", "raiseWindow"])
@@ -2042,7 +2042,7 @@ test("#60 a matching browser cache cannot verify a rejected write", async () => 
 		actual = value === "before" ? "kept" : value;
 	};
 	await assert.rejects(start("element_set_value", { ref: "e1", value: "before" }),
-		/ValueUnconfirmed: the Chromium readback still matches its pre-write value/);
+		/ValueUnconfirmed: the Chromium readback still matches its pre-write value.*The write may have landed\. Re-read the intended field before retrying\./);
 	assert.equal(actual, "kept");
 	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "before"]]);
 	assert.equal(called("axClick").length, 0);
@@ -2065,7 +2065,7 @@ test("#60 provider acceptance does not verify a protected value", async () => {
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: undefined });
 	impl.axSetValue = async () => undefined;
 	await assert.rejects(start("element_set_value", { ref: "e1", value: "synthetic-password" }), {
-		message: "ValueUnconfirmed: the Chromium field is protected and its value cannot be verified through accessibility. Inspect the intended field before retrying.",
+		message: "ValueUnconfirmed: the Chromium field is protected and its value cannot be verified through accessibility. The write may have landed. Re-read the intended field before retrying.",
 	});
 	assert.equal(called("axSetValue").length, 1);
 	assert.equal(called("axNode").length, 1);
