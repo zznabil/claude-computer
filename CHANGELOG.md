@@ -4,6 +4,18 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-04
+
+### Fixed
+
+- On Windows, browser `element_set_value` checks the original field for an observable value change before reporting success. A confirmed write succeeds even if the provider reported a stale result. Rejected, reverted, or unverified writes return an MCP error and ask the caller to inspect the field before retrying. [Issue #60](https://github.com/zznabil/paotui/issues/60), [PR #62](https://github.com/zznabil/paotui/pull/62)
+- A current UI Automation read confirms an empty value when the browser's accessibility node omits it. Protected fields return `ValueUnconfirmed` when their value cannot be verified.
+- `UserStopped` and `Cancelled` take priority over write results. Escape is reported on the call it stopped, including when the native worker is recycled.
+
+### Known issue
+
+- A write can commit while a busy Chromium renderer still exposes stale accessibility data. If readback shows no value change, the call can return `ValueUnconfirmed` after the write landed. [Follow-up issue #63](https://github.com/zznabil/paotui/issues/63)
+
 ## [0.10.3] - 2026-12-04
 
 ### Fixed
