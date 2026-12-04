@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cropScale, decodePng, isUniform } from "../server/blank.mjs";
 import { readAxFrame, readAxRows } from "./ax-frame-ocr.mjs";
 import { chromiumPressOutcome, classifyAxLookup, earlyKeyRelease, pressKeysDelivery, sameAxRows, seededAxRows, seededTitle, webview2ClickOutcome } from "./scorecard-checks.mjs";
-import { chromiumPath } from "./scorecard-machine.mjs";
+import { bravePath, chromiumPath } from "./scorecard-machine.mjs";
 
 const formPath = fileURLToPath(new URL("./scorecard-form.ps1", import.meta.url));
 const clipboardPath = fileURLToPath(new URL("./scorecard-clipboard.ps1", import.meta.url));
@@ -85,7 +85,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 		text: calls.map(r => r.text.split("\n")[0]).join(" | "),
 	});
 	const discoveryFailure = (name, reply, note) => check(name, { call: reply, effect: false, note });
-	const browser = (profile, args) => launch(chrome, [
+	const browser = (profile, args, executable = chrome) => launch(executable, [
 		`--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-background-mode",
 		"--disable-extensions", "--disable-session-crashed-bubble", ...args,
 	]);
@@ -733,7 +733,8 @@ function count(id, event) {
 		},
 		async browser_crowded_close() {
 			const action = "browser_crowded_close";
-			if (!chrome) return skip(action, "no Chromium binary found");
+			const brave = bravePath();
+			if (!brave) return skip(action, "no Brave binary found");
 			const name = tag("crowded");
 			const http = createServer((req, res) => {
 				res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -744,36 +745,99 @@ function count(id, event) {
 			const profile = path.join(dir, name);
 			const portFile = path.join(profile, "DevToolsActivePort");
 			const urls = Array.from({ length: 72 }, (_, i) => `${base}/${i}`);
-			const child = browser(profile, ["--remote-debugging-port=0", "--new-window", "--window-size=1000,650", ...urls]);
+			const child = browser(profile, ["--remote-debugging-port=0", "--disable-background-networking", "--new-window", "--window-size=1000,650", ...urls], brave);
 			try {
 				const port = await wait(() => existsSync(portFile) && Number(readFileSync(portFile, "utf8").split("\n")[0]));
 				const w = await wait(async () => (await windows()).find(win => win.pid === child.pid && win.title.includes(name)));
-				if (!port || !w) return skip(action, "owned crowded Chromium fixture did not appear");
+				if (!port || !w) return skip(action, "owned crowded Brave fixture did not appear");
 				const addressBar = (await find(w.id, "Address and search bar")).node;
-				if (!await focus(w.id, addressBar)) return skip(action, "observer could not focus the owned crowded Chromium fixture");
+				if (!await focus(w.id, addressBar)) return skip(action, "observer could not focus the owned crowded Brave fixture");
 				const seeded = await wait(async () => {
 					const pages = await browserPages(port);
-					return pages.length === urls.length && urls.every(url => pages.some(page => page.url === url)) && pages;
+					return pages.length === urls.length && urls.every((url, i) => pages.some(page => page.url === url && page.title === `${name}-${i}`)) && pages;
 				}, 15_000);
 				if (!seeded) return skip(action, "observer could not verify all 72 seeded tabs");
-				const query = { target: w.id, role: "tab", title: `${name}-35`, exact: true, limit: 1 };
+				const target = seeded.find(page => page.url === urls[35]);
+				const query = { target: w.id, role: "tab", title: target.title, exact: true, limit: 1 };
+				const ownWindow = async () => (await windows()).find(win => win.id === w.id && win.pid === child.pid);
+				const isTargetActive = win => win?.title.startsWith(`${target.title} - `);
 				const expected = parse(await ob.call("ax_find", query))?.[0];
-				if (!expected?.ref || expected.selected === true || expected.focused === true || w.title.includes(`${name}-35`))
+				if (!expected?.ref || isTargetActive(await ownWindow()))
 					return skip(action, "observer could not verify the seeded inactive tab");
+				const observed = parse(await ob.call("ax_element", { ref: expected.ref, children: true }));
+				const [observedButton, duplicate] = exactButton(observed?.children, "Close");
+				if (!observedButton?.ref || duplicate) return skip(action, "observer could not identify the seeded tab's Close button");
+				const closeInfo = parse(await ob.call("ax_element", { ref: observedButton.ref, attributes: true }));
+				const props = new Map(closeInfo?.attributes);
+				const offscreen = props.get("IsOffscreen");
+				const buttonState = closeInfo?.node;
+				const cause = offscreen === "BOOL(true)" ? "is offscreen"
+					: Number.isFinite(buttonState?.width) && Number.isFinite(buttonState.height) &&
+						(buttonState.width <= 0 || buttonState.height <= 0) ? "has empty bounds" : undefined;
+				if (!buttonState || props.get("ClassName") !== "STRING(TabCloseButton)" || !cause)
+					return skip(action, "observer did not see a hidden Brave tab Close button");
+
+				const inventory = new Map(seeded.map(page => [page.id, page.url]));
+				const survivors = new Map(inventory);
+				survivors.delete(target.id);
+				const sameTabs = (pages, expected) => pages.length === expected.size && pages.every(page => expected.get(page.id) === page.url);
+				const pages = () => browserPages(port);
+				const trace = { target: { id: target.id, url: target.url, title: target.title }, closeBounds: sign(buttonState),
+					isOffscreen: offscreen ?? null, isEnabled: props.get("IsEnabled") ?? null, before: inventory.size };
+				detail(action, trace);
 				const discovery = await call("ax_find", query);
 				const tab = parse(discovery)?.[0];
-				if (!tab?.ref || tab.title !== expected.title) return discoveryFailure(action, discovery, "server did not discover the exact inactive tab");
+				if (!tab?.ref || tab.title !== target.title) return discoveryFailure(action, discovery, "server did not discover the exact inactive tab");
 				const inspected = await call("ax_element", { ref: tab.ref, children: true });
 				const [button, extra] = exactButton(parse(inspected)?.children, "Close");
 				if (!button?.ref || extra) return discoveryFailure(action, combine(discovery, inspected), "server did not discover the tab's Close button");
+				const seededStillOpen = sameTabs(await pages(), inventory);
+				const before = await ownWindow();
+				if (!seededStillOpen || !before?.focused || isTargetActive(before))
+					return discoveryFailure(action, combine(discovery, inspected), "the owned window or tab inventory changed before pressing Close");
 				const pressed = await call("element_press", { ref: button.ref });
-				const surviving = new Map(seeded.filter(page => page.url !== urls[35]).map(page => [page.id, page.url]));
-				const exactSurvivors = await wait(async () => {
-					const pages = await browserPages(port);
-					return pages.length === surviving.size && pages.every(page => surviving.get(page.id) === page.url);
-				}, 2100);
-				detail(action, { tabs: seeded.length, closeBounds: sign(button), exactSurvivors: !!exactSurvivors, reply: pressed.text.slice(0, 400) });
-				check(action, { call: combine(discovery, inspected, pressed), effect: !!exactSurvivors, note: pressed.text });
+				const calls = [discovery, inspected, pressed];
+				await sleep(250);
+				const after = await pages();
+				const unchanged = sameTabs(after, inventory);
+				Object.assign(trace, { pressReply: pressed.text, afterPress: after.length, unchanged, targetStillOpen: after.some(page => page.id === target.id) });
+				const recoveryRef = /Select tab (e\d+) with element_press \(action "select"\)/.exec(pressed.text)?.[1];
+				const recoveryAdvice = pressed.text.includes("Re-read it with ax_element (children: true) and press its visible Close button");
+				const afterPress = await ownWindow();
+				if (!pressed.isError || recoveryRef !== tab.ref || !recoveryAdvice || !pressed.text.includes(`${cause}; no input was sent.`) || !unchanged ||
+					!afterPress?.focused || afterPress.title !== before.title) {
+					const effect = !pressed.isError
+						? !!await wait(async () => sameTabs(await pages(), survivors), 1800)
+						: sameTabs(after, survivors);
+					return check(action, { call: combine(...calls), effect, note: effect ? "" : "hidden Close neither safely refused nor closed exactly its own tab" });
+				}
+
+				const selected = await call("element_press", { ref: recoveryRef, action: "select" });
+				calls.push(selected);
+				if (!selected.isError) await wait(async () => isTargetActive(await ownWindow()), 1500);
+				const afterSelect = await pages();
+				const active = await ownWindow();
+				const verifiedActive = !selected.isError && active?.focused && isTargetActive(active);
+				Object.assign(trace, { selectReply: selected.text, afterSelect: afterSelect.length, verifiedActive });
+				if (!verifiedActive || !sameTabs(afterSelect, inventory))
+					return check(action, { call: combine(...calls), effect: false, note: "recovery did not activate just the intended tab; Close not pressed" });
+
+				const refreshed = await call("ax_element", { ref: recoveryRef, children: true });
+				calls.push(refreshed);
+				const freshTab = parse(refreshed);
+				const [visibleClose, extraClose] = exactButton(freshTab?.children, "Close");
+				const stillActive = await ownWindow();
+				if (refreshed.isError || freshTab?.node?.title !== target.title || !visibleClose?.ref || extraClose ||
+					!(visibleClose.width > 0 && visibleClose.height > 0) || !stillActive?.focused || !isTargetActive(stillActive))
+					return check(action, { call: combine(...calls), effect: false, note: "could not confirm the active tab's visible Close; no press sent" });
+				trace.recoveryCloseBounds = sign(visibleClose);
+				const closed = await call("element_press", { ref: visibleClose.ref });
+				calls.push(closed);
+				const exactSurvivors = !!await wait(async () => sameTabs(await pages(), survivors) && !!await ownWindow(), 2100);
+				Object.assign(trace, { closeReply: closed.text, afterRecovery: (await pages()).length, exactSurvivors });
+				check(action, { call: combine(...calls), effect: exactSurvivors, expectedRefusal: exactSurvivors && !closed.isError,
+					note: !exactSurvivors ? "pressing the visible Close did not leave the exact surviving tab IDs and URLs"
+						: closed.isError ? "the visible Close press reported an error after the intended tab closed" : "" });
 			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
 		},
 		async menustrip() {
