@@ -4,6 +4,19 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-04
+
+### Fixed
+
+- On Windows, Chromium `element_set_value` now verifies committed writes even with a busy renderer or a stale UI Automation (UIA) cache. [Issue #63](https://github.com/zznabil/paotui/issues/63), [PR #65](https://github.com/zznabil/paotui/pull/65)
+- A bounded renderer responsiveness check runs before the final read of the field. When freshness cannot be shown, the tool returns `ValueUnconfirmed` (`isError: true`) and asks callers to re-read the field before retrying.
+- WebView2 and Brave tests recorded 0 false successes across delayed reversions, rejections and renderer stalls.
+- The rebase onto 0.11.0 preserves `takeover: prefer` as the default.
+
+### Known issue
+
+- A committed write can still intermittently return `ValueUnconfirmed`. This is safe: the tool reports an error rather than claiming success without fresh evidence.
+
 ## [0.11.0] - 2026-12-04
 
 ### Changed
