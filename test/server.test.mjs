@@ -1930,16 +1930,29 @@ test("#60 Chromium distinguishes definite refusals from an unconfirmed write", a
 test("#60 browser writes do not skip a matching but stale initial value", async () => {
 	await chromiumClickFixture("1");
 	let actual = "different";
-	let stale = true;
+	const initialReads = ["before", "different"];
 	impl.axNode = async () => {
-		const value = stale ? "before" : actual;
-		stale = false;
-		return { ...webButton, role: "textfield", value };
+		return { ...webButton, role: "textfield", value: initialReads.shift() ?? actual };
 	};
 	impl.axSetValue = async (_ref, value) => { actual = value; };
 	assert.match(await run("element_set_value", { ref: "e1", value: "before" }), /^value set on e1; verified/);
 	assert.equal(actual, "before");
 	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "before"]]);
+});
+
+test("#60 a matching browser cache cannot verify a rejected write", async () => {
+	await chromiumClickFixture("1");
+	let actual = "kept";
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "before" });
+	impl.axSetValue = async (_ref, value) => {
+		// The input validator restores the value while UIA still reports "before".
+		actual = value === "before" ? "kept" : value;
+	};
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "before" }),
+		/ValueUnconfirmed: the Chromium readback still matches its pre-write value/);
+	assert.equal(actual, "kept");
+	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "before"]]);
+	assert.equal(called("axClick").length, 0);
 });
 
 test("#60 reports when a browser field reverts after exposing the requested value", async () => {
@@ -1972,6 +1985,7 @@ test("#60 an absent browser value alone does not confirm a clear", async () => {
 	impl.axSetValue = async () => { value = undefined; };
 	await assert.rejects(start("element_set_value", { ref: "e1", value: "" }),
 		/ValueUnconfirmed: the requested value could not be verified on the Chromium field/);
+	value = "before";
 	impl.axSetValue = async () => { value = ""; };
 	assert.match(await run("element_set_value", { ref: "e1", value: "" }), /^value set on e1; verified/);
 });

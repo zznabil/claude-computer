@@ -902,6 +902,8 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 
 	// UI Automation can accept a setter even if a page rejects or immediately reverts it.
 	const confirmed = [text(`value set on ${ref}; verified with accessibility`)];
+	// Repeated matches need an observed change. Chromium can serve the pre-write value while its renderer is busy.
+	let observedDifferentValue = (node.value ?? "") !== value;
 	let latest;
 	let sawRequested = false;
 	let matched = false;
@@ -916,16 +918,19 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 			if (INPUT_STOP.test(message) || WORKER_STUCK.test(message)) throw error;
 		});
 		checkValueWriteStop(ctx, s);
-		if (current?.value === value) {
+		if (current?.value !== undefined && current.value !== value) {
+			observedDifferentValue = true;
+			if (sawRequested) reverted = true;
+		}
+		const matches = observedDifferentValue && current?.value === value;
+		if (matches) {
 			if (matched) return confirmed;
 			sawRequested = true;
-		} else if (sawRequested && current?.value !== undefined) {
-			reverted = true;
 		}
-		matched = current?.value === value;
+		matched = matches;
 		latest = current;
 	}
-	if (value === "" && latest && latest.value === undefined) {
+	if (value === "" && observedDifferentValue && latest && latest.value === undefined) {
 		const cleared = await confirmBrowserValue(ctx, s, ref, attributes, value);
 		checkValueWriteStop(ctx, s);
 		if (cleared) return confirmed;
@@ -938,6 +943,8 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 			: `the ${engine} field contains a different value after the write attempt.`;
 		throw unconfirmedBrowserValue(cause);
 	}
+	if (!observedDifferentValue && latest?.value === value)
+		throw unconfirmedBrowserValue(`the ${engine} readback still matches its pre-write value and does not establish a fresh result.`);
 	throw unconfirmedBrowserValue(`the requested value could not be verified on the ${engine} field.`);
 }
 
