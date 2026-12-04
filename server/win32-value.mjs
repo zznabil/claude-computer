@@ -43,7 +43,7 @@ if ($value -is [string]) {
 	} catch {}
 }
 
-/** Collect evidence of Chromium value changes during and after the write. */
+/** Watch Chromium value changes and check renderer responsiveness before confirming a write. */
 function watchWin32Value(window, id, expected, timeout) {
 	if (process.platform !== "win32" || timeout <= 0) return;
 	const runtime = runtimeIdText(window, id);
@@ -64,7 +64,7 @@ function watchWin32Value(window, id, expected, timeout) {
 		if (line === "ready") {
 			clearTimeout(startup);
 			resolveReady(true);
-		} else if (["unconfirmed", "reverted", "different"].includes(line)) resolveResult(line);
+		} else if (["confirmed", "unconfirmed", "reverted", "different"].includes(line)) resolveResult(line);
 	});
 	child.stdin.on("error", () => {});
 	child.on("error", () => {});

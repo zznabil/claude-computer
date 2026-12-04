@@ -1046,6 +1046,8 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 	if (watch) {
 		const result = await watch.finish();
 		checkValueWriteStop(ctx, s);
+		if (result === "confirmed")
+			return [text(`value set on ${ref}; verified with a responsive renderer and a fresh UI Automation read`)];
 		if (result === "reverted")
 			throw unconfirmedBrowserValue("the Chromium field reverted from the requested value during readback.");
 		if (result === "different")

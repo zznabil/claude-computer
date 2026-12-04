@@ -1991,7 +1991,7 @@ async function chromiumValueFixture(t, finish, stop = () => {}) {
 
 const rendererUnconfirmed = /ValueUnconfirmed: UI Automation could not establish that the Chromium renderer responded after the write attempt\. The write may have landed\. Re-read the intended field before retrying\./;
 
-test("#63 a matching Chromium readback cannot establish renderer liveness or replay a committed write", async t => {
+test("#63 a renderer-confirmed Chromium write succeeds after a stale native reply", async t => {
 	let value = "old";
 	const watch = await chromiumValueFixture(t, wanted => wanted === value ? "confirmed" : "different");
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "old" });
@@ -2004,7 +2004,7 @@ test("#63 a matching Chromium readback cannot establish renderer liveness or rep
 		throw new Error("BackgroundUnavailable: embedded Chromium requires system keystrokes; no input was sent");
 	};
 
-	await assert.rejects(start("element_set_value", { ref: "e1", value: "New" }), rendererUnconfirmed);
+	assert.match(await run("element_set_value", { ref: "e1", value: "New" }), /^value set on e1; verified with a responsive renderer/);
 	assert.equal(value, "New");
 	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "New"]]);
 	for (const method of ["axClick", "axKeyChord", "keyChord", "typeText", "raiseWindow"])
@@ -2044,10 +2044,10 @@ test("#63 stale Chromium read-only values cannot verify an already-satisfied wri
 
 test("#60 browser writes do not skip a matching but stale initial value", async t => {
 	let actual = "different";
-	await chromiumValueFixture(t, wanted => wanted === actual ? "unconfirmed" : "different");
+	await chromiumValueFixture(t, wanted => wanted === actual ? "confirmed" : "different");
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "before" });
 	impl.axSetValue = async (_ref, value) => { actual = value; };
-	await assert.rejects(start("element_set_value", { ref: "e1", value: "before" }), rendererUnconfirmed);
+	assert.match(await run("element_set_value", { ref: "e1", value: "before" }), /^value set on e1; verified with a responsive renderer/);
 	assert.equal(actual, "before");
 	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "before"]]);
 });
@@ -2098,7 +2098,7 @@ test("#63 Chromium clears need renderer liveness even when accessibility reports
 	await assert.rejects(start("element_set_value", { ref: "e1", value: "" }), rendererUnconfirmed);
 	value = "before";
 	impl.axSetValue = async () => { value = ""; };
-	await assert.rejects(start("element_set_value", { ref: "e1", value: "" }), rendererUnconfirmed);
+	assert.match(await run("element_set_value", { ref: "e1", value: "" }), /^value set on e1; verified with a responsive renderer/);
 	assert.equal(value, "");
 });
 

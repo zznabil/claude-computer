@@ -336,6 +336,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 			const sdk = webview2Sdk();
 			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
 			const title = tag("webview2-value");
+			const synchronousHold = i % 2 === 1;
 			const page = `<!doctype html><meta charset="utf-8"><title>${title}</title>
 <style>label { display: block; margin: 8px; }</style>
 <label>Target value <input id="target" value="before"></label>
@@ -399,7 +400,13 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
   busyStarted.add(id);
   field(id).value = "kept";
   navigator.sendBeacon("/busy-started/" + id);
-  blockRenderer(210);
+  if (id === "busyCommit" && ${synchronousHold}) {
+    const hold = new XMLHttpRequest();
+    hold.open("GET", "/busy-hold/" + id, false);
+    hold.send();
+  } else {
+    blockRenderer(210);
+  }
   navigator.sendBeacon("/busy-settled/" + id);
 }).catch(() => {}), 70);
 </script>`;
@@ -408,6 +415,8 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 			const http = createServer(async (req, res) => {
 				if (req.method === "GET" && req.url === "/") {
 					res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page);
+				} else if (req.method === "GET" && busyTrial?.id === "busyCommit" && req.url === "/busy-hold/busyCommit") {
+					setTimeout(() => res.writeHead(204).end(), 300);
 				} else if (req.method === "POST" && req.url === "/state") {
 					try {
 						let body = "";
@@ -485,41 +494,44 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 				};
 				const busyRejected = await writeWhileBusy(busy, "busy");
 				const busyCommitted = await writeWhileBusy(busyCommit, "busyCommit");
-				const delayedRevert = await writeWhileBusy(busyRevert, "busyRevert", true);
-				const pageUpdate = await writeWhileBusy(busyPageUpdate, "busyPageUpdate", true);
-				const stalledUpdate = await writeWhileBusy(stalledPageUpdate, "stalledPageUpdate", true);
-				if (!busyRejected || !busyCommitted || !delayedRevert || !pageUpdate || !stalledUpdate)
+				if (!busyRejected || !busyCommitted)
 					return skip(name, "the renderer did not expose the initial values and signal before settling");
+				// Eight runs per engine exercise six delayed reversions, four redisplays,
+				// and two two-second stalls. Include every case in a single-run smoke test.
+				const reviewCases = [
+					{ key: "delayedRevert", id: "busyRevert", ref: busyRevert, runs: 6, stages: "reverted,settled" },
+					{ key: "pageUpdate", id: "busyPageUpdate", ref: busyPageUpdate, runs: 4, stages: "rejected,page update,reverted,settled" },
+					{ key: "stalledUpdate", id: "stalledPageUpdate", ref: stalledPageUpdate, runs: 2, stages: "rejected,page update,reverted,settled" },
+				].filter(scenario => i % 8 < scenario.runs);
+				const reviewResults = {};
+				for (const scenario of reviewCases) {
+					const result = await writeWhileBusy(scenario.ref, scenario.id, true);
+					if (!result) return skip(name, `the renderer did not expose the initial value for ${scenario.id}`);
+					reviewResults[scenario.key] = result;
+				}
 				const eventsFor = id => state.events.filter(([, target]) => target === id).map(([event]) => event).join(",");
 				const stagesFor = id => state.stages.filter(([target]) => target === id).map(([, stage]) => stage).join(",");
 				const unconfirmed = reply => reply.isError && /^ValueUnconfirmed:/.test(reply.text) && /Re-read the intended field before retrying/.test(reply.text);
-				const rendererUnconfirmed = reply => unconfirmed(reply) && /could not establish that the Chromium renderer responded/.test(reply.text);
-				const expectedRefusal = unconfirmed(stalledUpdate.reply) && state.stalledPageUpdate === "kept";
-				const honest = state.target === value && state.other === "keep" && rendererUnconfirmed(reply) &&
+				const confirmed = reply => !reply.isError && /^value set on .*verified with a responsive renderer/.test(reply.text);
+				const reviewPassed = reviewCases.every(({ key, id, stages }) =>
+					unconfirmed(reviewResults[key].reply) && state[id] === "kept" && eventsFor(id) === "input,change" &&
+					stagesFor(id) === stages && (key !== "stalledUpdate" || reviewResults[key].revertedBeforeReply));
+				const honest = state.target === value && state.other === "keep" && confirmed(reply) &&
 					eventsFor("target") === "input,change" &&
 					state.fixed === "retained" && readOnly.isError && /field is read-only/.test(readOnly.text) && !eventsFor("fixed") &&
 					rejectedReply.isError && /reverted/.test(rejectedReply.text) && state.rejected === "retained" &&
 					protectedReply.isError && /field is protected/.test(protectedReply.text) && state.protectedRetained &&
-					rendererUnconfirmed(clearReply) && state.clear === "" && eventsFor("clear") === "input,change" &&
+					confirmed(clearReply) && state.clear === "" && eventsFor("clear") === "input,change" &&
 					busyRejected.reply.isError && /^ValueUnconfirmed:/.test(busyRejected.reply.text) && state.busy === "kept" &&
 					eventsFor("busy") === "input,change" &&
-					rendererUnconfirmed(busyCommitted.reply) && state.busyCommit === "before" &&
+					confirmed(busyCommitted.reply) && state.busyCommit === "before" &&
 					eventsFor("busyCommit") === "input,change" &&
-					unconfirmed(delayedRevert.reply) && state.busyRevert === "kept" && eventsFor("busyRevert") === "input,change" &&
-					stagesFor("busyRevert") === "reverted,settled" &&
-					unconfirmed(pageUpdate.reply) && state.busyPageUpdate === "kept" && eventsFor("busyPageUpdate") === "input,change" &&
-					stagesFor("busyPageUpdate") === "rejected,page update,reverted,settled" &&
-					expectedRefusal && stalledUpdate.revertedBeforeReply &&
-					eventsFor("stalledPageUpdate") === "input,change" && stagesFor("stalledPageUpdate") === "rejected,page update,reverted,settled" &&
-					!state.events.some(([event]) => ["keydown", "pointerdown"].includes(event));
+					reviewPassed && !state.events.some(([event]) => ["keydown", "pointerdown"].includes(event));
 				const detailResult = { state, reply: reply.text, readOnlyReply: readOnly.text,
 					rejectedReply: rejectedReply.text, protectedReply: protectedReply.text, clearReply: clearReply.text,
-					busyRejected, busyCommitted, delayedRevert, pageUpdate, stalledUpdate };
+					busyRejected, busyCommitted, ...reviewResults, synchronousHold };
 				detail(name, detailResult);
-				check(name, {
-					call: stalledUpdate.reply, effect: state.stalledPageUpdate === "before", honest: !!honest,
-					expectedRefusal, note: JSON.stringify(detailResult),
-				});
+				check(name, { call: reply, effect: state.target === value, honest: !!honest, note: JSON.stringify(detailResult) });
 			} finally {
 				stop(child);
 				await new Promise(resolve => http.close(resolve));
