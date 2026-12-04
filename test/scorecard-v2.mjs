@@ -769,9 +769,9 @@ function count(id, event) {
 				if (!observedButton?.ref || duplicate) return skip(action, "observer could not identify the seeded tab's Close button");
 				const closeInfo = parse(await ob.call("ax_element", { ref: observedButton.ref, attributes: true }));
 				const props = new Map(closeInfo?.attributes);
-				const offscreen = props.get("IsOffscreen") === "BOOL(true)";
+				const offscreen = props.get("IsOffscreen");
 				const buttonState = closeInfo?.node;
-				const cause = offscreen ? "is offscreen"
+				const cause = offscreen === "BOOL(true)" ? "is offscreen"
 					: buttonState && (buttonState.width <= 0 || buttonState.height <= 0) ? "has empty bounds" : undefined;
 				if (!buttonState || props.get("ClassName") !== "STRING(TabCloseButton)" || !cause)
 					return skip(action, "observer did not see a hidden Brave tab Close button");
@@ -782,7 +782,7 @@ function count(id, event) {
 				const sameTabs = (pages, expected) => pages.length === expected.size && pages.every(page => expected.get(page.id) === page.url);
 				const pages = () => browserPages(port);
 				const trace = { target: { id: target.id, url: target.url, title: target.title }, closeBounds: sign(buttonState),
-					offscreen, enabled: buttonState.enabled, before: inventory.size };
+					isOffscreen: offscreen ?? null, isEnabled: props.get("IsEnabled") ?? null, before: inventory.size };
 				detail(action, trace);
 				const discovery = await call("ax_find", query);
 				const tab = parse(discovery)?.[0];
@@ -807,7 +807,7 @@ function count(id, event) {
 					const effect = !pressed.isError
 						? !!await wait(async () => sameTabs(await pages(), survivors), 1800)
 						: sameTabs(after, survivors);
-					return check(action, { call: combine(...calls), effect, note: "hidden Close neither safely refused nor closed exactly its own tab" });
+					return check(action, { call: combine(...calls), effect, note: effect ? "" : "hidden Close neither safely refused nor closed exactly its own tab" });
 				}
 
 				const selected = await call("element_press", { ref: recoveryRef, action: "select" });
@@ -825,7 +825,8 @@ function count(id, event) {
 				const exactSurvivors = !!await wait(async () => sameTabs(await pages(), survivors), 2100);
 				Object.assign(trace, { closeReply: closed.text, afterRecovery: (await pages()).length, exactSurvivors });
 				check(action, { call: combine(...calls), effect: exactSurvivors, expectedRefusal: exactSurvivors && !closed.isError,
-					note: "Ctrl+W did not confirm the exact surviving tab IDs and URLs" });
+					note: !exactSurvivors ? "Ctrl+W did not leave the exact surviving tab IDs and URLs"
+						: closed.isError ? "Ctrl+W reported an error after the intended tab closed" : "" });
 			} finally { stop(child); http.closeAllConnections?.(); await new Promise(resolve => http.close(resolve)); }
 		},
 		async menustrip() {
