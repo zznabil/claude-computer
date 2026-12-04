@@ -660,6 +660,21 @@ const isGecko = attributes => axAttribute(attributes, "FrameworkId") === "STRING
 const GECKO_DISABLED = "InputFailed: the Gecko element is disabled. Wait for it to become enabled.";
 const CHROMIUM_VALUE_DISABLED = "InputFailed: the Chromium element is disabled. Wait for it to become enabled.";
 
+/** Chromium can advertise Invoke on a hidden tab Close button and then do nothing. */
+async function requireVisibleTabClose(s, ref, attributes) {
+	let cause = "is offscreen";
+	if (axAttribute(attributes, "IsOffscreen") !== "BOOL(true)") {
+		const { width, height } = await s.axNode(ref);
+		if (width > 0 && height > 0) return;
+		cause = "has empty bounds";
+	}
+	const parent = await s.axParent(ref);
+	const select = parent?.role === "tab" && parent.ref
+		? `Select tab ${parent.ref} with element_press (action "select")`
+		: "Select the owning tab in the browser";
+	throw new Error(`InputFailed: the browser tab's Close button ${cause}; no input was sent. ${select}, verify it is active, then press Ctrl+W in its window.`);
+}
+
 async function enabledBrowserNode(s, ref, attributes, disabled) {
 	if (axAttribute(attributes, "IsEnabled") === "BOOL(false)") throw new Error(disabled);
 	const node = await s.axNode(ref);
@@ -1825,11 +1840,15 @@ const TOOLS = [
 			if (TAKEOVER === "refuse" && key === "raise")
 				refuse(`element_press(${JSON.stringify(action)})`, "bring the window's application to the front", "Background input reaches covered windows, so no raise is needed.");
 			const attributes = await s.axAttributes(a.ref);
-			const gecko = isGecko(attributes);
+			const framework = axAttribute(attributes, "FrameworkId");
+			const gecko = framework === "STRING(Gecko)";
+			const activate = key === "press" || key === "invoke";
+			if (activate && framework === "STRING(Chrome)" && axAttribute(attributes, "ClassName") === "STRING(TabCloseButton)")
+				await requireVisibleTabClose(s, a.ref, attributes);
 			let browser;
 			if (gecko) {
 				const node = await enabledBrowserNode(s, a.ref, attributes, GECKO_DISABLED);
-				if (key === "press" || key === "invoke") await requireGeckoActivationTarget(s, node, attributes);
+				if (activate) await requireGeckoActivationTarget(s, node, attributes);
 				browser = await browserWindow(ctx, s, a.ref, attributes);
 			}
 			const target = gecko ? browser.target : refTargets.get(a.ref);

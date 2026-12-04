@@ -15,7 +15,7 @@ const { callTool, shutdown, useNative } = await import("../server/tools.mjs");
 const activationRefused = "InputFailed: Windows refused to activate the exact target window 1; no input was sent";
 
 async function withBrowser(test) {
-	const state = { front: "2", clicks: 0, presses: 0, clickModes: [], typed: [], keys: [] };
+	const state = { front: "2", clicks: 0, presses: 0, clickModes: [], typed: [], keys: [], pressAttempts: [] };
 	class Session {
 		capabilities = { backend: "win32", takeover: true };
 		screenState = {};
@@ -42,8 +42,11 @@ async function withBrowser(test) {
 		async keyChord(_target, keys) {
 			state.keys.push(keys);
 		}
-		async axAttributes() { return [["FrameworkId", "STRING(Chrome)"]]; }
-		async axPerform() {
+		async axAttributes(ref) { return state.elements?.[ref]?.attributes ?? [["FrameworkId", "STRING(Chrome)"]]; }
+		async axNode(ref) { return state.elements?.[ref]; }
+		async axParent(ref) { return state.elements?.[ref]?.parent; }
+		async axPerform(ref, action) {
+			state.pressAttempts.push([ref, action]);
 			if (state.front !== "1")
 				throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
 			state.presses++;
@@ -195,5 +198,45 @@ test("a guarded AX press reports the actual foreground when focus cannot be hand
 		const pressed = await invoke("element_press", { ref: "e1" });
 		assert.match(pressed.content.map(c => c.text).join("\n"), /ran in takeover.*focus stayed on the target window \(pid 5\); it was not handed back/);
 		assert.deepEqual([state.presses, state.front], [1, "1"]);
+	});
+});
+
+const tabClose = (width, height, offscreen) => ({
+	width, height, enabled: true, parent: { ref: "e9", role: "tab" },
+	attributes: [["FrameworkId", "STRING(Chrome)"], ["ClassName", "STRING(TabCloseButton)"],
+		["IsOffscreen", `BOOL(${offscreen})`], ["IsEnabled", "BOOL(true)"]],
+});
+
+test("#20 hidden tab Close refuses without sending input or taking focus", async () => {
+	await withBrowser(async state => {
+		state.elements = { e1: tabClose(0, 0, false), e2: tabClose(28, 0, false), e3: tabClose(28, 28, true) };
+		for (const [args, cause] of [
+			[{ ref: "e1" }, /has empty bounds/],
+			[{ ref: "e2", action: "invoke" }, /has empty bounds/],
+			[{ ref: "e3", action: "press" }, /is offscreen/],
+		]) {
+			await assert.rejects(invoke("element_press", args), error => {
+				assert.match(error.message, cause);
+				assert.match(error.message, /no input was sent/);
+				assert.match(error.message, /Select tab e9 with element_press.*"select".*verify it is active.*Ctrl\+W in its window/);
+				return true;
+			});
+		}
+		assert.deepEqual([state.pressAttempts, state.clickModes, state.keys, state.front], [[], [], [], "2"]);
+	});
+});
+
+test("#20 a visible tab Close and another Chromium Close control keep their AX actions", async () => {
+	await withBrowser(async state => {
+		state.front = "1";
+		state.elements = {
+			e1: tabClose(28, 28, false),
+			e2: { title: "Close", width: 0, height: 0, attributes: [["FrameworkId", "STRING(Chrome)"], ["ClassName", "STRING(Button)"]] },
+		};
+		for (const ref of ["e1", "e2"]) {
+			const result = await invoke("element_press", { ref });
+			assert.match(result.content[0].text, new RegExp(`^press performed on ${ref}\\b`));
+		}
+		assert.deepEqual(state.pressAttempts, [["e1", "press"], ["e2", "press"]]);
 	});
 });

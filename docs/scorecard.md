@@ -56,7 +56,7 @@ Every score reports scored attempts versus planned attempts, plus setup skips an
 | `gpu_blank` | — | Report only. A temp-profile Chromium data-URL app renders non-flat pixels at both sizes. Both display selectors keep their input frames. A WinForms capture has no false blank note. | 6000 |
 | `save_as` | — | After Save As in the owned WinForms common dialog, reopening the uniquely named `%TEMP%` output returns the seeded contents. | 4000 |
 | `browser_chrome` | — | Browser workflow. A local page loads, Ctrl+W closes its tab, and the other seeded tab stays open. | 5000 |
-| `browser_crowded_close` | — | Report only. Press the Close control of a named inactive tab with 72 tabs open. Verify the exact 71 surviving target IDs and URLs. | 6000 |
+| `browser_crowded_close` | #20 | An owned Brave window starts with 72 tabs. A hidden Close either closes its own tab or refuses without changing any tab. Follow the refusal's keyboard route once and verify the exact 71 surviving target IDs and URLs. | 6000 |
 | `chromium_background_press` | #39 | Press a button in a scratch Chromium app. Verify the owned WinForms window holds the foreground before and after. Two AX reads must agree on one press after success or zero presses after a refusal. The refusal must name the foreground window and its app and give one recovery step. | 2500 |
 | `webview2_element_click` | #46 | Click an HTML button by ref in a scratch WebView2 host. The owned WinForms cover locks the foreground. Two AX reads must agree on one click or on zero clicks after a foreground-lock refusal that names the cover and gives one recovery step. Requires the WebView2 Runtime and a cached WinForms SDK in `NUGET_PACKAGES` or the default NuGet cache. | 2500 |
 | `webview2_overlap_click` | #46 | Click a scratch WebView2 button with another HTML button over its centre. Two AX reads must agree that the requested button's counter advanced once and the overlapping button's counter stayed at zero. Same WebView2 requirements. | 2500 |
@@ -231,7 +231,7 @@ The deliberately broken delta build returned a fresh full capture for `changes: 
 
 - The two full five-repeat safety sweeps each closed five verified classic Notepad scratch documents and completed five fresh Calculator checks. The tabbed Notepad Close path was not exercised on this machine.
 - A separate probe minimized an owned Calculator window until it disappeared from the native listing. The scorecard detected the still-running process and skipped the action. The restored window's display remained at `0`. The probe then closed its own window.
-- The delta check passed on the current server and failed 0/2 on `b74a7c2`, the parent of the #23 fix. The direct crowded-tab probe stays report-only. It found an inactive zero-size Close control, and the observer rejected the response because the exact surviving tab set did not match.
+- The delta check passed on the current server and failed 0/2 on `b74a7c2`, the parent of the #23 fix. In this round the crowded-tab probe was report-only. It found an inactive zero-size Close control, but the exact surviving tab set did not match.
 - The corrected AX check recovered 150/150 seeded labels. All eight sampled refs resolved against their full seeded titles and roles without lookup errors or mismatches.
 
 ## Earlier version 2 legacy composite results (2026-12-02, Windows)

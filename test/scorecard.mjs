@@ -231,7 +231,6 @@ async function select(name) {
  */
 const UNSCORED = {
 	appcontainer: "ownership unprovable on the shared desktop",
-	browser_crowded_close: "crowded tab-strip probe has no pre-fix calibration",
 	ax_frames: "AX image cost and decoder ref recall are report only",
 	multi_monitor_dpi: "requires multiple displays and is report only",
 	escape_gate: "opt-in physical Escape gate, report only",
@@ -641,7 +640,7 @@ function score() {
 if (opt("rescore")) {
 	const saved = JSON.parse(readFileSync(opt("rescore"), "utf8"));
 	const scored = Object.entries(saved.per).filter(([name, a]) => a.n > 0 && (name === "gpu_blank" ? saved.gpuProxyQualified === true
-		: name === "appcontainer" ? !saved.reportOnly?.appcontainer : !UNSCORED[name])).map(([, a]) => a);
+		: ["appcontainer", "browser_crowded_close"].includes(name) ? !saved.reportOnly?.[name] : !UNSCORED[name])).map(([, a]) => a);
 	const mean = k => scored.reduce((s, a) => s + a[k], 0) / Math.max(1, scored.length);
 	const total = 60 * mean("correctness") + 25 * mean("reliability") + 15 * mean("speed");
 	console.log(JSON.stringify({ file: opt("rescore"), metric: "legacy 60/25/15 composite", saved: saved.scores?.legacy?.score ?? saved.score, rescored: Math.round(total * 10) / 10,
@@ -662,7 +661,7 @@ const V2_ORDER = Object.keys(V2_BUDGETS).filter(name => name !== "webview2_set_v
 const ORDER = [...BASE_ORDER, ...V2_ORDER];
 const ISSUES = { ax_find_substring: [8], ax_find_exact: [8], type_text_tab: [6], press_keys_dialog: [2],
 	element_press_modal: [4], set_value_format_type: [5], set_value_dv_source: [5], click_window_frame: [11],
-	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23], chromium_background_press: [39],
+	drag_background: [7], aliases: [10], uia_stall: [3], delta: [23], browser_crowded_close: [20], chromium_background_press: [39],
 	webview2_element_click: [46], webview2_overlap_click: [46], webview2_descendant_click: [46], webview2_set_value: [60, 63] };
 const addDetail = (name, value) => (rec(name, V2_BUDGETS[name]).detail ??= []).push(value);
 const started = new Date().toISOString();

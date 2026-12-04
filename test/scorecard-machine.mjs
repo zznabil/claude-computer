@@ -3,12 +3,21 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export function bravePath() {
+	const override = process.env.PAOTUI_SCORECARD_CHROMIUM;
+	if (override && path.basename(override).toLowerCase() === "brave.exe" && existsSync(override)) return override;
+	for (const root of [process.env.ProgramFiles ?? "C:/Program Files", process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA]) {
+		if (!root) continue;
+		const file = path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+		if (existsSync(file)) return file;
+	}
+}
+
 export function chromiumPath() {
 	return [process.env.PAOTUI_SCORECARD_CHROMIUM,
 		"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
 		"C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-		"C:/Program Files/Google/Chrome/Application/chrome.exe",
-		"C:/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe"].find(file => file && existsSync(file));
+		"C:/Program Files/Google/Chrome/Application/chrome.exe"].find(file => file && existsSync(file)) ?? bravePath();
 }
 
 const quote = file => `'${file.replace(/'/g, "''")}'`;
@@ -25,6 +34,7 @@ export function loadedAddonVersion(line) {
 export function machineMetadata({ excel, displays, serverRoot, harnessSha256 }) {
 	const monitors = Array.isArray(displays) ? displays : null;
 	const browser = chromiumPath();
+	const brave = bravePath();
 	const command = [
 		"Add-Type -AssemblyName System.Windows.Forms",
 		"function Version($p) { if ($p -and (Test-Path -LiteralPath $p)) { (Get-Item -LiteralPath $p).VersionInfo.ProductVersion } }",
@@ -33,7 +43,7 @@ export function machineMetadata({ excel, displays, serverRoot, harnessSha256 }) 
 		"$version = Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' -ErrorAction SilentlyContinue",
 		"$scheme = (& powercfg.exe /getactivescheme | Out-String).Trim()",
 		"$build = if ($version.CurrentBuild) { $version.CurrentBuild + '.' + $version.UBR }",
-		`$apps = @{ excel=(Version ${quote(excel)}); chromium=(Version ${browser ? quote(browser) : "$null"}); calculator=(PackageVersion Microsoft.WindowsCalculator); winForms=[Environment]::Version.ToString() }`,
+		`$apps = @{ excel=(Version ${quote(excel)}); chromium=(Version ${browser ? quote(browser) : "$null"}); brave=(Version ${brave ? quote(brave) : "$null"}); calculator=(PackageVersion Microsoft.WindowsCalculator); winForms=[Environment]::Version.ToString() }`,
 		"[pscustomobject]@{cpu=$processors; powerSource=[Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString(); powerPlan=$scheme; osBuild=$build; apps=$apps} | ConvertTo-Json -Depth 5 -Compress",
 	].join("\n");
 	let details = {}, queryError;
