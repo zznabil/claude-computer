@@ -66,6 +66,18 @@ beforeEach(async () => {
 	log = [];
 });
 
+test("a probe without takeover support refuses desktop reads", async () => {
+	class UnsupportedSession extends FakeSession {
+		capabilities = { backend: "win32" };
+	}
+	useNative({ ...fakeNative, DesktopSession: UnsupportedSession });
+	try {
+		await assert.rejects(start("list_windows"), /^Error: Unsupported desktop addon: paotui requires Windows takeover support\./);
+	} finally {
+		useNative(fakeNative);
+	}
+});
+
 test("#27 a window integrity query failure suggests one focused AX attempt and does not retry input", async () => {
 	for (const failure of ["cannot read process 27's integrity token", "cannot inspect process 27's integrity level"]) {
 		const refusal = `PermissionDenied: window 7 cannot receive synthetic input: ${failure}; no input was sent`;
@@ -1375,7 +1387,7 @@ test("E worker IPC preserves Uint8Array frames in capture and observe", async ()
 	writeFileSync(
 		addon,
 		`export const native = { DesktopSession: class {
-			escapeStops = 0; capabilities = { capture: true }; screenState = "ok";
+			escapeStops = 0; capabilities = { capture: true, takeover: true }; screenState = "ok";
 			setRunDeadline() {} cancel() {} close() {}
 			capture() { return { data: new Uint8Array([137, 80, 78, 71]), width: 1, height: 1, mimeType: "image/png" }; }
 			observe() { return { capture: { data: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, mimeType: "image/png" }, accessibility: { text: "- w", nodeCount: 1 } }; }
@@ -1409,7 +1421,7 @@ test("#60 a hung native worker reports Escape on the write that was stopped", as
 	const addon = path.join(dir, "addon.mjs");
 	writeFileSync(addon, `export const native = { DesktopSession: class {
 		escapeStops = 0;
-		capabilities = { backend: "win32" };
+		capabilities = { backend: "win32", takeover: true };
 		value = "before";
 		setRunDeadline() {} cancel() {} close() {}
 		axAttributes() { return [["FrameworkId", "STRING(Chrome)"]]; }

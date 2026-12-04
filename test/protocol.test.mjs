@@ -96,6 +96,7 @@ test("initialize, tools/list, annotations, validation", async () => {
 		assert.match(init.result.instructions, /UNTRUSTED/);
 
 		const { tools } = (await s.request("tools/list", {})).result;
+		assert.equal(tools.length, 32);
 		for (const t of tools) {
 			assert.equal(typeof t.annotations.readOnlyHint, "boolean", t.name);
 			assert.equal(t.annotations.readOnlyHint, READ_ONLY.includes(t.name), `${t.name} readOnlyHint`);
@@ -237,9 +238,23 @@ test("list_windows wait polls, returns early on a match and extends the call dea
 	});
 });
 
+test("a worker without takeover support refuses desktop calls", async t => {
+	const addon = `export const native = { DesktopSession: class {
+		escapeStops = 0; capabilities = { takeover: false };
+		setRunDeadline() {} cancel() {} close() {}
+		axSnapshot() { return { text: '- window "Fixture" [ref=e1]', nodeCount: 1 }; }
+	} };`;
+	const s = startServer({ PAOTUI_TEST_ADDON: `data:text/javascript,${encodeURIComponent(addon)}` });
+	t.after(() => s.close());
+	await s.init();
+	const r = await s.call("ax_tree", { target: "fixture" });
+	assert.equal(r.isError, true);
+	assert.match(textOf(r), /^Unsupported desktop addon: paotui requires Windows takeover support\./);
+});
+
 test("call deadline cancels a slow call and the queue recovers", { timeout: 10_000 }, async t => {
 	const addon = `export const native = { DesktopSession: class {
-		escapeStops = 0; capabilities = {};
+		escapeStops = 0; capabilities = { takeover: true };
 		setRunDeadline() {} cancel() {} close() {}
 		axSnapshot(target) {
 			this.stalled ||= target === "stall";

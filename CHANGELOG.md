@@ -6,7 +6,10 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ### Changed
 
-- **BREAKING:** paotui now requires Windows 11 (build 22000 or later). It no longer starts on macOS, Linux or earlier Windows versions. Both release archive formats bundle the Windows x64 and Arm64 addons. [Issue #68](https://github.com/zznabil/paotui/issues/68)
+- **BREAKING:** paotui now requires Windows build 22000 or later. It no longer starts on macOS, Linux or earlier Windows versions. Both release archive formats bundle the Windows x64 and Arm64 addons. [Issue #68](https://github.com/zznabil/paotui/issues/68)
+  - `element_select_text` is no longer available.
+  - `click`, `element_click` and `element_press` reject the `menu` option with `InvalidArguments`.
+  - `open_application` rejects the `app` and `reveal` options with `InvalidArguments`.
 
 ## [0.11.1] - 2026-12-04
 

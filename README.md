@@ -10,7 +10,7 @@
 
 **paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time and uses real pointer and keyboard input by default. See [When paotui interrupts](#when-paotui-interrupts).
 
-**Windows 11 only** (build 22000 or later, with x64 or Arm64 Node.js). The MCP server uses [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Windows addon to list windows, take screenshots, inspect accessibility trees, send input and access the clipboard.
+**Requires Windows build 22000 or later** (including Windows 11 and Windows Server 2025) with x64 or Arm64 Node.js. The MCP server uses [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Windows addon to list windows, take screenshots, inspect accessibility trees, send input and access the clipboard.
 
 ## Quick start
 
