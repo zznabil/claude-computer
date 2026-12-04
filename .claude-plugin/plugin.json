@@ -2,7 +2,7 @@
   "name": "paotui",
   "displayName": "Paotui",
   "version": "0.10.4",
-  "description": "Desktop computer use: list displays/windows, screenshot windows, read OS accessibility trees with element refs, act on elements, native background input, clipboard. Backed by the oh-my-pi desktop addon.",
+  "description": "Desktop computer use: list displays/windows, screenshot windows, read OS accessibility trees with element refs, act on elements, send pointer and keyboard input, and access the clipboard. Backed by the oh-my-pi desktop addon.",
   "author": {
     "name": "zznabil"
   },
@@ -43,12 +43,13 @@
     "takeover": {
       "type": "string",
       "title": "Input takeover",
-      "description": "Window input always runs in the background first. fallback: when a call has no background route, rerun it once in takeover (briefly activates the window, then hands focus back). refuse: never take over the user's pointer/keyboard; such calls fail instead.",
+      "description": "prefer: send real pointer and keyboard input first. fallback: try background input, then take over if no background route is available. Both allow foreground-only accessibility actions to take over. refuse: never take over.",
       "options": [
+        "prefer",
         "fallback",
         "refuse"
       ],
-      "default": "fallback"
+      "default": "prefer"
     },
     "max_width": {
       "type": "number",

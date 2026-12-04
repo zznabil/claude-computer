@@ -273,11 +273,16 @@ test("config: host, data dir and settings precedence", () => {
 		assert.equal(agy.settings.takeover, "fallback");
 		assert.equal(agy.sources.takeover, "env PAOTUI_TAKEOVER");
 		assert.equal(agy.settings.max_width, 800);
-		// Standalone: ~/.cache/paotui and defaults.
-		const alone = loadConfig({});
+		const prefer = loadConfig({ PLUGIN_DATA: dir, PAOTUI_TAKEOVER: "prefer" });
+		assert.equal(prefer.settings.takeover, "prefer");
+		assert.equal(prefer.sources.takeover, "env PAOTUI_TAKEOVER");
+		// Standalone defaults; isolate the home folder from the user's settings.
+		const home = path.join(dir, "standalone");
+		const alone = loadConfig({ HOME: home, USERPROFILE: home });
 		assert.equal(alone.host, "standalone");
-		assert.equal(alone.dataDir, path.join(os.homedir(), ".cache", "paotui"));
-		assert.deepEqual([alone.settings.takeover, alone.settings.max_width], ["fallback", 1366]);
+		assert.equal(alone.dataDir, path.join(home, ".cache", "paotui"));
+		assert.deepEqual([alone.settings.takeover, alone.settings.max_width], ["prefer", 1366]);
+		assert.equal(alone.sources.takeover, "default");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

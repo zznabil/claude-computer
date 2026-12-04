@@ -4,6 +4,14 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+### Changed
+
+- Real pointer and keyboard input is the default (`takeover: prefer`). Choose `fallback` to try background input first or `refuse` to disable takeover. [Issue #66](https://github.com/zznabil/paotui/issues/66)
+
+### Fixed
+
+- On Windows, foreground-only accessibility actions can take over under `prefer` and `fallback`. A coordinate click in Chromium no longer needs a separate takeover request under the default.
+
 ## [0.10.4] - 2026-12-04
 
 ### Fixed

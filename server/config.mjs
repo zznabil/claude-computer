@@ -87,12 +87,12 @@ function pickSetting(key, envName, parse, fallback) {
 	return fallback;
 }
 
-const takeover = v => (v === "refuse" || v === "fallback" ? v : undefined);
+const takeover = v => (v === "prefer" || v === "fallback" || v === "refuse" ? v : undefined);
 const positive = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
 const imageMaxEdge = v => Number.isSafeInteger(Number(v)) && Number(v) >= 0 ? Number(v) : undefined;
 
 export const SETTINGS = {
-	takeover: pickSetting("takeover", "PAOTUI_TAKEOVER", takeover, "fallback"),
+	takeover: pickSetting("takeover", "PAOTUI_TAKEOVER", takeover, "prefer"),
 	max_width: pickSetting("max_width", "PAOTUI_MAX_WIDTH", positive, 1366),
 	max_height: pickSetting("max_height", "PAOTUI_MAX_HEIGHT", positive, 768),
 	image_max_edge: pickSetting("image_max_edge", "PAOTUI_IMAGE_MAX_EDGE", imageMaxEdge, 0),

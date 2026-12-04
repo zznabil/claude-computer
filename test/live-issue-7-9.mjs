@@ -40,7 +40,7 @@ try {
 	const excelId = win.id;
 
 	// #7: background drag with frame: "window"
-	const d7 = await s.call("drag", { target: excelId, frame: "window", path: [{ x: 100, y: 260 }, { x: 100, y: 360 }] });
+	const d7 = await s.call("drag", { target: excelId, frame: "window", takeover: false, path: [{ x: 100, y: 260 }, { x: 100, y: 360 }] });
 	console.log(`[#7 - background drag] isError=${!!d7.isError}: ${textOf(d7)}`);
 
 	// #9: Open Find & Replace (a sibling window of Excel's pid), then run an empty ax_find on excelId
