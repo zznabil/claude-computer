@@ -51,8 +51,8 @@ function fixtureConfigs(configs) {
 	const { claude, agy, codex, omp, opencode, hermes } = configs;
 	return new Map([
 		[path.join(claude.dir, "settings.json"), '{"enabledPlugins":{"paotui@paotui":true,"review@local":true}}\n'],
-		[claude.file, '{"mcpServers":{"paotui":{"command":"old"},"review":{"command":"keep"}}}\n'],
-		[agy.file, '{"mcpServers":{"paotui":{"command":"old"},"review":{"command":"keep"}}}\n'],
+		[claude.file, '{"mcpServers":{"review":{"command":"keep"}}}\n'],
+		[agy.file, '{"mcpServers":{"review":{"command":"keep"}}}\n'],
 		[path.join(agy.dir, "plugins", "paotui", "plugin.json"), '{"name":"paotui","version":"0.1.0","disabled":true}\n'],
 		[codex.file, win('# Codex fixture\nmodel = "old-model" # preserve this line\n\n[mcp_servers.paotui]\nurl = "http://127.0.0.1:9" # old endpoint\n\n[plugins."computer-use@openai-bundled"]\nenabled = true # keep toggle comment\n\n[plugins."unified-computer-use@openai-bundled"]\nenabled = false\n')],
 		[omp.file, '{"mcpServers":{"paotui":{"type":"http","url":"http://127.0.0.1:9","headers":{"X-Fixture":"old-remote"},"timeout":44000}},"disabledServers":["paotui","keep"]}\n'],
@@ -106,7 +106,7 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 	assert.deepEqual(JSON.parse(read(claude.file)).mcpServers, { review: { command: "keep" } });
 	assert.deepEqual(JSON.parse(read(agy.file)).mcpServers, { review: { command: "keep" } });
 	assert.equal(parse(path.join(claude.dir, "settings.json")).enabledPlugins["paotui@paotui"], false);
-	assert.equal(parse(path.join(agy.dir, "plugins", "paotui", "plugin.json")).disabled, undefined);
+	assert.equal(parse(path.join(agy.dir, "plugins", "paotui", "plugin.json")).disabled, true);
 	const codexConfig = parse(codex.file, "toml");
 	assert.equal(codexConfig.mcp_servers.paotui.url, undefined);
 	assert.equal(codexConfig.plugins["paotui@paotui-local"].enabled, true);
@@ -139,7 +139,9 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 		assert.match(path.basename(path.dirname(dir)), /^\d{4}-\d\d-\d\dT/);
 		return readdirSync(dir).map(file => read(path.join(dir, file)));
 	});
-	for (const text of originals.values()) assert.ok(backups.includes(text));
+	for (const [file, text] of originals) {
+		if (file !== claude.file && file !== agy.file) assert.ok(backups.includes(text));
+	}
 	const reinstall = invoke(["install", "--all", "--exclusive"]);
 	assert.equal(reinstall.filter(line => line.endsWith(": already configured")).length, 6, reinstall.join("\n"));
 	assert.ok(!reinstall.some(line => line.startsWith("Backup:")));
@@ -176,6 +178,119 @@ test("installer detects Windows command aliases and leaves unselected hosts alon
 	assert.match(invoke(["install"])[0], /^opencode: installed/);
 	assert.ok(existsSync(configs.opencode.file));
 	for (const [host, config] of Object.entries(configs)) if (host !== "opencode") assert.ok(!existsSync(config.dir));
+});
+
+for (const type of ["stdio", "http"]) test(`Claude keeps direct ${type} registration and its existing permission namespace`, t => {
+	const { configs, launcher, invoke, temp } = scratch(t);
+	const { dir, file } = configs.claude;
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	const rules = path.join(dir, "rules", "paotui.md");
+	const settings = path.join(dir, "settings.json");
+	const policy = { permissions: { deny: ["mcp__paotui__click"], allow: ["mcp__paotui__capabilities"] } };
+	const policyText = win(JSON.stringify(policy, null, 2) + "\n");
+	const options = { env: { PAOTUI_TAKEOVER: "refuse", CUSTOM_SETTING: "fixture" }, cwd: temp, timeout: 37000, alwaysLoad: true };
+	const transport = type === "stdio" ? { command: "node", args: ["old.mjs"] } : {
+		url: "http://127.0.0.1:9/mcp", headers: { "X-Fixture": "test only" },
+		headersHelper: "fixture-not-executed", oauth: { clientId: "fixture-client" },
+	};
+	const unrelated = { command: "other" };
+	const projects = { [temp]: { disabledMcpServers: ["paotui"] } };
+	const original = win(JSON.stringify({ projects, mcpServers: { paotui: { type, ...transport, ...options }, unrelated } }, null, 2) + "\n");
+	write(file, original);
+	write(settings, policyText);
+	invoke(["install", "claude"]);
+	assert.deepEqual(parse(file), { projects, mcpServers: { paotui: { type: "stdio", ...options, command: process.execPath, args: [launcher] }, unrelated } });
+	assert.equal(read(settings), policyText);
+	assert.ok(!existsSync(manifest), "a plugin would put tools under a second namespace");
+	assert.match(read(rules), /paotui/);
+	const installed = read(file);
+	assert.equal(invoke(["install", "claude"])[0], "claude: already configured");
+	assert.equal(read(file), installed);
+	invoke(["uninstall", "claude"]);
+	assert.equal(read(file), original);
+	assert.equal(read(settings), policyText);
+	assert.ok(!existsSync(rules));
+});
+
+for (const endpoint of ["stdio", "serverUrl", "url", "httpUrl"]) test(`Antigravity keeps direct ${endpoint} settings and its existing permission namespace`, t => {
+	const { configs, launcher, invoke, temp, env } = scratch(t);
+	const { dir, file } = configs.agy;
+	const plugin = path.join(dir, "plugins", "paotui");
+	const settings = path.join(env.HOME, ".gemini", "antigravity-cli", "settings.json");
+	const policyText = win(JSON.stringify({ permissions: { deny: ["mcp(paotui/click)"] } }, null, 2) + "\n");
+	const options = {
+		disabled: true, enabledTools: ["list_windows"], disabledTools: ["click", "type_text"],
+		cwd: temp, timeoutSeconds: 37, tools: { list_windows: { eager: true } },
+		env: { PAOTUI_TAKEOVER: "refuse", CUSTOM_SETTING: "fixture" },
+	};
+	const transport = endpoint === "stdio" ? { command: "node", args: ["old.mjs"] } : {
+		type: "http", [endpoint]: "http://127.0.0.1:9/mcp", headers: { "X-Fixture": "test only" },
+		...(endpoint === "url" ? { oauth: { clientId: "fixture-client" } } : { authProviderType: "google_credentials" }),
+	};
+	const unrelated = { command: "other" };
+	const original = win(JSON.stringify({ mcpServers: { paotui: { ...transport, ...options }, unrelated } }, null, 2) + "\n");
+	write(file, original);
+	write(settings, policyText);
+	invoke(["install", "agy"]);
+	assert.deepEqual(parse(file), { mcpServers: { paotui: { ...options, command: process.execPath, args: [launcher] }, unrelated } });
+	assert.equal(read(settings), policyText);
+	assert.ok(!existsSync(path.join(plugin, "mcp_config.json")), "guidance must not expose a second MCP server");
+	assert.match(read(path.join(plugin, "rules", "AGENTS.md")), /paotui/);
+	const installed = read(file);
+	assert.equal(invoke(["install", "agy"])[0], "agy: already configured");
+	assert.equal(read(file), installed);
+	invoke(["uninstall", "agy"]);
+	assert.equal(read(file), original);
+	assert.equal(read(settings), policyText);
+	assert.ok(!existsSync(path.join(plugin, "plugin.json")));
+});
+
+for (const collision of ["Claude manifest", "Claude MCP file", "Claude marketplace", "Antigravity plugin"]) test(`install refuses a direct server alongside a ${collision} registration without writing`, t => {
+	const { configs, root, invoke } = scratch(t);
+	const isClaude = collision.startsWith("Claude");
+	const host = isClaude ? "claude" : "agy";
+	const { dir, file } = configs[host];
+	const claudePlugin = path.join(dir, "skills", "paotui");
+	const other = {
+		"Claude manifest": path.join(claudePlugin, ".claude-plugin", "plugin.json"),
+		"Claude MCP file": path.join(claudePlugin, ".mcp.json"),
+		"Claude marketplace": path.join(dir, "settings.json"),
+		"Antigravity plugin": path.join(dir, "plugins", "paotui", "mcp_config.json"),
+	}[collision];
+	const directText = '{"mcpServers":{"paotui":{"command":"restricted","env":{"PAOTUI_TAKEOVER":"refuse"}}}}\n';
+	const otherText = collision === "Claude marketplace" ? '{"enabledPlugins":{"paotui@paotui":true}}\n'
+		: '{"mcpServers":{"paotui":{"command":"conflicting"}}}\n';
+	write(file, directText);
+	write(other, otherText);
+	assert.throws(() => invoke(["install", "omp", host]), error =>
+		error.message.includes(file) && error.message.includes(other) &&
+		error.message.includes("different MCP permission namespaces") && error.message.includes("rerun install"));
+	assert.equal(read(file), directText);
+	assert.equal(read(other), otherText);
+	assert.ok(!existsSync(configs.omp.dir));
+	assert.deepEqual(readdirSync(root), []);
+});
+
+test("Claude keeps compatible options on an existing bundled server", t => {
+	const { configs, launcher, invoke } = scratch(t);
+	const { dir, file } = configs.claude;
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	const settings = path.join(dir, "settings.json");
+	const policyText = '{"enabledPlugins":{"paotui@skills-dir":true},"pluginConfigs":{"paotui@skills-dir":{"options":{"takeover":"prefer"}}}}\n';
+	const options = { env: { PAOTUI_TAKEOVER: "refuse", CUSTOM_SETTING: "fixture" }, alwaysLoad: true };
+	const unrelated = { command: "other" };
+	const original = win(JSON.stringify({ name: "paotui", mcpServers: {
+		paotui: { type: "http", url: "http://127.0.0.1:9/mcp", headersHelper: "fixture-not-executed", ...options },
+		unrelated,
+	} }, null, 2) + "\n");
+	write(manifest, original);
+	write(settings, policyText);
+	invoke(["install", "claude"]);
+	assert.deepEqual(parse(manifest).mcpServers, { paotui: { ...options, type: "stdio", command: process.execPath, args: [launcher] }, unrelated });
+	assert.equal(read(settings), policyText);
+	assert.ok(!existsSync(file));
+	invoke(["uninstall", "claude"]);
+	assert.equal(read(manifest), original);
 });
 
 for (const endpoint of ["serverUrl", "url", "httpUrl"]) test(`Antigravity migrates a bundled ${endpoint} entry to stdio and restores it`, t => {

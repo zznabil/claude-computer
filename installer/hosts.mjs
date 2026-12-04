@@ -1,7 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { settingSpecs } from "../server/settings.mjs";
 import { json, physicalPath } from "./files.mjs";
 
 const description = "Inspect and act on desktop windows with paotui. Read before using desktop tools.";
@@ -54,6 +53,15 @@ export function isInstalled(name, config, env) {
 const stdio = ctx => ({ command: ctx.node, args: [ctx.launcher] });
 const stdioFields = (server, ctx) => Object.entries(stdio(ctx)).map(([key, value]) => put([...server, key], value));
 const dropFields = (server, existing, ...keys) => keys.filter(key => Object.hasOwn(existing, key)).map(key => del([...server, key]));
+const paotuiServer = ["mcpServers", "paotui"];
+const claudeStdio = (existing, ctx) => [
+	...stdioFields(paotuiServer, ctx),
+	...(Object.hasOwn(existing, "type") ? [put([...paotuiServer, "type"], "stdio")] : []),
+	...dropFields(paotuiServer, existing, "url", "headers", "headersHelper", "oauth"),
+];
+const conflictingRegistration = (file, plugin) => new Error(
+	`${file}: direct paotui and ${plugin} use different MCP permission namespaces; remove the unwanted registration and rerun install`,
+);
 const manifest = ctx => ({ name: "paotui", version: ctx.version, description });
 const marketRoot = ctx => path.join(ctx.root, "packages", "codex");
 const ompPackage = ctx => path.join(ctx.root, "packages", "omp", "paotui");
@@ -107,17 +115,6 @@ export function writeOmpStore(plan, plugins, ctx) {
 	for (const [name, text] of ctx.ompFiles) plan.text(path.join(plugins, "node_modules", "paotui", name), text);
 }
 
-function paotuiEnv(...sources) {
-	const env = {};
-	for (const source of sources) for (const key of Object.keys(settingSpecs)) {
-		const suffix = key.toUpperCase();
-		for (const name of [`PAOTUI_${suffix}`, `COMPUTER_${suffix}`]) {
-			if (typeof source?.[name] === "string") env[name] = source[name];
-		}
-	}
-	return env;
-}
-
 const legacyOpenCodeServer = server => server?.type === "local" || server?.type === "remote" || typeof server?.enabled === "boolean";
 
 function openCodeServerPath(config) {
@@ -138,21 +135,44 @@ export const hostWriters = {
 	claude(plan, { dir, file }, ctx, exclusive) {
 		const plugin = path.join(dir, "skills", "paotui");
 		const manifestPath = path.join(plugin, ".claude-plugin", "plugin.json");
-		const { icon, userConfig, ...claude } = JSON.parse(readFileSync(path.join(ctx.source, ".claude-plugin", "plugin.json"), "utf8"));
 		const settings = path.join(dir, "settings.json");
 		const user = plan.value(settings, "json");
 		const direct = plan.value(file, "json").mcpServers?.paotui;
-		const existing = plan.value(manifestPath, "json").mcpServers?.paotui;
-		const env = paotuiEnv(direct?.env, existing?.env);
+		const bundled = plan.value(manifestPath, "json").mcpServers;
+		const existing = bundled?.paotui;
+		const rules = path.join(dir, "rules", "paotui.md");
+		if (direct !== undefined) {
+			const mcp = path.join(plugin, ".mcp.json");
+			const separate = plan.value(mcp, "json");
+			if (existing !== undefined || typeof bundled === "string" || Array.isArray(bundled)) {
+				throw conflictingRegistration(file, manifestPath);
+			}
+			if ((separate.mcpServers ?? separate).paotui !== undefined) throw conflictingRegistration(file, mcp);
+			const enabled = Object.entries(user.enabledPlugins ?? {}).find(([key, value]) =>
+				value === true && key.startsWith("paotui@") && key !== "paotui@skills-dir");
+			if (enabled) throw conflictingRegistration(file, `${enabled[0]} in ${settings}`);
+			ctx.collectSettings?.(direct?.env, file);
+			plan.config(file, "json", claudeStdio(direct ?? {}, ctx));
+			plan.text(rules, ctx.guidance);
+			return unsupported(exclusive);
+		}
+
+		const { icon, userConfig, mcpServers, ...claude } = JSON.parse(readFileSync(path.join(ctx.source, ".claude-plugin", "plugin.json"), "utf8"));
 		const legacyEnabled = user.enabledPlugins?.["paotui@paotui"] === true;
+		const manifestChanges = [
+			...Object.entries(claude).map(([key, value]) => put([key], value)),
+			...claudeStdio(existing ?? {}, ctx),
+		];
 		for (const key of Object.keys(userConfig)) {
 			const name = `PAOTUI_${key.toUpperCase()}`;
-			if (env[name] === claude.mcpServers.paotui.env[name]) delete env[name];
+			const value = existing?.env?.[name];
+			if (value !== undefined && value !== mcpServers.paotui.env[name]) continue;
 			const saved = user.pluginConfigs?.["paotui@skills-dir"]?.options?.[key] ??
 				(legacyEnabled ? user.pluginConfigs?.["paotui@paotui"]?.options?.[key] : undefined);
-			if (typeof saved === "string" || typeof saved === "number") env[name] = String(saved);
+			if (typeof saved === "string" || typeof saved === "number") manifestChanges.push(put([...paotuiServer, "env", name], String(saved)));
+			else if (value !== undefined) manifestChanges.push(del([...paotuiServer, "env", name]));
 		}
-		if (direct !== undefined || !legacyEnabled && !existing) ctx.collectSettings?.(direct?.env, file);
+		if (!legacyEnabled && !existing) ctx.collectSettings?.(undefined, file);
 		const data = path.join(dir, "plugins", "data");
 		if (legacyEnabled || !existing && user.enabledPlugins?.["paotui@paotui"] !== false) {
 			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-paotui") }, settings);
@@ -160,38 +180,32 @@ export const hostWriters = {
 		if (existing && user.enabledPlugins?.["paotui@skills-dir"] !== false) {
 			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-skills-dir"), ...existing.env }, settings);
 		}
-		claude.mcpServers.paotui = { ...stdio(ctx), ...(Object.keys(env).length ? { env } : {}) };
-		plan.text(manifestPath, json(claude));
+		plan.config(manifestPath, "json", manifestChanges);
 		plan.text(path.join(plugin, "skills", "paotui", "SKILL.md"), skill(ctx.guidance));
-		plan.text(path.join(dir, "rules", "paotui.md"), ctx.guidance);
+		plan.text(rules, ctx.guidance);
 		const changes = [put(["enabledPlugins", "paotui@skills-dir"], true)];
 		if (legacyEnabled) changes.push(put(["enabledPlugins", "paotui@paotui"], false));
 		plan.config(settings, "json", changes);
-		if (direct !== undefined) plan.config(file, "json", [del(["mcpServers", "paotui"])]);
 		return unsupported(exclusive);
 	},
 
 	agy(plan, { dir, file, data }, ctx, exclusive) {
 		const plugin = path.join(dir, "plugins", "paotui");
-		const original = JSON.parse(readFileSync(path.join(ctx.source, "plugin.json"), "utf8"));
-		const { logo, disabled, ...agy } = original;
-		plan.text(path.join(plugin, "plugin.json"), json(agy));
 		const mcp = path.join(plugin, "mcp_config.json");
-		const server = ["mcpServers", "paotui"];
 		const direct = plan.value(file, "json").mcpServers?.paotui;
-		const existing = plan.value(mcp, "json").mcpServers?.paotui ?? {};
+		const bundled = plan.value(mcp, "json").mcpServers?.paotui;
+		if (direct !== undefined && bundled !== undefined) throw conflictingRegistration(file, mcp);
+		const existing = direct ?? bundled ?? {};
 		const changes = [
-			...stdioFields(server, ctx),
-			...dropFields(server, existing, "type", "serverUrl", "url", "httpUrl", "headers", "authProviderType", "oauth"),
+			...stdioFields(paotuiServer, ctx),
+			...dropFields(paotuiServer, existing, "type", "serverUrl", "url", "httpUrl", "headers", "authProviderType", "oauth"),
 		];
-		for (const [key, value] of Object.entries(paotuiEnv(direct?.env))) {
-			if (!Object.hasOwn(existing.env ?? {}, key)) changes.push(put([...server, "env", key], value));
-		}
 		ctx.collectSettings?.(direct?.env, file);
-		ctx.collectSettings?.({ PLUGIN_DATA: data, ...existing.env }, mcp);
-		plan.config(mcp, "json", changes);
+		if (direct === undefined) ctx.collectSettings?.({ PLUGIN_DATA: data, ...bundled?.env }, mcp);
+		plan.config(direct === undefined ? mcp : file, "json", changes);
+		const { logo, disabled, ...agy } = JSON.parse(readFileSync(path.join(ctx.source, "plugin.json"), "utf8"));
+		plan.config(path.join(plugin, "plugin.json"), "json", Object.entries(agy).map(([key, value]) => put([key], value)));
 		plan.text(path.join(plugin, "rules", "AGENTS.md"), ctx.guidance);
-		if (direct !== undefined) plan.config(file, "json", [del(server)]);
 		return unsupported(exclusive);
 	},
 

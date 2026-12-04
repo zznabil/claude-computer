@@ -31,6 +31,10 @@ Run `npm install` first if you use a checkout. Name hosts to install only for th
 | OpenCode 1 and 2 (`opencode`) | Local plugin with guidance and JSONC MCP registration | Not applicable |
 | Hermes (`hermes`) | User plugin with skill and YAML MCP registration | `computer_use` on all platforms |
 
+Install updates an existing direct Claude Code or Antigravity `paotui` server in place. It adds native rules without adding a plugin server, so existing permission rules still apply.
+
+If install reports a duplicate, remove the unwanted registration and retry.
+
 ```powershell
 npx --offline paotui install codex omp hermes --exclusive
 npx --offline paotui uninstall omp
@@ -117,6 +121,8 @@ Every tool carries MCP annotations: **12** inspection tools set `readOnlyHint: t
 
 **Claude Code** — In **plan mode**, read-only tools run without prompting (tested with Claude Code 2.1.332). To auto-allow the 12 inspection tools in default mode while keeping prompts for input, add to `~/.claude/settings.json` or `.claude/settings.json`:
 
+These examples use plugin tool names. For an existing direct server, use `mcp__paotui__` instead of `mcp__plugin_paotui_paotui__`.
+
 ```json
 {
   "permissions": {
@@ -138,7 +144,7 @@ Every tool carries MCP annotations: **12** inspection tools set `readOnlyHint: t
 }
 ```
 
-**Antigravity (`agy`)** — `agy` ignores `readOnlyHint` and names the server `paotui_paotui`. Add to `~/.gemini/antigravity-cli/settings.json` (or pass via `agy --settings '<json>'`):
+**Antigravity (`agy`)** — `agy` ignores `readOnlyHint` and names the bundled server `paotui_paotui`. An existing direct server stays `paotui`. Add to `~/.gemini/antigravity-cli/settings.json` (or pass via `agy --settings '<json>'`):
 
 ```json
 {
