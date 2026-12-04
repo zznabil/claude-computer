@@ -455,16 +455,18 @@ async function axForegroundRefusal(ctx, message, backgroundOnly = false) {
 }
 
 /** send() in takeover (or raise_window), retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
-async function sendActivating(s, send, opts, notes, pattern = ACTIVATE_REFUSED) {
-	for (let i = 0; ; i++) {
+async function sendActivating(s, send, opts, notes, pattern = ACTIVATE_REFUSED, attempt = 0) {
+	for (let i = attempt; ; i++) {
+		if (i) {
+			await sleep(ACTIVATE_RETRY_MS[i - 1]);
+			checkEscape(s);
+		}
 		try {
 			const result = await send(opts);
 			if (i) notes?.push(`Windows refused to bring the window forward ${i === 1 ? "once" : `${i} times`}; the retry worked`);
 			return result;
 		} catch (error) {
 			if (i >= ACTIVATE_RETRY_MS.length || !pattern.test(error?.message ?? String(error))) throw error;
-			await sleep(ACTIVATE_RETRY_MS[i]);
-			checkEscape(s);
 		}
 	}
 }
@@ -486,6 +488,7 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 	try {
 		if (prefer) {
 			const original = opts;
+			const stepsBefore = ctx.inputStepsSent ?? 0;
 			opts = { ...opts, takeover: true, returnFocus: true };
 			try {
 				result = await send(opts);
@@ -496,9 +499,28 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 					: NO_FOREGROUND.test(message) ? "there was no previous foreground window to restore" : undefined;
 				if (!backgroundReason) throw error;
 				checkInputReady(ctx, s);
+				const takeoverOpts = opts;
+				const backgroundStart = ctx.inputStepsSent ?? 0;
 				opts = { ...original, takeover: false };
-				result = await send(opts);
-				notes.push(`${method} ran in the background because ${backgroundReason}`);
+				try {
+					result = await send(opts);
+					const route = backgroundStart > stepsBefore
+						? "used takeover for earlier steps, then finished in the background" : "ran in the background";
+					notes.push(`${method} ${route} because ${backgroundReason}`);
+				} catch (backgroundError) {
+					if (!refusedWindow || !backgroundError?.message?.startsWith(BG)) throw backgroundError;
+					const usedBackground = (ctx.inputStepsSent ?? 0) > backgroundStart;
+					opts = takeoverOpts;
+					// The initial takeover already failed; only its two delayed retries remain.
+					result = await sendActivating(s, retryOpts => {
+						checkInputReady(ctx, s);
+						return send(retryOpts);
+					}, opts, notes, ACTIVATE_REFUSED, 1);
+					const route = usedBackground
+						? "used takeover and background input, then finished in takeover"
+						: "ran in takeover after the background route was unavailable";
+					notes.push(`${method} ${route}; ${describeFocusReturn(result?.focusReturn ?? result)}`);
+				}
 			}
 		} else {
 			result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
@@ -538,7 +560,8 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
 			const refused = ACTIVATE_REFUSED.exec(msg);
 			if (opts.takeover === true && refused) {
-				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx, refused[1], { background: TAKEOVER === "prefer" })}`);
+				const prior = backgroundReason ? " The background route was also unavailable." : "";
+				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${prior}${await foregroundUnblock(ctx, refused[1], { background: TAKEOVER === "prefer" && !backgroundReason })}`);
 			}
 			if (opts.takeover === true && NO_FOREGROUND.test(msg)) {
 				const next = method === "element_set_value" ? "Ask the user to bring the target window forward."

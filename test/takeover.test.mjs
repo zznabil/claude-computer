@@ -27,7 +27,8 @@ async function withBrowser(test) {
 		}
 		async click(_target, _x, _y, opts) {
 			state.clickModes.push(opts.takeover);
-			if (opts.takeover && state.activationFailure) throw new Error(state.activationFailure);
+			const failure = opts.takeover && state.activationFailure?.();
+			if (failure) throw new Error(failure);
 			if (!opts.takeover && !state.backgroundClick)
 				throw new Error(state.backgroundFailure ?? "BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) drops background mouse_click events: Chromium requires input originating from the system input queue; no input was sent");
 			state.clicks++;
@@ -78,7 +79,7 @@ test("the default sends real coordinate input first and honours background-only 
 
 test("prefer tries background immediately after a pre-delivery activation refusal", async () => {
 	await withBrowser(async state => {
-		state.activationFailure = activationRefused;
+		state.activationFailure = () => activationRefused;
 		state.backgroundClick = true;
 		const args = { target: "1", x: 10, y: 10 };
 		const clicked = await invoke("click", args);
@@ -86,19 +87,45 @@ test("prefer tries background immediately after a pre-delivery activation refusa
 		assert.deepEqual([state.clicks, state.front, state.clickModes], [1, "2", [true, false]]);
 
 		state.backgroundClick = false;
-		await assert.rejects(invoke("click", args), /Windows refused takeover; this action has no background route.*Ask the user to bring the target window to the foreground/);
+		state.backgroundFailure = "InputFailed: background input may have been sent";
+		await assert.rejects(invoke("click", args), /background input may have been sent/);
 		assert.deepEqual([state.clicks, state.front, state.clickModes], [1, "2", [true, false, true, false]]);
 
-		state.activationFailure = "InputFailed: Windows refused to activate the exact target window 1; input may have been sent";
+		state.activationFailure = () => "InputFailed: Windows refused to activate the exact target window 1; input may have been sent";
 		await assert.rejects(invoke("click", args), /input may have been sent/);
 		assert.deepEqual(state.clickModes, [true, false, true, false, true]);
+	});
+});
+
+test("prefer retries foreground activation only after the background route proves unavailable", async t => {
+	const waits = [];
+	const setTimeout = globalThis.setTimeout;
+	t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+		if (ms === 250 || ms === 750) {
+			waits.push(ms);
+			return setTimeout(callback, 0, ...args);
+		}
+		return setTimeout(callback, ms, ...args);
+	});
+	await withBrowser(async state => {
+		let failed = 0;
+		state.activationFailure = () => failed++ < 2 ? activationRefused : undefined;
+		const args = { target: "1", x: 10, y: 10 };
+		const r = await invoke("click", args);
+		assert.match(r.content[0].text, /refused to bring the window forward 2 times; the retry worked/);
+		assert.deepEqual([state.clicks, state.clickModes, waits], [1, [true, false, true, true], [250, 750]]);
+
+		state.activationFailure = () => activationRefused;
+		state.clickModes.length = waits.length = 0;
+		await assert.rejects(invoke("click", args), /refused it 3 times in a row.*background route was also unavailable.*Ask the user to bring the target window to the foreground/);
+		assert.deepEqual([state.clicks, state.clickModes, waits], [1, [true, false, true, true], [250, 750]]);
 	});
 });
 
 test("prefer uses supported background input when no foreground window can be restored", async () => {
 	await withBrowser(async state => {
 		state.front = undefined;
-		state.activationFailure = "InputFailed: cannot save the current foreground window; no input was sent";
+		state.activationFailure = () => "InputFailed: cannot save the current foreground window; no input was sent";
 		state.backgroundClick = true;
 		const args = { target: "1", x: 10, y: 10 };
 		const clicked = await invoke("click", args);
@@ -129,9 +156,24 @@ test("a preferred text send changes route without repeating earlier chunks or Ta
 			modes.push([value, opts.takeover]);
 			return value === "price" && opts.takeover ? activationRefused : undefined;
 		};
-		await invoke("type_text", { target: "1", text: "item\tprice" });
+		const r = await invoke("type_text", { target: "1", text: "item\tprice" });
+		assert.match(r.content[0].text, /used takeover for earlier steps, then finished in the background because Windows refused takeover/);
 		assert.deepEqual([state.typed, state.keys], [["item", "price"], [["tab"]]]);
 		assert.deepEqual(modes, [["item", true], ["price", true], ["price", false]]);
+	});
+});
+
+test("mixed delivery reports a return to takeover without replaying background steps", async t => {
+	const setTimeout = globalThis.setTimeout;
+	t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => setTimeout(callback, ms === 250 ? 0 : ms, ...args));
+	await withBrowser(async state => {
+		state.typeFailure = (value, opts) => {
+			if (value === "item" && opts.takeover) return activationRefused;
+			if (value === "price" && !opts.takeover) return "BackgroundUnavailable: no background route; nothing was sent";
+		};
+		const r = await invoke("type_text", { target: "1", text: "item\tprice" });
+		assert.match(r.content[0].text, /used takeover and background input, then finished in takeover/);
+		assert.deepEqual([state.typed, state.keys], [["item", "price"], [["tab"]]]);
 	});
 });
 
