@@ -15,22 +15,15 @@ using System.Windows.Automation;
 
 public sealed class ValueWatch
 {
-    // Cover validators that briefly publish the requested value while Chromium's
-    // renderer and Windows accessibility provider catch up.
-    const int SettleMs = 1500;
-    const int NotificationQuietMs = 150;
-    const int MaxSettleMs = SettleMs + 3 * NotificationQuietMs;
+    const int ObservationMs = 1500;
     const int PollMs = 50;
 
     readonly string expected;
-    readonly Stopwatch clock = Stopwatch.StartNew();
     readonly object gate = new object();
     bool sawDifferent;
     bool sawMatch;
     bool reverted;
     bool armed;
-    long matchNotificationAt = -1;
-    long textNotificationAt = -1;
 
     ValueWatch(string expected) { this.expected = expected; }
 
@@ -50,16 +43,12 @@ public sealed class ValueWatch
         return field.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string;
     }
 
-    void Observe(string value, bool notification)
+    void Observe(string value)
     {
+        if (value == null) return;
         lock (gate)
         {
             if (!armed) return;
-            if (value == null)
-            {
-                if (notification && expected.Length == 0) textNotificationAt = clock.ElapsedMilliseconds;
-                return;
-            }
             if (value != expected)
             {
                 if (sawMatch) reverted = true;
@@ -68,39 +57,23 @@ public sealed class ValueWatch
             else if (sawDifferent)
             {
                 sawMatch = true;
-                if (notification) matchNotificationAt = clock.ElapsedMilliseconds;
             }
         }
     }
 
     void OnChanged(object sender, AutomationPropertyChangedEventArgs args)
     {
-        Observe(args.NewValue as string, true);
+        Observe(args.NewValue as string);
     }
 
-    void OnTextChanged(object sender, AutomationEventArgs args)
+    string ReadOutcome(AutomationElement field, Task<string> finish)
     {
-        lock (gate)
-        {
-            if (armed) textNotificationAt = clock.ElapsedMilliseconds;
-        }
-    }
-
-    // Chromium can omit the empty Value on a clear. A text notification and an
-    // actual empty ValuePattern read together provide evidence that it cleared.
-    long ConfirmationTime(string current)
-    {
-        return expected.Length == 0 && sawDifferent && current == expected
-            ? Math.Max(matchNotificationAt, textNotificationAt) : matchNotificationAt;
-    }
-
-    string Verify(AutomationElement field, long hwnd, int pid, int[] id, Task<string> finish)
-    {
+        var clock = Stopwatch.StartNew();
         long finishAt = -1;
         while (true)
         {
             var current = ReadValue(field);
-            Observe(current, false);
+            Observe(current);
             var now = clock.ElapsedMilliseconds;
             if (finishAt < 0 && finish.IsCompleted)
             {
@@ -108,31 +81,13 @@ public sealed class ValueWatch
                 finishAt = now;
             }
 
-            long notificationAt;
             lock (gate)
             {
                 if (reverted) return "reverted";
-                notificationAt = ConfirmationTime(current);
-            }
-            if (finishAt >= 0 && now - finishAt >= SettleMs)
-            {
-                // Chromium publishes renderer text-field changes as Value notifications.
-                // Read the exact field again only after a post-write notification and
-                // the observation window. A stream of matching reads can all be stale.
-                if (notificationAt < 0) return current != null && current != expected ? "different" : "unconfirmed";
-                if (now - finishAt >= MaxSettleMs) return "unconfirmed";
-                if (now - notificationAt >= NotificationQuietMs)
-                {
-                    var finalField = FindField(hwnd, pid, id);
-                    var finalValue = finalField == null ? null : ReadValue(finalField);
-                    Observe(finalValue, false);
-                    lock (gate)
-                    {
-                        if (reverted) return "reverted";
-                        if (ConfirmationTime(finalValue) == notificationAt)
-                            return finalValue == expected ? "confirmed" : "unconfirmed";
-                    }
-                }
+                // Native UIA reads Chromium's browser-process cache even when the
+                // renderer is stalled. Matching observations can predate a reversion.
+                if (finishAt >= 0 && now - finishAt >= ObservationMs)
+                    return current != null && current != expected ? "different" : "unconfirmed";
             }
             Thread.Sleep(PollMs);
         }
@@ -145,14 +100,8 @@ public sealed class ValueWatch
         var watch = new ValueWatch(expected);
         AutomationPropertyChangedEventHandler handler = watch.OnChanged;
         Automation.AddAutomationPropertyChangedEventHandler(field, TreeScope.Element, handler, ValuePattern.ValueProperty);
-        AutomationEventHandler textHandler = null;
         try
         {
-            if (expected.Length == 0)
-            {
-                textHandler = watch.OnTextChanged;
-                Automation.AddAutomationEventHandler(TextPattern.TextChangedEvent, field, TreeScope.Element, textHandler);
-            }
             var finish = Task.Run(() => Console.ReadLine());
             var initial = ReadValue(field);
             lock (watch.gate)
@@ -161,13 +110,11 @@ public sealed class ValueWatch
                 watch.armed = true;
             }
             Console.WriteLine("ready");
-            return watch.Verify(field, hwnd, pid, id, finish);
+            return watch.ReadOutcome(field, finish);
         }
         finally
         {
             Automation.RemoveAutomationPropertyChangedEventHandler(field, handler);
-            if (textHandler != null)
-                Automation.RemoveAutomationEventHandler(TextPattern.TextChangedEvent, field, textHandler);
         }
     }
 }

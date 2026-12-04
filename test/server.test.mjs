@@ -1989,7 +1989,9 @@ async function chromiumValueFixture(t, finish, stop = () => {}) {
 	});
 }
 
-test("#60 a late Chromium readback confirms a committed write without replaying input", async t => {
+const rendererUnconfirmed = /ValueUnconfirmed: UI Automation could not establish that the Chromium renderer responded after the write attempt\. The write may have landed\. Re-read the intended field before retrying\./;
+
+test("#63 a matching Chromium readback cannot establish renderer liveness or replay a committed write", async t => {
 	let value = "old";
 	const watch = await chromiumValueFixture(t, wanted => wanted === value ? "confirmed" : "different");
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "old" });
@@ -2002,7 +2004,8 @@ test("#60 a late Chromium readback confirms a committed write without replaying 
 		throw new Error("BackgroundUnavailable: embedded Chromium requires system keystrokes; no input was sent");
 	};
 
-	assert.equal(await run("element_set_value", { ref: "e1", value: "New" }), "value set on e1; verified with a settled UI Automation read");
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "New" }), rendererUnconfirmed);
+	assert.equal(value, "New");
 	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "New"]]);
 	for (const method of ["axClick", "axKeyChord", "keyChord", "typeText", "raiseWindow"])
 		assert.equal(called(method).length, 0, method);
@@ -2029,12 +2032,22 @@ test("#60 Chromium distinguishes definite refusals from an unconfirmed write", a
 		assert.equal(called(method).length, 0, method);
 });
 
+test("#63 stale Chromium read-only values cannot verify an already-satisfied write", async t => {
+	await chromiumValueFixture(t, () => "unconfirmed");
+	const compare = t.mock.method(win32Values, "compare", async () => true);
+	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "before" });
+	impl.axSetValue = async () => { throw new Error("AxFailed: UI Automation failed: Cannot call SetValue on read only value"); };
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "before" }), /AxUnsupported: the Chromium field is read-only/);
+	assert.equal(compare.mock.callCount(), 0);
+	assert.equal(called("axSetValue").length, 1);
+});
+
 test("#60 browser writes do not skip a matching but stale initial value", async t => {
 	let actual = "different";
-	await chromiumValueFixture(t, wanted => wanted === actual ? "confirmed" : "different");
+	await chromiumValueFixture(t, wanted => wanted === actual ? "unconfirmed" : "different");
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value: "before" });
 	impl.axSetValue = async (_ref, value) => { actual = value; };
-	assert.match(await run("element_set_value", { ref: "e1", value: "before" }), /^value set on e1; verified/);
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "before" }), rendererUnconfirmed);
 	assert.equal(actual, "before");
 	assert.deepEqual(called("axSetValue"), [["axSetValue", "e1", "before"]]);
 });
@@ -2077,16 +2090,16 @@ test("#60 provider acceptance does not verify a protected value", async () => {
 	assert.equal(called("axNode").length, 1);
 });
 
-test("#60 an absent browser value alone does not confirm a clear", async t => {
+test("#63 Chromium clears need renderer liveness even when accessibility reports empty", async t => {
 	let value = "before";
 	await chromiumValueFixture(t, wanted => wanted === value ? "confirmed" : "unconfirmed");
 	impl.axNode = async () => ({ ...webButton, role: "textfield", value });
 	impl.axSetValue = async () => { value = undefined; };
-	await assert.rejects(start("element_set_value", { ref: "e1", value: "" }),
-		/ValueUnconfirmed: the Chromium field did not supply a settled accessibility value/);
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "" }), rendererUnconfirmed);
 	value = "before";
 	impl.axSetValue = async () => { value = ""; };
-	assert.match(await run("element_set_value", { ref: "e1", value: "" }), /^value set on e1; verified/);
+	await assert.rejects(start("element_set_value", { ref: "e1", value: "" }), rendererUnconfirmed);
+	assert.equal(value, "");
 });
 
 test("#63 matching Chromium snapshots without a value observer cannot confirm a committed write", async () => {

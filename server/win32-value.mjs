@@ -43,7 +43,7 @@ if ($value -is [string]) {
 	} catch {}
 }
 
-/** Arm the observer before dispatch and mark the start of the settle window when the setter returns. */
+/** Collect evidence of Chromium value changes during and after the write. */
 function watchWin32Value(window, id, expected, timeout) {
 	if (process.platform !== "win32" || timeout <= 0) return;
 	const runtime = runtimeIdText(window, id);
@@ -64,7 +64,7 @@ function watchWin32Value(window, id, expected, timeout) {
 		if (line === "ready") {
 			clearTimeout(startup);
 			resolveReady(true);
-		} else if (["confirmed", "reverted", "different"].includes(line)) resolveResult(line);
+		} else if (["unconfirmed", "reverted", "different"].includes(line)) resolveResult(line);
 	});
 	child.stdin.on("error", () => {});
 	child.on("error", () => {});

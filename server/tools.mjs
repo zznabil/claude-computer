@@ -1029,7 +1029,7 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 		checkValueWriteStop(ctx, s);
 		if (!ctx.valueWriteStarted || WORKER_STUCK.test(message)) throw error;
 		if (/^AxFailed: UI Automation failed: Cannot call SetValue on read[- ]only value/i.test(message)) {
-			if (!protectedField && node.value === value) {
+			if (gecko && !protectedField && node.value === value) {
 				const matches = await compareBrowserValue(ctx, s, ref, attributes, value);
 				checkValueWriteStop(ctx, s);
 				if (matches) return [text(`${ref} already has the requested value. No write was needed.`)];
@@ -1046,13 +1046,11 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 	if (watch) {
 		const result = await watch.finish();
 		checkValueWriteStop(ctx, s);
-		if (result === "confirmed")
-			return [text(`value set on ${ref}; verified with a settled UI Automation read`)];
 		if (result === "reverted")
 			throw unconfirmedBrowserValue("the Chromium field reverted from the requested value during readback.");
 		if (result === "different")
-			throw unconfirmedBrowserValue("the Chromium field contains a different value after the write attempt. The page may have reverted the write.");
-		throw unconfirmedBrowserValue("the Chromium field did not supply a settled accessibility value after the write attempt.");
+			throw unconfirmedBrowserValue("UI Automation observed a different value on the Chromium field after the write attempt. The page may have reverted the write.");
+		throw unconfirmedBrowserValue("UI Automation could not establish that the Chromium renderer responded after the write attempt.");
 	}
 
 	// UI Automation can accept a setter even if a page rejects or immediately reverts it.
