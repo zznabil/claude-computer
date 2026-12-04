@@ -2,16 +2,26 @@
 // `paotui` MCP server: desktop computer use for Claude Code and Antigravity, backed by the
 // prebuilt oh-my-pi desktop addon (MIT). See README.md and NOTICE.
 
-import { readFileSync } from "node:fs";
+import { release } from "node:os";
 import { serveStdio } from "./mcp.mjs";
-import { loadNative } from "./native.mjs";
-import { callTool, cancelRequest, setLogger, shutdown, toolDefs } from "./tools.mjs";
 
-const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const log = msg => process.stderr.write(`[paotui] ${msg}\n`);
+if (process.platform !== "win32" || !(Number(release().split(".")[2]) >= 22000)) {
+	log("Unsupported host: paotui requires Windows 11 (build 22000 or later). Run paotui on a supported Windows 11 host.");
+	process.exit(1);
+}
+if (process.arch !== "x64" && process.arch !== "arm64") {
+	log(`Unsupported Node.js architecture: ${process.arch}. Run paotui with Windows x64 or Arm64 Node.js.`);
+	process.exit(1);
+}
+
+// Do not read settings or load the addon until the host passes the startup check.
+const [{ loadNative }, { callTool, cancelRequest, setLogger, shutdown, toolDefs }, { VERSION }] = await Promise.all([
+	import("./native.mjs"), import("./tools.mjs"), import("./config.mjs"),
+]);
 setLogger(log);
 
-const instructions = `Desktop computer use on the host OS (windows, screenshots, accessibility trees, native input, clipboard).
+const instructions = `Desktop computer use on Windows 11 (windows, screenshots, accessibility trees, native input, clipboard).
 
 Workflow:
 - list_windows -> pick a window id -> ax_tree (semantic controls, refs like e12) and/or screenshot (pixels).
@@ -41,7 +51,7 @@ process.on("SIGTERM", () => exit("SIGTERM"));
 
 serveStdio({
 	name: "paotui",
-	version: pkg.version,
+	version: VERSION,
 	instructions,
 	tools: toolDefs,
 	call: callTool,

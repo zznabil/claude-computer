@@ -21,7 +21,7 @@ export function collectPins(files) {
 	pins.push({ where: ".github/workflows/ci.yml cache key", version: key?.[1] });
 	const notice = /version ([0-9][^\s,(]*)/.exec(files.notice);
 	pins.push({ where: "NOTICE", version: notice?.[1] });
-	const readme = /pi-natives-<platform>-<arch>@([0-9][^\s`(,]*)/.exec(files.readme);
+	const readme = /pi-natives-win32-<arch>@([0-9][^\s`(,]*)/.exec(files.readme);
 	pins.push({ where: "README.md", version: readme?.[1] });
 	return pins;
 }
@@ -86,5 +86,5 @@ async function main() {
 	process.exitCode = failed ? 1 : 0;
 }
 
-// Compare real paths: a symlinked directory (macOS /var -> /private/var) must not make the CLI do nothing.
+// A symlinked install directory must not prevent the CLI from running.
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await main();

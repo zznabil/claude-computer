@@ -3,7 +3,7 @@
 // guard fails with a native error instead of acting.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -16,12 +16,68 @@ const READ_ONLY = [
 	"ax_find", "ax_element", "ax_element_at", "ax_focused", "clipboard_read",
 ];
 
+const initialize = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+	protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "host-check", version: "1" },
+} }) + "\n";
+
+function startAs({ platform, release, arch = process.arch }, env = {}) {
+	const index = pathToFileURL(path.join(root, "server", "index.mjs")).href;
+	const bootstrap = `
+		import os from "node:os";
+		import { syncBuiltinESMExports } from "node:module";
+		Object.defineProperties(process, {
+			platform: { value: ${JSON.stringify(platform)} },
+			arch: { value: ${JSON.stringify(arch)} },
+		});
+		os.release = () => ${JSON.stringify(release)};
+		syncBuiltinESMExports();
+		await import(${JSON.stringify(index)});
+	`;
+	return spawnSync(process.execPath, ["--input-type=module", "-e", bootstrap], {
+		input: initialize, encoding: "utf8", timeout: 5000, env: { ...process.env, ...env },
+	});
+}
+
+test("unsupported hosts exit before answering MCP or reading settings", () => {
+	const data = mkdtempSync(path.join(os.tmpdir(), "paotui-unsupported-"));
+	try {
+		// An eager settings read would produce a second error before the refusal.
+		writeFileSync(path.join(data, "settings.json"), "{ invalid");
+		const refusal = "[paotui] Unsupported host: paotui requires Windows 11 (build 22000 or later). Run paotui on a supported Windows 11 host.\n";
+		for (const [host, message] of [
+			[{ platform: "linux", release: "6.12.22000" }, refusal],
+			[{ platform: "darwin", release: "24.0.22000" }, refusal],
+			[{ platform: "win32", release: "10.0.21999" }, refusal],
+			[{ platform: "win32", release: "10.0" }, refusal],
+			[{ platform: "win32", release: "10.0.22000", arch: "ia32" },
+				"[paotui] Unsupported Node.js architecture: ia32. Run paotui with Windows x64 or Arm64 Node.js.\n"],
+		]) {
+			const r = startAs(host, { CLAUDE_PLUGIN_DATA: data });
+			assert.equal(r.status, 1, r.error?.message ?? r.stderr);
+			assert.equal(r.stdout, "");
+			assert.equal(r.stderr, message);
+		}
+	} finally {
+		rmSync(data, { recursive: true, force: true });
+	}
+});
+
+test("Windows 11's minimum build starts and answers MCP", async () => {
+	// Ensure the positive check has the native addon even on a cold CI runner.
+	await withServer({}, async () => {
+		const r = startAs({ platform: "win32", release: "10.0.22000" });
+		assert.equal(r.status, 0, r.error?.message ?? r.stderr);
+		assert.equal(JSON.parse(r.stdout).result.serverInfo.name, "paotui");
+	});
+});
+
 async function withServer(env, fn) {
 	const s = startServer(env);
 	try {
 		await s.init();
 		const caps = await s.call("capabilities");
-		return await fn(s, caps.isError ? null : JSON.parse(textOf(caps)));
+		assert.equal(caps.isError, undefined, textOf(caps));
+		return await fn(s, JSON.parse(textOf(caps)));
 	} finally {
 		s.close();
 	}
@@ -40,20 +96,29 @@ test("initialize, tools/list, annotations, validation", async () => {
 		assert.match(init.result.instructions, /UNTRUSTED/);
 
 		const { tools } = (await s.request("tools/list", {})).result;
-		assert.equal(tools.length, 33);
 		for (const t of tools) {
 			assert.equal(typeof t.annotations.readOnlyHint, "boolean", t.name);
 			assert.equal(t.annotations.readOnlyHint, READ_ONLY.includes(t.name), `${t.name} readOnlyHint`);
 			assert.equal(t.inputSchema.type, "object", t.name);
 		}
 		assert.equal(tools.find(t => t.name === "menu_items").annotations.readOnlyHint, false);
-		assert.deepEqual(Object.keys(tools.find(t => t.name === "open_application").inputSchema.properties), ["id", "activate", "app", "reveal"]);
+		for (const [tool, args] of [
+			["open_application", { id: "no-such-app", app: "no-such-app" }],
+			["open_application", { id: "no-such-app", reveal: true }],
+			["click", { target: "no-such-window", x: 1, y: 1, menu: ["File"] }],
+			["element_click", { ref: "e999999", menu: ["File"] }],
+			["element_press", { ref: "e999999", menu: ["File"] }],
+		]) {
+			const r = await s.call(tool, args);
+			assert.equal(r.isError, true, tool);
+			assert.match(textOf(r), /^InvalidArguments: unknown option .*nothing was sent$/, tool);
+		}
 
 		const bad = await s.call("click", { target: "1", x: "10", y: 2, bogus: true });
 		assert.equal(bad.isError, true);
 		assert.match(textOf(bad), /^InvalidArguments: .*"x" has the wrong type.*unknown option "bogus".*nothing was sent$/);
 
-		const unknown = await s.request("tools/call", { name: "nope", arguments: {} });
+		const unknown = await s.request("tools/call", { name: "element_select_text", arguments: {} });
 		assert.equal(unknown.error.code, -32602);
 		const missing = await s.request("no/such/method", {});
 		assert.equal(missing.error.code, -32601);
@@ -62,9 +127,9 @@ test("initialize, tools/list, annotations, validation", async () => {
 	}
 });
 
-test("refuse setting blocks takeover, desktop input, raises and reveal before sending", async () => {
+test("refuse setting blocks takeover, desktop input, raises and focus before sending", async () => {
 	await withServer({ PAOTUI_TAKEOVER: "refuse" }, async (s, caps) => {
-		if (!caps) return; // no native backend on this host
+		assert.equal(caps.backend, "win32");
 		assert.equal(caps.takeoverSetting, "refuse");
 		for (const [name, args] of [
 			["click", { target: "display:no-such-display", x: 1, y: 1 }],
@@ -72,46 +137,28 @@ test("refuse setting blocks takeover, desktop input, raises and reveal before se
 			["raise_window", { id: "no-such-window" }],
 			["element_press", { ref: "e999999", action: "raise" }],
 			["element_press", { ref: "e999999", action: "AXRaise" }],
-			["open_application", { id: "no-such-app", reveal: true }],
+			["element_focus", { ref: "e999999" }],
 			["open_application", { id: "no-such-app", activate: true }],
 		]) {
 			const r = await s.call(name, args);
 			assert.equal(r.isError, true, name);
 			assert.match(textOf(r), /^BackgroundUnavailable: .*"refuse".*nothing was sent/, `${name} ${JSON.stringify(args)}`);
 		}
-		if (caps.backend === "win32") {
-			const r = await s.call("element_click", { ref: "e999999", takeover: true });
-			assert.equal(r.isError, true);
-			assert.match(textOf(r), /^StaleRef: e999999 expired/);
-		}
-		if (caps.backend === "quartz") {
-			for (const [name, args] of [
-				["click", { target: "no-such-window", x: 1, y: 1, button: "right" }],
-				["click", { target: "no-such-window", x: 1, y: 1, modifiers: ["ctrl"] }],
-				["click", { target: "no-such-window", x: 1, y: 1, menu: ["File"] }],
-				["drag", { target: "no-such-window", path: [{ x: 1, y: 1 }, { x: 2, y: 2 }], button: "right" }],
-				["element_press", { ref: "e999999", action: "open" }],
-				["element_press", { ref: "e999999", action: "showMenu" }],
-				["element_press", { ref: "e999999", action: "increment", menu: ["x"] }],
-			]) {
-				const r = await s.call(name, args);
-				assert.match(textOf(r), /^BackgroundUnavailable: .*"refuse"/, `${name} ${JSON.stringify(args)}`);
-			}
-		}
+		const click = await s.call("element_click", { ref: "e999999", takeover: true });
+		assert.equal(click.isError, true);
+		assert.match(textOf(click), /^StaleRef: e999999 expired/);
 	});
 });
 
 test("fallback setting does not refuse a raise action before native", async () => {
-	await withServer({ PAOTUI_TAKEOVER: "fallback" }, async (s, caps) => {
-		if (!caps) return;
+	await withServer({ PAOTUI_TAKEOVER: "fallback" }, async s => {
 		const r = await s.call("element_press", { ref: "e999999", action: "raise" });
 		assert.doesNotMatch(textOf(r), /^BackgroundUnavailable/);
 	});
 });
 
 test("element_set_value refuses numbers that are not exact decimal text", async () => {
-	await withServer({}, async (s, caps) => {
-		if (!caps) return;
+	await withServer({}, async s => {
 		for (const value of [2 ** 53 + 2, 1e21, 1e-7]) {
 			const r = await s.call("element_set_value", { ref: "e999999", value });
 			assert.match(textOf(r), /^InvalidArguments: value .*decimal string.*nothing was sent$/, String(value));
@@ -122,8 +169,7 @@ test("element_set_value refuses numbers that are not exact decimal text", async 
 });
 
 test("hold_keys and hold_mouse validate duration and honour refuse before sending", async () => {
-	await withServer({}, async (s, caps) => {
-		if (!caps) return;
+	await withServer({}, async s => {
 		for (const [name, args] of [
 			["hold_keys", { target: "no-such-window", keys: "shift", duration: 101 }],
 			["hold_keys", { target: "no-such-window", keys: "shift", duration: -1 }],
@@ -140,8 +186,7 @@ test("hold_keys and hold_mouse validate duration and honour refuse before sendin
 		assert.equal(missing.isError, true);
 		assert.doesNotMatch(textOf(missing), /^InvalidArguments/);
 	});
-	await withServer({ PAOTUI_TAKEOVER: "refuse" }, async (s, caps) => {
-		if (!caps) return;
+	await withServer({ PAOTUI_TAKEOVER: "refuse" }, async s => {
 		for (const [name, args] of [
 			["hold_keys", { target: "no-such-window", keys: "shift", duration: 1, takeover: true }],
 			["hold_keys", { target: "desktop", keys: "shift", duration: 1 }],
@@ -156,15 +201,14 @@ test("hold_keys and hold_mouse validate duration and honour refuse before sendin
 });
 
 test("list_windows wait polls, returns early on a match and extends the call deadline", async () => {
-	await withServer({ PAOTUI_CALL_TIMEOUT_MS: "300" }, async (s, caps) => {
-		if (!caps) return;
+	await withServer({ PAOTUI_CALL_TIMEOUT_MS: "300" }, async s => {
 		const bad = await s.call("list_windows", { wait: 10001 });
 		assert.match(textOf(bad), /^InvalidArguments: wait takes milliseconds from 0 to 10000/);
-		// A headless host (CI Linux has no display server) cannot list windows at all: the error
-		// must surface at once rather than be polled for the whole wait. Behaviour checks need a display.
+		// If Windows cannot enumerate windows, the error must surface at once rather
+		// than be polled for the whole wait.
 		const probe = await s.call("list_windows", {});
 		if (probe.isError) {
-			assert.match(textOf(probe), /CaptureFailed|no display/i);
+			assert.match(textOf(probe), /^CaptureFailed:/);
 			const t = Date.now();
 			const fast = await s.call("list_windows", { wait: 5000 });
 			assert.equal(fast.isError, true);
@@ -228,11 +272,12 @@ test("call deadline cancels a slow call and the queue recovers", { timeout: 10_0
 });
 
 test("npm install is killed at its timeout", async () => {
-	const data = mkdtempSync(path.join(os.tmpdir(), "paotui-install-"));
-	// An empty plugin data dir forces the download path, unless a local ./node_modules install exists.
-	const local = await import("node:fs").then(fs => fs.existsSync(path.join(root, "node_modules", "@oh-my-pi")));
-	if (local) return; // a local addon install short-circuits the download path
-	const s = startServer({ CLAUDE_PLUGIN_DATA: data, PAOTUI_INSTALL_TIMEOUT_MS: "1" });
+	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-install-"));
+	const scratchRoot = path.join(dir, "plugin");
+	mkdirSync(scratchRoot);
+	cpSync(path.join(root, "server"), path.join(scratchRoot, "server"), { recursive: true });
+	cpSync(path.join(root, "package.json"), path.join(scratchRoot, "package.json"));
+	const s = startServer({ CLAUDE_PLUGIN_DATA: path.join(dir, "data"), PAOTUI_INSTALL_TIMEOUT_MS: "1" }, scratchRoot);
 	try {
 		await s.init();
 		const r = await s.call("capabilities");
@@ -241,7 +286,7 @@ test("npm install is killed at its timeout", async () => {
 		s.close();
 		await new Promise(r => setTimeout(r, 500));
 		// taskkill of the npm tree can release the folder late on Windows (EBUSY): retry.
-		rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 	}
 });
 

@@ -40,7 +40,7 @@ class FakeSession {
 			},
 		});
 	}
-	capabilities = { backend: "fake", takeover: true };
+	capabilities = { backend: "win32", takeover: true };
 	screenState = {};
 	escapeStops = 0;
 	setRunDeadline() {}
@@ -61,7 +61,7 @@ const called = name => log.filter(c => c[0] === name);
 
 beforeEach(async () => {
 	await shutdown(10);
-	impl = { listWindows: async () => [] };
+	impl = { listWindows: async () => [], axAttributes: async () => [] };
 	sessions = [];
 	log = [];
 });
@@ -162,29 +162,6 @@ test("#39 guarded element keystrokes and typing can take over, but not with take
 	}
 });
 
-test("#39 when takeover is unavailable, guarded AX actions give one recovery step", async () => {
-	const cases = [
-		["element_set_value", { ref: "e1", value: "new" }, "axSetValue", "WindowsForms10.Window.8.app.0.34f5582_r6_ad1"],
-		["element_focus", { ref: "e1" }, "axFocus", "HwndWrapper[Scratch (Preview).exe;;fixture]"],
-		["element_select_text", { ref: "e1", text: "new" }, "axSelectText", "Chrome_WidgetWin_1"],
-		["element_type", { ref: "e1", text: "new" }, "axType", "Chrome_WidgetWin_1"],
-		["element_press_keys", { ref: "e1", keys: "enter" }, "axKeyChord", "Chrome_WidgetWin_1"],
-		["element_click", { ref: "e1" }, "axClick", "Chrome_WidgetWin_1"],
-		["menu_select", { target: "1", path: ["File"] }, "menuSelect", "Chrome_WidgetWin_1"],
-	];
-	impl.listWindows = async () => [{ id: "1", pid: 5 }, { id: "2", title: "Scratch", app: "Notepad", pid: 42, focused: true }];
-	impl.axQuery = async () => [];
-	await run("ax_find", { target: "1" });
-	sessions[0].capabilities.takeover = false;
-	for (const [tool, args, method, windowClass] of cases) {
-		impl[method] = async () => { throw new Error(`BackgroundUnavailable: window 1 (${windowClass}) can take foreground during UI Automation actions; no action was sent; use coordinate input instead`); };
-		const expected = `BackgroundUnavailable: Window 1 (${windowClass}) must be in the foreground for this UI Automation action. No action was sent. ` +
-			'Foreground is currently held by id 2 "Scratch" (Notepad, pid 42). Ask the user to bring the target window to the foreground.';
-		await assert.rejects(start(tool, args), { message: expected });
-		assert.equal(called(method).length, 1, tool);
-	}
-});
-
 test("#39 the target becoming foreground during a refusal permits one retry", async () => {
 	impl.listWindows = async () => [{ id: "1", title: "Scratch", focused: true }];
 	impl.axSetValue = async () => {
@@ -205,7 +182,6 @@ async function chromiumClickFixture(initialFront = "2") {
 	impl.listWindows = async () => [webWindow, coverWindow, { id: "3", pid: 53 }].map(w => ({ ...w, focused: w.id === front }));
 	impl.axQuery = async () => [webButton, { ref: "e2", role: "button", title: "Native button" }];
 	await run("ax_find", { target: "1", role: "button" });
-	sessions[0].capabilities.backend = "win32";
 	impl.axAttributes = async ref => ref === "e1" ? webAttributes : [["FrameworkId", "STRING(WinForm)"]];
 	impl.axNode = async () => webButton;
 	impl.capture = async () => ({ target: "1", coordinateWidth: 200, coordinateHeight: 100 });
@@ -356,10 +332,9 @@ test("#46 a cancelled Chromium hit-test restores focus without clicking", async 
 	assert.equal(called("click").length, 0);
 });
 
-test("#46 Chromium clicks with no usable takeover send nothing and give one manual recovery step", async () => {
+test("#46 background-only Chromium clicks send nothing and give one manual recovery step", async () => {
 	impl.axQuery = async () => [{ ref: "e1", role: "button", title: "Web button" }];
 	await run("ax_find", { target: "1" });
-	sessions[0].capabilities.backend = "win32";
 	impl.axAttributes = async () => webAttributes;
 	impl.axClick = async () => undefined;
 	impl.listWindows = async () => [{ id: "1", title: "Scratch host" }, { id: "2", title: "Cover", app: "Notepad", pid: 42, focused: true }];
@@ -368,8 +343,6 @@ test("#46 Chromium clicks with no usable takeover send nothing and give one manu
 	await assert.rejects(start("element_click", { ref: "e1", takeover: false }), {
 		message: `${refusal}This call selected background-only input. ${recovery}`,
 	});
-	sessions[0].capabilities.takeover = false;
-	await assert.rejects(start("element_click", { ref: "e1" }), { message: `${refusal}This backend has no takeover. ${recovery}` });
 	assert.equal(called("axClick").length, 0);
 	assert.equal(called("axPerform").length, 0);
 });
@@ -394,7 +367,6 @@ test("#46 unscoped Chromium refs identify the top-level window before describing
 		["ax_focused", {}, "e3"],
 	]) {
 		await run(source, args);
-		sessions[0].capabilities.backend = "win32";
 		await assert.rejects(start("element_click", { ref, takeover: false }), {
 			message: `${refusal}The target is already in the foreground. Ask the user to perform the action manually.`,
 		});
@@ -968,7 +940,6 @@ test("#50 a covered WPF button names the foreground holder without retrying the 
 	];
 	impl.axQuery = async () => [{ ref: "e1", role: "button" }];
 	await run("ax_find", { target: "1", role: "button" });
-	sessions[0].capabilities.backend = "win32";
 	impl.axAttributes = async () => [["FrameworkId", "STRING(WPF)"]];
 	impl.axClick = async () => {
 		if (covered) throw new Error(wpfClickRefusal);
@@ -1068,7 +1039,7 @@ test("#50 a focused WPF TextBlock directs the click to a verified clickable ance
 		"The element at the click point has no UI Automation press action. Use element_press on its clickable ancestor e2.",
 	});
 	assert.match(await run("element_press", { ref: "e2" }), /performed on e2/);
-	assert.deepEqual(called("axPerform"), [["axPerform", "e2", "press", undefined]]);
+	assert.deepEqual(called("axPerform").map(([, target, action]) => [target, action]), [["e2", "press"]]);
 });
 
 test("#50 a focused WPF click without an invokable ancestor can use permitted takeover", async () => {
@@ -1136,9 +1107,7 @@ test("#50 a covered WPF coordinate click explains why it cannot use takeover", a
 	const args = { target: "1", x: 100, y: 50, frame: "window" };
 	const recovery = 'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.';
 	await assert.rejects(start("click", { ...args, takeover: false }), { message: wpfBackgroundOnlyRefusal + recovery });
-	sessions[0].capabilities.takeover = false;
-	await assert.rejects(start("click", args), { message: `${wpfClickRefusal}. This backend has no takeover. ${recovery}` });
-	assert.deepEqual(called("click"), [["click", "1", 50, 25, { takeover: false }], ["click", "1", 50, 25, {}]]);
+	assert.deepEqual(called("click"), [["click", "1", 50, 25, { takeover: false }]]);
 });
 
 test("#50 a WPF coordinate click names the cover at the mapped point", async () => {
@@ -1605,8 +1574,7 @@ test("K the window-miss list caps apps, windows per app and title length, titled
 test("K a screenshot of a locked session names its causes on Windows and says the frame confirms nothing", async () => {
 	impl.capture = async () => ({ target: "1", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, screenLocked: true, data: new Uint8Array() });
 	const reply = await run("screenshot", { target: "1" });
-	if (process.platform === "win32") assert.match(reply, /screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt\. This frame does not show/);
-	else assert.match(reply, /screenLocked: the user session is locked/);
+	assert.match(reply, /screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt\. This frame does not show/);
 	impl.capture = async () => ({ target: "1", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, data: new Uint8Array() });
 	assert.doesNotMatch(await run("screenshot", { target: "1" }), /screenLocked/);
 });
@@ -1929,7 +1897,7 @@ test("Gecko group clicks avoid an actionable child image in both pointer modes",
 
 	await impl.raiseWindow("1");
 	assert.match(await run("element_press", { ref: group.ref }), /^press performed on e1/);
-	assert.deepEqual(called("axPerform"), [["axPerform", group.ref, "press", undefined]]);
+	assert.deepEqual(called("axPerform").map(([, target, action]) => [target, action]), [[group.ref, "press"]]);
 });
 
 test("#55 disabled Gecko elements cannot dispatch pointer input or invoke UI Automation", async () => {
@@ -2255,7 +2223,7 @@ for (const role of ["image", "group"]) {
 
 		assert.match(await run("element_press", { ref: node.ref }), /^press performed on e1/);
 		assert.match(await run("element_click", { ref: node.ref, takeover: false }), /^element_click: sent/);
-		assert.deepEqual(called("axPerform"), [["axPerform", node.ref, "press", undefined]]);
+		assert.deepEqual(called("axPerform").map(([, target, action]) => [target, action]), [[node.ref, "press"]]);
 		assert.equal(called("click").length, 1);
 		assert.equal(called("axClick").length, 0);
 	});

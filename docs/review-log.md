@@ -3,6 +3,8 @@
 Branch: `fix/mcp-smooth`  
 Baseline: `v0.3.2` (`2615f5a`)
 
+This log records historical checks. Current builds support Windows 11 only (build 22000 or later).
+
 ## Issue Status
 
 | Issue | Baseline (live) | After fix (live) | Sign-off | Notes |

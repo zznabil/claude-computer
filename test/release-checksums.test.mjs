@@ -7,9 +7,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const checker = fileURLToPath(new URL("../.github/scripts/check-release-checksums.sh", import.meta.url));
+const checker = fileURLToPath(new URL("../.github/scripts/check-release-checksums.mjs", import.meta.url));
 
-test("release checksum validation requires a checksum for both archives", { skip: process.platform !== "linux" }, () => {
+test("release checksum validation requires the exact manifest for both archives", () => {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-release-checksums-"));
 	try {
 		const version = "1.2.3";
@@ -19,16 +19,21 @@ test("release checksum validation requires a checksum for both archives", { skip
 			return `${createHash("sha256").update(format).digest("hex")}  ${file}\n`;
 		});
 		const sumsPath = path.join(dir, "SHA256SUMS");
-		const run = () => spawnSync("bash", [checker, version], { cwd: dir, encoding: "utf8" });
+		const run = () => spawnSync(process.execPath, [checker, version], { cwd: dir, encoding: "utf8" });
 
 		writeFileSync(sumsPath, checksums.join(""));
 		const complete = run();
 		assert.equal(complete.status, 0, complete.stdout + complete.stderr);
 
-		writeFileSync(sumsPath, checksums[1]);
-		const onlyZip = run();
-		assert.equal(onlyZip.status, 1, onlyZip.stdout + onlyZip.stderr);
-		assert.match(onlyZip.stdout, /^\+.*  paotui-1\.2\.3\.tar\.gz$/m);
+		for (const invalid of [checksums[1], checksums.join("") + checksums[1], checksums[1] + checksums[0]]) {
+			writeFileSync(sumsPath, invalid);
+			const rejected = run();
+			assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+			assert.match(rejected.stderr, /SHA256SUMS must contain the exact checksums of the tar\.gz and ZIP archives/);
+		}
+		writeFileSync(sumsPath, checksums.join(""));
+		writeFileSync(path.join(dir, `paotui-${version}.zip`), "changed");
+		assert.equal(run().status, 1, "reject an archive that changed after hashing");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

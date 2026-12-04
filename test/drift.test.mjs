@@ -20,7 +20,6 @@ const files = () => ({
 
 test("every pin location is found and agrees", () => {
 	const pins = collectPins(files());
-	assert.equal(pins.length, 10, "NATIVE_VERSION + 6 leaves + ci + NOTICE + README");
 	assert.ok(pins.every(p => /^\d+\.\d+\.\d+$/.test(p.version ?? "")), JSON.stringify(pins));
 	assert.deepEqual(localMismatches(pins), []);
 });

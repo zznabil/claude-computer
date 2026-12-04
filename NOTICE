@@ -6,10 +6,10 @@ Third-party notices for the `paotui` plugin (Claude Code and Antigravity)
 
    Used:
    - At runtime, the prebuilt native addon published on npm as
-     `@oh-my-pi/pi-natives-<platform>-<arch>` version 19.3.0 (desktop capture,
-     input, accessibility and clipboard). It is downloaded at install time,
-     not vendored in this repository. The addon ships its own
-     THIRD-PARTY-NOTICES.txt for the Rust crates it links.
+     `@oh-my-pi/pi-natives-win32-<arch>` version 19.3.0 (desktop capture,
+     input, accessibility and clipboard). Release archives include the x64
+     and Arm64 packages. Repository installs download the matching package.
+     The addon ships its own THIRD-PARTY-NOTICES.txt for the Rust crates it links.
    - Design derived from omp's `computer` Eval prelude
      (packages/coding-agent/src/tools/computer/worker.ts,
      packages/coding-agent/src/prompts/tools/computer.md,

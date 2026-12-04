@@ -2,7 +2,7 @@
   "name": "paotui",
   "displayName": "Paotui",
   "version": "0.11.1",
-  "description": "Desktop computer use: list displays/windows, screenshot windows, read OS accessibility trees with element refs, act on elements, send pointer and keyboard input, and access the clipboard. Backed by the oh-my-pi desktop addon.",
+  "description": "Windows 11 only. List windows, take screenshots, inspect accessibility trees, send native input and access the clipboard.",
   "author": {
     "name": "zznabil"
   },
@@ -16,9 +16,7 @@
     "accessibility",
     "automation",
     "mcp",
-    "windows",
-    "macos",
-    "linux"
+    "windows"
   ],
   "network": {
     "hosts": [

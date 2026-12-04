@@ -1,5 +1,7 @@
 # MCP scorecard
 
+Run the desktop scorecard on Windows 11 (build 22000 or later), the only OS paotui supports.
+
 The scorecard's headline is a portable score from 0 to 100 for correctness and reliability. It also reports local speed for same-machine comparisons and a legacy composite for historical comparisons.
 
 ## How it measures

@@ -3,12 +3,12 @@
   "owner": {
     "name": "zznabil"
   },
-  "description": "Marketplace for the paotui plugin",
+  "description": "Marketplace for the Windows 11 paotui plugin",
   "plugins": [
     {
       "name": "paotui",
       "source": "./",
-      "description": "Desktop computer use: windows, screenshots, accessibility trees, native input, clipboard"
+      "description": "Windows 11 desktop computer use: windows, screenshots, accessibility trees, native input, clipboard"
     }
   ]
 }

@@ -17,7 +17,7 @@ const activationRefused = "InputFailed: Windows refused to activate the exact ta
 async function withBrowser(test) {
 	const state = { front: "2", clicks: 0, presses: 0, clickModes: [], typed: [], keys: [] };
 	class Session {
-		get capabilities() { return state.capabilities ?? { backend: "win32", takeover: true }; }
+		capabilities = { backend: "win32", takeover: true };
 		screenState = {};
 		escapeStops = 0;
 		setRunDeadline() {}
@@ -137,15 +137,6 @@ test("prefer uses supported background input when no foreground window can be re
 		await assert.rejects(invoke("click", { ...args, takeover: true }), /Try takeover: false if the app accepts background input/);
 		await assert.rejects(invoke("element_press", { ref: "e1" }), /previous foreground window is unavailable; no input was sent.*Ask the user to bring the target window forward/);
 		assert.deepEqual([state.clicks, state.presses, state.front, state.clickModes], [1, 0, undefined, [true, false, true, false, true]]);
-	});
-});
-
-test("prefer does not request native window takeover when the backend lacks it", async () => {
-	await withBrowser(async state => {
-		state.capabilities = { backend: "wayland", takeover: false };
-		state.backgroundFailure = "BackgroundUnavailable: Wayland has no background window input; nothing was sent";
-		await assert.rejects(invoke("click", { target: "1", x: 10, y: 10 }), /this backend has no takeover, so no takeover happened/);
-		assert.deepEqual([state.clicks, state.front, state.clickModes], [0, "2", [undefined]]);
 	});
 });
 

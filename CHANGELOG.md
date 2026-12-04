@@ -4,6 +4,10 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING:** paotui now requires Windows 11 (build 22000 or later). It no longer starts on macOS, Linux or earlier Windows versions. Both release archive formats bundle the Windows x64 and Arm64 addons. [Issue #68](https://github.com/zznabil/paotui/issues/68)
+
 ## [0.11.1] - 2026-12-04
 
 ### Fixed
