@@ -6,7 +6,7 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ### Changed
 
-- Real pointer and keyboard input is the default (`takeover: prefer`). Choose `fallback` to try background input first or `refuse` to disable takeover. [Issue #66](https://github.com/zznabil/paotui/issues/66)
+- Real pointer and keyboard input is the default (`takeover: prefer`). Choose `fallback` to try background input first or `refuse` to disable takeover. [Issue #66](https://github.com/zznabil/paotui/issues/66), [PR #67](https://github.com/zznabil/paotui/pull/67)
 
 ### Fixed
 
