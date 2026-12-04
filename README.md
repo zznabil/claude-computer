@@ -54,7 +54,7 @@ Restart Claude Code after changing plugin options. Explicit MCP environment over
 
 In Claude’s plugin configuration, set any numeric option to `-1` to clear its override. Select `saved` to clear the takeover override.
 
-Uninstall carries current enablement and effective reset settings back to the legacy plugin when it restores that plugin. Uninstall refuses an MCP override it cannot preserve.
+Uninstall keeps later MCP changes and transfers effective options when the restored Claude plugin can preserve them. If a reset still depends on Claude’s launch environment, set the plugin option explicitly before retrying uninstall.
 
 If Hermes reports a shared YAML value it cannot safely edit, expand the indicated alias or merge into explicit values and retry.
 

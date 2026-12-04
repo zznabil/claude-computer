@@ -133,7 +133,7 @@ export function run(args, { env = process.env, log = console.log, source = packa
 				...context,
 				collectSettings: (overrides, file) => collectSettings(sources, env, home, overrides, file),
 			} : context;
-			if (removing && host === "claude") restoreClaudePreferences(plan, config, { env, home, sharedSettings: settings });
+			if (removing && host === "claude") restoreClaudePreferences(plan, config, { home, sharedSettings: settings });
 			const exclusiveNotes = removing ? [] : hostWriters[host](plan, config, hostContext, exclusive);
 			const entries = plan.finish(removing);
 			if (host === "omp") entries.push(...planOmpStore(shared, config, path.basename(scope), context, backups, removing));

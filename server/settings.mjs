@@ -47,11 +47,12 @@ export const settingSpecs = {
 	install_timeout_ms: [positive, 600000],
 };
 
-export function resolveSetting(key, env, file) {
+export function resolveSetting(key, env, file, unknown) {
 	const [parse, fallback] = settingSpecs[key];
 	const [name, legacy] = settingEnvNames(key);
 	const option = claudeOptionEnv(key);
 	const fromEnv = (name, raw) => {
+		if (unknown && raw?.includes(unknown)) return { value: unknown, source: `env ${name}` };
 		const value = isConfigured(raw) ? parse(raw) : undefined;
 		if (value !== undefined) return { value, source: `env ${name}` };
 	};
@@ -75,6 +76,7 @@ export function resolveSetting(key, env, file) {
 		configured = fromEnv(option, rawOption) ?? fromEnv(selected, env[selected]);
 	}
 	if (configured) return configured;
+	if (unknown && file === undefined) return { value: unknown, source: "file" };
 	const value = file[key] === undefined ? undefined : parse(String(file[key]));
 	return value === undefined ? { value: fallback, source: "default" } : { value, source: "file" };
 }
