@@ -1,6 +1,6 @@
 {
   "name": "paotui",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Desktop computer use: list displays/windows, screenshot windows, read OS accessibility trees with element refs, act on elements, send pointer and keyboard input, and access the clipboard. Backed by the oh-my-pi desktop addon.",
   "author": {
     "name": "zznabil"
