@@ -196,14 +196,32 @@ sealed class RendererProbe : IDisposable
                 "SELECT ProcessId, Name, CommandLine FROM Win32_Process WHERE ParentProcessId = " + browser.Id))
             using (var rows = query.Get())
             {
+                var candidateName = browser.ProcessName + ".exe";
                 foreach (ManagementObject row in rows)
                 {
                     using (row)
                     {
-                        if (!string.Equals(row["Name"] as string, browser.ProcessName + ".exe", StringComparison.OrdinalIgnoreCase))
+                        if (!string.Equals(row["Name"] as string, candidateName, StringComparison.OrdinalIgnoreCase))
                             continue;
                         var command = row["CommandLine"] as string;
-                        if (command == null) return null;
+                        if (command == null)
+                        {
+                            // A child can exit between WMI's snapshot and the command-line read.
+                            // An unreadable live child could still be the target renderer.
+                            try { row.Get(); }
+                            catch (ManagementException error)
+                            {
+                                if (error.ErrorCode == ManagementStatus.NotFound) continue;
+                                throw;
+                            }
+                            var parentId = row["ParentProcessId"] as uint?;
+                            var name = row["Name"] as string;
+                            if (parentId == null || name == null) return null;
+                            if (parentId != (uint)browser.Id || !string.Equals(name, candidateName, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            command = row["CommandLine"] as string;
+                            if (command == null) return null;
+                        }
                         if (!Regex.IsMatch(command, @"(?:^|\s)--type=renderer(?:\s|$)")) continue;
                         var renderer = Open(Convert.ToInt32(row["ProcessId"]));
                         if (renderer == null) return null;
