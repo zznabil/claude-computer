@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 export const isConfigured = value => typeof value === "string" && value.trim() !== "" && !/\$\{[^}]*\}/.test(value);
+export const claudeOptionEnv = key => `PAOTUI_CLAUDE_OPTION_${key.toUpperCase()}`;
 
 export function dataDir(env = process.env, home = os.homedir()) {
 	for (const key of ["PAOTUI_DATA_DIR", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA"]) {

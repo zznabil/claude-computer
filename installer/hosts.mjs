@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { isConfigured, settingSpecs } from "../server/settings.mjs";
+import { claudeOptionEnv, isConfigured, settingSpecs } from "../server/settings.mjs";
 import { editConfig, readConfig } from "./config-text.mjs";
 import { json, physicalPath, readText } from "./files.mjs";
 
@@ -69,6 +69,36 @@ const claudeOptionsOf = (config, id) => config.pluginConfigs?.[id]?.options;
 const claudeOptionPath = (id, key) => ["pluginConfigs", id, "options", key];
 const claudeSavedOption = "saved";
 const hasLiveClaudeOptions = manifest => manifest?.userConfig?.takeover?.options?.includes(claudeSavedOption);
+const claudeResetNumber = -1;
+const hasIsolatedClaudeOptions = manifest => manifest?.userConfig?.max_width?.min === claudeResetNumber;
+
+function claudeMarketplaceServer(plan, dir, data) {
+	const plugins = path.join(dir, "plugins");
+	const registered = plan.value(path.join(plugins, "installed_plugins.json"), "json").plugins?.[claudeLegacy];
+	const install = Array.isArray(registered) ? registered.find(entry => entry.scope === "user") : registered;
+	if (!install?.installPath) return;
+	let root = install.installPath;
+	const market = plan.value(path.join(plugins, "known_marketplaces.json"), "json").paotui;
+	// Directory marketplaces load their local source rather than the cache.
+	if (market?.source?.source === "directory") {
+		const location = market.installLocation;
+		const index = plan.value(path.join(location, ".claude-plugin", "marketplace.json"), "json");
+		const source = index.plugins?.find(entry => entry.name === "paotui")?.source;
+		if (typeof source === "string") root = path.resolve(location, source);
+	}
+	const mcpFrom = entry => entry?.mcpServers ?? entry;
+	const manifest = plan.value(path.join(root, ".claude-plugin", "plugin.json"), "json");
+	const definitions = Array.isArray(manifest.mcpServers) ? manifest.mcpServers : [manifest.mcpServers];
+	let server = mcpFrom(plan.value(path.join(root, ".mcp.json"), "json")).paotui;
+	for (const definition of definitions) {
+		const config = typeof definition === "string" ? plan.value(path.resolve(root, definition), "json") : definition;
+		server = mcpFrom(config)?.paotui ?? server;
+	}
+	if (!server?.env) return server;
+	return { ...server, env: Object.fromEntries(Object.entries(server.env).map(([name, value]) => [
+		name, value.replaceAll("${CLAUDE_PLUGIN_ROOT}", root).replaceAll("${CLAUDE_PLUGIN_DATA}", data),
+	])) };
+}
 
 function claudeLegacyAdoption(plan, settings) {
 	const history = plan.history.get(settings);
@@ -83,10 +113,8 @@ function claudeLegacyAdoption(plan, settings) {
 	if (transferred(original)) return { history, original };
 }
 
-function claudeRetiredLegacy(history, legacy) {
-	return legacy === false && history &&
-		claudeEnabled(history.before)?.[claudeLegacy] === true &&
-		claudeEnabled(history.after)?.[claudeLegacy] === false;
+function claudeRetiredLegacy(adoption, legacy) {
+	return legacy === false && adoption && claudeEnabled(adoption.history.after)?.[claudeLegacy] === false;
 }
 
 function checkClaudePreferences(settings, legacy, skills, command) {
@@ -106,7 +134,7 @@ export function restoreClaudePreferences(plan, { dir }) {
 	const live = config.enabledPlugins;
 	const legacy = live?.[claudeLegacy];
 	const skills = live?.[claudeSkills];
-	const retired = claudeRetiredLegacy(history, legacy);
+	const retired = skills !== undefined && claudeRetiredLegacy(adoption, legacy);
 	if (!retired) checkClaudePreferences(settings, legacy, skills, "uninstall");
 	// Skills-directory plugins are enabled by default when present. A legacy
 	// key blocks that default unless it is the installer's old retirement flag.
@@ -126,21 +154,19 @@ export function restoreClaudePreferences(plan, { dir }) {
 	plan.history.set(settings, { ...history, before: entry.after, after: entry.before.text });
 }
 
-function claudePluginChanges(plan, settings, manifest, plugins) {
+function claudePluginChanges(plan, settings, manifest, plugins, adoption) {
 	const legacy = plugins?.[claudeLegacy];
 	const skills = plugins?.[claudeSkills];
-	const previous = plan.history.get(settings);
-	// An explicit legacy key reserves the plugin name in Claude, even when
-	// false. Clear it only when the installer owns it or transfers its access.
-	if (typeof skills === "boolean" && claudeRetiredLegacy(previous, legacy)) {
-		const after = editConfig("json", previous.after, [put(claudePreferences[1], skills)]);
-		plan.history.set(settings, { ...previous, after });
-		return [del(claudePreferences[0])];
+	if (claudeRetiredLegacy(adoption, legacy)) {
+		const { history } = adoption;
+		const observed = skills === undefined ? del(claudePreferences[1]) : put(claudePreferences[1], skills);
+		const after = editConfig("json", history.after, [observed]);
+		plan.history.set(settings, { ...history, after });
+		return [del(claudePreferences[0]), put(claudePreferences[1], skills ?? false)];
 	}
 	checkClaudePreferences(settings, legacy, skills, "install");
-	if (skills !== undefined || previous || plan.history.has(manifest)) return [];
-	if (legacy === true) return [del(claudePreferences[0]), put(claudePreferences[1], true)];
-	if (legacy === false) return [put(claudePreferences[1], false)];
+	if (skills !== undefined || plan.history.has(settings) || plan.history.has(manifest)) return [];
+	if (typeof legacy === "boolean") return [del(claudePreferences[0]), put(claudePreferences[1], legacy)];
 	return plan.file(manifest).before.text === null ? [put(claudePreferences[1], true)] : [];
 }
 
@@ -175,11 +201,14 @@ function restoreClaudeOptions(changes, original, installed, live, userConfig) {
 	}
 }
 
-function claudeOptionChanges(changes, preferences, { settings, userConfig, user, legacyActive, skillsActive, adoption, history, existing, template }) {
+function claudeOptionChanges(changes, preferences, { settings, userConfig, user, legacyActive, skillsActive, adoption, history, installed, env, importing, template }) {
 	const inactive = !legacyActive && !skillsActive;
-	const originalEnv = history && readConfig("json", history.before).mcpServers?.paotui?.env;
-	const installed = history && readConfig("json", history.after);
+	// Before separating MCP overrides from options, installer-generated
+	// values used the ordinary env names. Compare against the undo snapshot.
+	const repairing = history && !importing && !hasIsolatedClaudeOptions(installed);
+	const priorEnv = repairing && readConfig("json", history.before).mcpServers?.paotui?.env;
 	const installedEnv = installed?.mcpServers?.paotui?.env;
+	const override = key => repairing && env?.[key] === installedEnv?.[key] ? priorEnv?.[key] : env?.[key];
 	const managed = hasLiveClaudeOptions(installed);
 	const legacyOptions = claudeOptionsOf(user, claudeLegacy);
 	const skillsOptions = claudeOptionsOf(user, claudeSkills);
@@ -197,28 +226,24 @@ function claudeOptionChanges(changes, preferences, { settings, userConfig, user,
 			if (legacy !== undefined) preferences.push(put(keys, legacy));
 			else if (skillsOptions?.[key] !== undefined) preferences.push(del(keys));
 		}
-		// Claude expands schema defaults too. An unset option must defer to
-		// the shared settings file rather than mask it with a built-in default.
-		const fallback = spec.type === "number" ? -1 : claudeSavedOption;
+		// Claude also expands defaults. A reset must stay within the CLI's
+		// validation bounds but not replace an inherited or saved setting.
+		const numeric = spec.type === "number";
+		const fallback = numeric ? claudeResetNumber : claudeSavedOption;
 		const inherited = inactive ? legacy : skillsActive && managed ? installed.userConfig[key]?.default : undefined;
 		changes.push(put(["userConfig", key], {
 			...spec, default: inherited ?? fallback,
+			...(numeric && { min: claudeResetNumber, description: `${spec.description} Use -1 to use the inherited or shared setting.` }),
 			...(spec.options ? { options: [claudeSavedOption, ...spec.options] } : {}),
 		}));
 		const name = `PAOTUI_${key.toUpperCase()}`;
 		const oldName = `COMPUTER_${key.toUpperCase()}`;
-		const env = existing?.env;
-		// Older installers froze options as literals. Use the original MCP
-		// environment to distinguish those literals from genuine overrides.
-		const override = key => history && env?.[key] === installedEnv?.[key] ? originalEnv?.[key] : env?.[key];
-		const configured = override(name);
-		const keys = [...paotuiServer, "env", name];
-		if (configured !== undefined && configured !== template[name]) continue;
-		if (configured === undefined && override(oldName) !== undefined) {
-			if (env?.[name] !== undefined) changes.push(del(keys));
-		} else {
-			changes.push(put(keys, template[name]));
-		}
+		const option = [...paotuiServer, "env", claudeOptionEnv(key)];
+		const overrideValue = override(name);
+		const hasOverride = overrideValue !== undefined && overrideValue !== template[name];
+		if (!hasOverride && env?.[name] !== undefined) changes.push(del([...paotuiServer, "env", name]));
+		if (!hasOverride && override(oldName) === undefined) changes.push(put(option, template[name]));
+		else if (env?.[option.at(-1)] !== undefined) changes.push(del(option));
 	}
 }
 
@@ -324,29 +349,36 @@ export const hostWriters = {
 			return unsupported(exclusive);
 		}
 
-		const preferences = claudePluginChanges(plan, settings, manifestPath, user.enabledPlugins);
+		const adoption = claudeLegacyAdoption(plan, settings);
+		const preferences = claudePluginChanges(plan, settings, manifestPath, user.enabledPlugins, adoption);
 		const { icon, userConfig, mcpServers, ...claude } = JSON.parse(readFileSync(path.join(ctx.source, ".claude-plugin", "plugin.json"), "utf8"));
 		const legacyPreference = user.enabledPlugins?.[claudeLegacy];
 		const skillsPreference = user.enabledPlugins?.[claudeSkills];
-		const adoption = claudeLegacyAdoption(plan, settings);
 		const legacyAdopted = legacyPreference !== undefined || adoption;
 		// A completed legacy transfer already selected the option source,
 		// even if Claude now reports the replacement as active or disabled.
 		const legacyActive = legacyPreference === true || adoption?.original.enabledPlugins[claudeLegacy] === true;
 		const skillsActive = !legacyActive && legacyPreference === undefined &&
 			(skillsPreference === true || skillsPreference === undefined && existing !== undefined);
+		const history = plan.history.get(manifestPath);
+		const installed = history && readConfig("json", history.after);
+		const importing = !hasIsolatedClaudeOptions(installed) &&
+			(adoption || typeof legacyPreference === "boolean" && skillsPreference === undefined);
+		const data = path.join(dir, "plugins", "data");
+		const marketplaceData = path.join(data, "paotui-paotui");
+		const registration = (importing ? claudeMarketplaceServer(plan, dir, marketplaceData) : existing) ?? {};
 		const manifestChanges = [
 			...Object.entries(claude).map(([key, value]) => put([key], value)),
-			...claudeStdio(existing ?? {}, ctx),
+			...(importing ? [put(paotuiServer, registration)] : []),
+			...claudeStdio(registration, ctx),
 		];
 		claudeOptionChanges(manifestChanges, preferences, {
-			settings, userConfig, user, legacyActive, skillsActive, adoption,
-			history: plan.history.get(manifestPath), existing, template: mcpServers.paotui.env,
+			settings, userConfig, user, legacyActive, skillsActive, adoption, history, installed,
+			env: registration.env, importing, template: mcpServers.paotui.env,
 		});
 		if (!legacyActive && !existing) ctx.collectSettings?.(undefined, file);
-		const data = path.join(dir, "plugins", "data");
 		if (legacyActive || !skillsActive && (legacyAdopted || !existing && skillsPreference === undefined)) {
-			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-paotui") }, settings);
+			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: marketplaceData, ...(importing ? registration.env : undefined) }, settings);
 		}
 		if (!legacyActive && (existing || skillsPreference !== undefined || user.pluginConfigs?.[claudeSkills])) {
 			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-skills-dir"), ...existing?.env }, settings);

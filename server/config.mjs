@@ -1,13 +1,12 @@
 // Host detection, data directory and settings, shared by Claude Code and
 // Antigravity (agy).
 //
-// Settings precedence, per key: environment variable (PAOTUI_*, or the
-// legacy COMPUTER_* name), then
-// `settings.json` in the plugin data directory, then the default. An env value
-// that is empty or still an unexpanded `${...}` placeholder counts as unset.
+// An explicit Claude option wins unless its MCP registration supplies an
+// override instead. Otherwise use PAOTUI_*, legacy COMPUTER_*, settings.json,
+// then the default. Unexpanded placeholders and Claude reset values fall through.
 
 import { readFileSync } from "node:fs";
-import { isConfigured, settingSpecs, settingsFile } from "./settings.mjs";
+import { claudeOptionEnv, isConfigured, settingSpecs, settingsFile } from "./settings.mjs";
 
 const env = process.env;
 
@@ -41,6 +40,14 @@ function envSetting(name, e = env) {
 }
 
 function pickSetting(key, parse, fallback) {
+	const option = claudeOptionEnv(key);
+	if (isConfigured(env[option])) {
+		const value = parse(env[option]);
+		if (value !== undefined) {
+			sources[key] = `env ${option}`;
+			return value;
+		}
+	}
 	const found = envSetting(`PAOTUI_${key.toUpperCase()}`);
 	if (found) {
 		const v = parse(found.value);

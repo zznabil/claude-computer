@@ -255,7 +255,7 @@ for (const identity of ["paotui@paotui", "paotui@skills-dir"]) test(`Claude pres
 	invoke(["install", "claude"]);
 	const installed = read(settings);
 	assert.deepEqual(parse(settings), {
-		enabledPlugins: { [identity]: false, "unrelated@local": true, "paotui@skills-dir": false },
+		enabledPlugins: { "unrelated@local": true, "paotui@skills-dir": false },
 		permissions: policy,
 		pluginConfigs: { [identity]: { options } },
 	});
@@ -290,7 +290,7 @@ for (const active of ["paotui@paotui", "paotui@skills-dir"]) test(`Claude preser
 	};
 	const original = win(JSON.stringify({ enabledPlugins: { [active]: true }, pluginConfigs }, null, 2) + "\n");
 	const oldManifest = win(JSON.stringify({ name: "paotui", mcpServers: { paotui: {
-		command: "old", env: { CUSTOM_SETTING: "keep" },
+		command: "old", env: { PAOTUI_TAKEOVER: "prefer", COMPUTER_MAX_WIDTH: "999", CUSTOM_SETTING: "dormant" },
 	} } }, null, 2) + "\n");
 	if (active === legacy) write(manifest, oldManifest);
 	write(settings, original);
@@ -301,7 +301,7 @@ for (const active of ["paotui@paotui", "paotui@skills-dir"]) test(`Claude preser
 	const adoptedConfigs = { ...pluginConfigs, [skills]: pluginConfigs[active] };
 	assert.deepEqual(parse(settings), { enabledPlugins: { [skills]: true }, pluginConfigs: adoptedConfigs });
 	const effective = () => {
-		if (active === legacy) assert.equal(parse(manifest).mcpServers.paotui.env.CUSTOM_SETTING, "keep");
+		if (active === legacy) assert.equal(parse(manifest).mcpServers.paotui.env.CUSTOM_SETTING, undefined);
 		const { takeover, max_width, max_height, image_max_edge } = probeClaudeSettings(manifest, settings, env);
 		return [takeover, max_width, max_height, image_max_edge];
 	};
@@ -368,6 +368,79 @@ test("Claude reads changed skills options without reinstalling and keeps explici
 	invoke(["uninstall", "claude"]);
 	assert.equal(read(settings), cleared);
 	assert.equal(read(manifest), originalManifest);
+});
+
+for (const prefix of ["PAOTUI", "COMPUTER"]) test(`Claude preserves inherited ${prefix} settings until an option overrides them`, t => {
+	const { configs, env, invoke } = scratch(t);
+	const { dir } = configs.claude;
+	const id = "paotui@skills-dir";
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	write(path.join(dir, "plugins", "data", "paotui-skills-dir", "settings.json"),
+		'{"takeover":"fallback","max_width":888,"max_height":701,"image_max_edge":660}\n');
+	const save = options => write(settings, JSON.stringify({
+		enabledPlugins: { [id]: true }, pluginConfigs: options && { [id]: { options } },
+	}));
+	const inherited = { ...env, [`${prefix}_TAKEOVER`]: "refuse", [`${prefix}_MAX_WIDTH`]: "777" };
+	const check = (expected, launchEnv = inherited) => {
+		const { takeover, max_width, max_height, image_max_edge } = probeClaudeSettings(manifest, settings, launchEnv);
+		assert.deepEqual([takeover, max_width, max_height, image_max_edge], expected);
+	};
+	save();
+	invoke(["install", "claude"]);
+	check(["refuse", 777, 701, 660]);
+	save({ takeover: "prefer", max_width: 999, max_height: 801, image_max_edge: 0 });
+	check(["prefer", 999, 801, 0]);
+	save({ takeover: "saved", max_width: -1, max_height: -1, image_max_edge: -1 });
+	check(["refuse", 777, 701, 660]);
+	check(["fallback", 888, 701, 660], env);
+});
+
+for (const local of [false, true]) test(`Claude uses literal overrides from the active ${local ? "directory" : "cached"} marketplace plugin`, t => {
+	const { configs, env, invoke, temp } = scratch(t);
+	const { dir } = configs.claude;
+	const legacy = "paotui@paotui";
+	const skills = "paotui@skills-dir";
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	const registry = path.join(dir, "plugins", "installed_plugins.json");
+	const cache = path.join(dir, "plugins", "cache", "paotui", "paotui", "0.11.1");
+	const original = JSON.stringify({ enabledPlugins: { [legacy]: true }, pluginConfigs: {
+		[legacy]: { options: { takeover: "prefer", max_width: 999 } },
+	} }) + "\n";
+	const registered = JSON.stringify({ version: 2, plugins: { [legacy]: [{ scope: "user", installPath: cache }] } }) + "\n";
+	const dormant = JSON.stringify({ mcpServers: { paotui: {
+		command: "old", env: { PAOTUI_TAKEOVER: "prefer", PAOTUI_MAX_WIDTH: "999" },
+	} } }) + "\n";
+	const literal = { PAOTUI_TAKEOVER: "refuse", COMPUTER_MAX_WIDTH: "701" };
+	const plugin = env => JSON.stringify({ mcpServers: { paotui: { command: "old", env } } });
+	write(path.join(cache, ".claude-plugin", "plugin.json"), plugin(local ? { PAOTUI_TAKEOVER: "fallback" } : literal));
+	if (local) {
+		const marketplace = path.join(temp, "marketplace");
+		write(path.join(dir, "plugins", "known_marketplaces.json"), JSON.stringify({
+			paotui: { source: { source: "directory", path: marketplace }, installLocation: marketplace },
+		}));
+		write(path.join(marketplace, ".claude-plugin", "marketplace.json"), '{"plugins":[{"name":"paotui","source":"./plugin"}]}\n');
+		write(path.join(marketplace, "plugin", ".mcp.json"), plugin(literal));
+		write(manifest, dormant);
+	}
+	write(settings, original);
+	write(registry, registered);
+	invoke(["install", "claude"]);
+	const check = () => {
+		const { takeover, max_width } = probeClaudeSettings(manifest, settings, env);
+		assert.deepEqual([takeover, max_width], ["refuse", 701]);
+	};
+	check();
+	write(settings, editConfig("json", read(settings), [[["pluginConfigs", skills, "options", "max_width"], 811]]));
+	check();
+	invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+	check();
+	invoke(["uninstall", "claude"]);
+	assert.equal(read(registry), registered);
+	assert.deepEqual(parse(settings).pluginConfigs[legacy].options, { takeover: "prefer", max_width: 811 });
+	if (local) assert.equal(read(manifest), dormant);
+	else assert.ok(!existsSync(manifest));
 });
 
 test("Claude refuses conflicting options for two disabled identities until the options agree", t => {
@@ -485,7 +558,7 @@ for (const legacy of [true, undefined]) test(`Claude keeps user changes to a man
 });
 
 for (const [initial, transitions] of [[true, [false]], [true, [false, true]], [true, [false, undefined]],
-	[false, [true]], [false, [true, false]]]) for (const upgrade of [false, true]) {
+	[false, [true]], [false, [true, false]], [false, [true, undefined]]]) for (const upgrade of [false, true]) {
 	test(`Claude uninstall returns legacy ${initial} → ${transitions.map(flag => flag ?? "default").join(" → ")} ${upgrade ? "after upgrade" : "directly"}`, t => {
 		const { configs, invoke, temp } = scratch(t);
 		const { dir } = configs.claude;
@@ -497,7 +570,6 @@ for (const [initial, transitions] of [[true, [false]], [true, [false, true]], [t
 		assert.equal(parse(settings).enabledPlugins[skills[1]], initial);
 		for (const enabled of transitions) {
 			const edits = [[skills, enabled, enabled === undefined ? "delete" : "set"]];
-			if (enabled) edits.push([legacy, undefined, "delete"]);
 			write(settings, editConfig("json", read(settings), edits));
 		}
 		const footer = "// Keep the later settings comment.\n";
@@ -540,11 +612,11 @@ test("Claude uninstall corrects a previously rebased disablement without re-enab
 	assert.deepEqual(parse(settings).enabledPlugins, { "paotui@paotui": false, "other@market": true });
 });
 
-for (const enabled of [true, false]) test(`Claude clears a previously managed legacy key when the replacement is ${enabled}`, t => {
+for (const [initial, enabled] of [[true, true], [true, false], [false, true], [false, false], [false, undefined]]) test(`Claude replaces old legacy flag ${initial} when the replacement is ${enabled ?? "unset"}`, t => {
 	const { configs, invoke, root, temp } = scratch(t);
 	const settings = path.join(configs.claude.dir, "settings.json");
 	const legacy = ["enabledPlugins", "paotui@paotui"], skills = ["enabledPlugins", "paotui@skills-dir"];
-	write(settings, '{"enabledPlugins":{"paotui@paotui":true,"other@market":false}}\n');
+	write(settings, JSON.stringify({ enabledPlugins: { [legacy[1]]: initial, "other@market": false } }) + "\n");
 	invoke(["install", "claude"]);
 	// Earlier installers recorded the migrated key as false instead of removing it.
 	const scopes = path.join(root, "hosts");
@@ -553,9 +625,11 @@ for (const enabled of [true, false]) test(`Claude clears a previously managed le
 	const record = history.find(([file]) => file === settings)[1];
 	record.after = editConfig("json", record.after, [[legacy, false]]);
 	write(state, JSON.stringify(history));
-	write(settings, editConfig("json", record.after, [[skills, enabled]]));
+	write(settings, editConfig("json", record.after, [[skills, enabled, enabled === undefined ? "delete" : "set"]]));
 	invoke(["install", "claude"], newerSource(temp, "99.0.0"));
-	assert.deepEqual(parse(settings).enabledPlugins, { "paotui@skills-dir": enabled, "other@market": false });
+	assert.deepEqual(parse(settings).enabledPlugins, { [skills[1]]: enabled ?? false, "other@market": false });
+	invoke(["uninstall", "claude"]);
+	assert.deepEqual(parse(settings).enabledPlugins, { [legacy[1]]: enabled ?? false, "other@market": false });
 });
 
 for (const endpoint of ["stdio", "serverUrl", "url", "httpUrl"]) test(`Antigravity keeps direct ${endpoint} settings and its existing permission namespace`, t => {
