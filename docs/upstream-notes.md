@@ -44,7 +44,7 @@ Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0
 
 **Repro**: a session where `GetForegroundWindow()` returns null (for example a remote or headless desktop). Any takeover fails with `InputFailed: cannot save the current foreground window`.
 
-**Server mitigation**: use an accessibility action, or pass `takeover: false` if the app supports background input.
+**Server mitigation**: `prefer` tries background input when there is no previous foreground window to restore. `fallback` already tries background input first. If the app needs the foreground, use an accessibility action that can run in the background or ask the user to bring the target forward.
 
 **Native fix**: allow takeover without a window to hand focus back to, and report that focus was not handed back.
 

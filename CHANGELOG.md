@@ -11,6 +11,7 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 ### Fixed
 
 - On Windows, foreground-only accessibility actions can take over under `prefer` and `fallback`. A coordinate click in Chromium no longer needs a separate takeover request under the default.
+- If Windows refuses default takeover before sending input or has no foreground window to restore, paotui tries background input once. Multi-step input errors report completed steps. Guarded accessibility actions report when takeover was used and where focus ended.
 
 ## [0.10.4] - 2026-12-04
 
