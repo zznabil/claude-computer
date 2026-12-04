@@ -46,6 +46,10 @@ The installer carries forward saved Claude Code plugin settings without enabling
 
 If both Claude Code plugin identities compete, remove the unwanted preference and retry.
 
+Adoption keeps the active plugin’s options. If neither plugin is active and their saved options conflict, align or remove one saved option and retry.
+
+Restart Claude Code after changing plugin options. Explicit MCP environment overrides still take precedence. Unset options use the saved paotui settings.
+
 If Hermes reports a shared YAML value it cannot safely edit, expand the indicated alias or merge into explicit values and retry.
 
 Run `install --all` from a newer archive to upgrade all hosts, then restart their sessions. Every host launches the same server and uses the same native addon and data folder under `%LOCALAPPDATA%\paotui`.
