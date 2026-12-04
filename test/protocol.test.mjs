@@ -193,15 +193,38 @@ test("list_windows wait polls, returns early on a match and extends the call dea
 	});
 });
 
-test("call deadline cancels a slow call and the queue recovers", async () => {
-	await withServer({ PAOTUI_CALL_TIMEOUT_MS: "20" }, async (s, caps) => {
-		if (!caps) return;
-		const r = await s.call("list_applications", {});
-		assert.match(textOf(r), /^Timeout: list_applications did not finish within 20 ms and was cancelled/);
-		// The queue is not wedged: a fast call that needs no display server succeeds right after.
-		const after = await s.call("capabilities", {});
-		assert.equal(after.isError, undefined, textOf(after));
+test("call deadline cancels a slow call and the queue recovers", { timeout: 10_000 }, async t => {
+	const addon = `export const native = { DesktopSession: class {
+		escapeStops = 0; capabilities = {};
+		setRunDeadline() {} cancel() {} close() {}
+		axSnapshot(target) {
+			this.stalled ||= target === "stall";
+			if (this.stalled) return new Promise(() => {});
+			return { text: '- window "Fixture" [ref=e1]', nodeCount: 1 };
+		}
+	} };`;
+	const s = startServer({
+		PAOTUI_TEST_ADDON: `data:text/javascript,${encodeURIComponent(addon)}`,
+		PAOTUI_CALL_TIMEOUT_MS: "1000",
+		PAOTUI_AX_TIMEOUT_MS: "1000",
 	});
+	t.after(() => s.close());
+	await s.init();
+	const fixture = { target: "fixture" };
+	const tree = '- window "Fixture" [ref=e1]\nnodes=1';
+	// Warm the worker so the deadline exercises the stalled call, not startup.
+	assert.equal(textOf(await s.call("ax_tree", fixture)), tree);
+
+	const [timedOut, recovered] = await Promise.all([
+		s.call("ax_tree", { target: "stall" }),
+		s.call("ax_tree", fixture),
+	]);
+	assert.equal(timedOut.isError, true);
+	assert.match(textOf(timedOut), /^Timeout: ax_tree did not finish within 1000 ms and was cancelled/);
+	assert.equal(timedOut.structuredContent?.recycled, true);
+	// A stalled worker cannot answer another tree read; the queued call needs a replacement.
+	assert.equal(recovered.isError, undefined, textOf(recovered));
+	assert.equal(textOf(recovered), tree);
 });
 
 test("npm install is killed at its timeout", async () => {
@@ -273,11 +296,16 @@ test("config: host, data dir and settings precedence", () => {
 		assert.equal(agy.settings.takeover, "fallback");
 		assert.equal(agy.sources.takeover, "env PAOTUI_TAKEOVER");
 		assert.equal(agy.settings.max_width, 800);
-		// Standalone: ~/.cache/paotui and defaults.
-		const alone = loadConfig({});
+		const prefer = loadConfig({ PLUGIN_DATA: dir, PAOTUI_TAKEOVER: "prefer" });
+		assert.equal(prefer.settings.takeover, "prefer");
+		assert.equal(prefer.sources.takeover, "env PAOTUI_TAKEOVER");
+		// Standalone defaults; isolate the home folder from the user's settings.
+		const home = path.join(dir, "standalone");
+		const alone = loadConfig({ HOME: home, USERPROFILE: home });
 		assert.equal(alone.host, "standalone");
-		assert.equal(alone.dataDir, path.join(os.homedir(), ".cache", "paotui"));
-		assert.deepEqual([alone.settings.takeover, alone.settings.max_width], ["fallback", 1366]);
+		assert.equal(alone.dataDir, path.join(home, ".cache", "paotui"));
+		assert.deepEqual([alone.settings.takeover, alone.settings.max_width], ["prefer", 1366]);
+		assert.equal(alone.sources.takeover, "default");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -24,7 +24,7 @@ Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0
 
 ## Windows: posted mouse drags are ignored by some apps (#7)
 
-**Repro**: Excel, "Jan" in D1, D1 selected. `drag` from the fill handle down to row 12 without `takeover`. The reply is `drag: sent`; D2:D12 stay empty. With `takeover: true` the series fills.
+**Repro**: Excel, "Jan" in D1, D1 selected. With `fallback`, `drag` from the fill handle down to row 12. The reply is `drag: sent`; D2:D12 stay empty. With `takeover: true` or the default `prefer`, the series fills.
 
 **Effect**: the background route posts mouse messages; Excel's fill handle reads the real cursor and button state, so it never sees a drag. Native cannot tell, so it reports success.
 
@@ -44,7 +44,7 @@ Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0
 
 **Repro**: a session where `GetForegroundWindow()` returns null (for example a remote or headless desktop). Any takeover fails with `InputFailed: cannot save the current foreground window`.
 
-**Server mitigation**: the error names the background routes that still work (`element_click` plus `type_text`, AX actions).
+**Server mitigation**: `prefer` tries background input when there is no previous foreground window to restore. `fallback` already tries background input first. If the app needs the foreground, use an accessibility action that can run in the background or ask the user to bring the target forward.
 
 **Native fix**: allow takeover without a window to hand focus back to, and report that focus was not handed back.
 
@@ -71,6 +71,8 @@ agy's session (no foreground window) measured 4010 ms for `element_press` on a `
 
 ## Chromium UI Automation Invoke can take the foreground (#39)
 
-Chrome for Testing 158.0.8127.107 ran an isolated `--app` behind scratch Notepad. The 19.3.0 addon refused `element_press` before sending an action.
+Chrome for Testing 158.0.8127.107 ran an isolated `--app` behind scratch Notepad. In the original check, the 19.3.0 addon refused `element_press` before sending an action.
 
 A direct UI Automation `InvokePattern.Invoke()` on the HTML button incremented its AX-visible counter from 1 to 2. The foreground HWND changed from Notepad to a Chrome-owned HWND during the call.
+
+**Server mitigation**: in `prefer` and `fallback`, paotui uses the window ID from the native refusal, verifies the target owns the foreground, and retries once. It hands focus back if the target still owns the foreground. In `refuse`, paotui does not activate the target.

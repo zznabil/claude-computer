@@ -37,6 +37,29 @@ test("explicit takeover refusal gives a route appropriate to the clicked element
 	}
 });
 
+test("#39 a foreground-only AX press in refuse mode does not activate the target", async () => {
+	class ChromiumSession extends Session {
+		async listWindows() {
+			return [{ id: "1", pid: 5 }, { id: "2", title: "Scratch", app: "Notepad", pid: 42, focused: true }];
+		}
+		async axPerform() {
+			throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+		}
+		async raiseWindow() {
+			assert.fail("Refuse mode must not activate the target");
+		}
+	}
+	useNative({ DesktopSession: ChromiumSession });
+	try {
+		await assert.rejects(callTool("element_press", { ref: "e1" }, { requestId: 1 }), { message:
+			"BackgroundUnavailable: Window 1 (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. " +
+			'Foreground is currently held by id 2 "Scratch" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
+		});
+	} finally {
+		await shutdown(10);
+	}
+});
+
 const wpfClickRefusal = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch.exe;;fixture]) drops background mouse_click events: " +
 	"WPF ignores posted pointer and text input, and posted keys unless it owns the foreground; no input was sent";
 

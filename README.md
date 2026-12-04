@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-C98A2B?labelColor=23140D" alt="License: MIT"></a>
 </p>
 
-**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time and tries the background first. It does not promise an uninterrupted desktop: see [When paotui interrupts](#when-paotui-interrupts). One dependency-free Node.js MCP server backed by [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Rust desktop addon — lists windows, takes screenshots, reads OS accessibility trees, sends background-first input, and accesses the clipboard on Windows, macOS and Linux.
+**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time and uses real pointer and keyboard input by default. See [When paotui interrupts](#when-paotui-interrupts). One dependency-free Node.js MCP server backed by [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Rust desktop addon — lists windows, takes screenshots, reads OS accessibility trees, sends input and accesses the clipboard on Windows, macOS and Linux.
 
 ## Quick start
 
@@ -38,17 +38,17 @@ On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0
 ## When paotui interrupts
 
 > [!IMPORTANT]
-> Background-first is not interruption-free. paotui interrupts you, and the agent using it, in the cases below.
+> Takeover is on by default. paotui can interrupt you and the agent using it.
 
 **You** (your screen, pointer and keyboard):
-- **Takeover**: under the default `takeover: fallback`, a call the app rejects in the background is rerun in the foreground. The target window comes to the front and gets real keyboard and pointer input, then focus goes back. Keys you type meanwhile can land in the wrong window. Windows' foreground lock can refuse this; paotui then tries twice more (after 250 ms and 750 ms).
+- **Takeover**: `prefer` tries real pointer and keyboard input first. If Windows refuses activation before sending input or has no foreground window to restore, it tries the background once. If the app cannot act in the background and Windows refused activation, it retries takeover after 250 ms and 750 ms. `fallback` tries background input first. Both modes also take over for foreground-only accessibility actions. Takeover brings the target forward and tries to hand focus back. Keys you type meanwhile can land in the wrong window.
 - **Front-window calls**: `desktop` and `display:*` targets drive your real pointer and keyboard. `raise_window`, `open_application` with `activate` or `reveal`, raise actions and `element_focus` (off macOS) bring windows forward. On macOS, reading a menu makes its window key.
 - **What the app does**: a press or keystroke can open dialogs, menus or new windows on your screen, as it would for you. `hold_keys` and `hold_mouse` hold input for up to 100 s.
 - **Requests to you**: the agent may ask you to unlock the screen, close a system picker that holds the foreground, approve OS permissions (macOS Screen Recording and Accessibility, Wayland RemoteDesktop) or approve tool calls.
 
 **The agent** (its calls fail, stop or wait):
 - **Escape**: a physical Escape during a takeover stops it, even one you press for your own reasons. The next input call returns `UserStopped`, and the agent must stop and report.
-- **Refusals**: with `takeover: refuse` (fewer interruptions for you), calls that need the foreground fail instead. A takeover refused three times by the foreground lock fails too. Locked sessions, UAC prompts and elevated windows block input.
+- **Refusals**: with `takeover: refuse`, calls that need takeover fail. If Windows blocks activation for a foreground-only action, it may need the user to bring the target forward. Locked sessions, UAC prompts and elevated windows block input.
 - **Waits and resets**: calls run one at a time. The first call waits for the one-time addon download (130–300 MB). A UI Automation call that hangs times out (`ax_timeout_ms`, 30 s), and the new session drops element refs and screenshot frames, so the agent must read them again.
 
 ## Screenshot cost
@@ -66,7 +66,7 @@ Each image has a short `Caption:` line in a text block. Full screenshot and `obs
 ## How it works
 
 <p align="center">
-  <img src="assets/how-it-works.svg" alt="How the agent sees and acts: Accessibility refs, Screenshot pixels, and Background-first input with Escape emergency stop" width="100%">
+  <img src="assets/how-it-works.svg" alt="How the agent sees and acts: accessibility refs, screenshot pixels, and input modes with Escape stop" width="100%">
 </p>
 
 ## Safety boundary
@@ -167,7 +167,7 @@ To update in `agy`, close running `agy` sessions first on Windows (so the open s
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `takeover` | `fallback` | `fallback`: briefly takes over when an app rejects background input, then hands focus back. `refuse`: never steals focus; refuses `takeover: true`, desktop/display input, `raise_window`, raise AX actions, `open_application` with `activate`/`reveal`, off-macOS `element_focus`, and (macOS) menu-opening calls. |
+| `takeover` | `prefer` | `prefer`: send real input first where supported; try background input if Windows refuses activation or has no foreground window to restore. `fallback`: try background input first, then take over if the background route is unavailable. Both take over when an accessibility action requires the foreground. `refuse`: never take over; refuses `takeover: true`, desktop/display input, `raise_window`, raise AX actions, `open_application` with `activate`/`reveal`, off-macOS `element_focus`, and (macOS) menu-opening calls. On tools with a `takeover` option, `false` requests background-only input for window targets. Desktop/display targets still send real input. |
 | `max_width` / `max_height` | `1366` / `768` | Maximum screenshot dimensions sent to the agent; input coordinates follow the delivered image. |
 | `image_max_edge` | `0` (off) | Env `PAOTUI_IMAGE_MAX_EDGE`. Caps either side of a delivered image, including explicit screenshot dimensions. AX pages reflow to fit, or return text when the cap is too small. |
 | `call_timeout_ms` | `120000` | Env: `PAOTUI_CALL_TIMEOUT_MS`. Cancels calls past deadline (`Timeout`). |
@@ -180,11 +180,11 @@ To update in `agy`, close running `agy` sessions first on Windows (so the open s
 <details>
 <summary><strong>Platform limits, OS permissions &amp; Windows foreground lock</strong></summary>
 
-- **Windows**: XAML/WinUI hosts (e.g. modern Notepad) ignore background keystrokes; `fallback` takes over briefly, `refuse` fails. Takeover is subject to Windows' foreground lock (`ForegroundLockTimeout`) and requires a foreground window to hand focus back to; many accessibility actions work in the background. Chromium and WebView2 can require the foreground for accessibility actions too. If Windows blocks activation or the addon refuses a foreground-only accessibility action, the reply identifies the foreground holder when available and asks the user to bring the target forward. An `element_press` or `menu_select` that opens a modal dialog returns once the dialog appears and names it (Win32 Invoke would block until the dialog closes). A keystroke that opens a dialog of the target app counts as sent, and the reply names the dialog. `element_set_value` falls back to clicking the field, select-all and typed keystrokes on classic Win32 edit and combo boxes that ignore the accessibility write. Some apps (Excel's fill handle, many canvases) ignore background drags: rerun once with `takeover: true`. Native limits the server cannot fix are listed in [docs/upstream-notes.md](docs/upstream-notes.md). Elevated/UAC/locked screens block input. `list_windows` returns `[]` when no top-level window is open and prefers exact app names over substrings.
+- **Windows**: Chromium (including Brave and WebView2), Electron, XAML/WinUI hosts (e.g. modern Notepad) and terminal hosts can ignore posted input. Use takeover for these apps. Chromium and WebView2 can also require the foreground for accessibility actions; `prefer` and `fallback` bring the target forward and retry when the addon confirms it sent nothing. Takeover needs a foreground window to hand focus back to and can fail when Windows blocks activation (`ForegroundLockTimeout`). A refusal identifies the foreground holder when available. An `element_press` or `menu_select` that opens a modal dialog returns once the dialog appears and names it (Win32 Invoke would block until the dialog closes). A keystroke that opens a dialog of the target app counts as sent, and the reply names the dialog. `element_set_value` falls back to clicking the field, select-all and typed keystrokes on classic Win32 edit and combo boxes that ignore the accessibility write. Some apps (Excel's fill handle, many canvases) ignore background drags: verify the drag, then rerun once with `takeover: true` if nothing changed. Native limits the server cannot fix are listed in [docs/upstream-notes.md](docs/upstream-notes.md). Elevated/UAC/locked screens block input. `list_windows` returns `[]` when no top-level window is open and prefers exact app names over substrings.
 - **macOS**: grant **Screen Recording** and **Accessibility** to the terminal/IDE running Claude Code or `agy`, then restart it. `element_select_text`, `open_application` with `app`/`reveal`, and window return on open are macOS-only.
-- **Linux**: X11 requires RandR/XTEST and AT-SPI. Wayland lacks per-window background input and `raise_window`, needs the ScreenCast portal + `libpipewire-0.3`, and requests RemoteDesktop permission. Only Windows was tested live for this release; macOS and Linux use the same addon and pass CI unit tests.
+- **Linux**: X11 requires RandR/XTEST and AT-SPI. Wayland lacks per-window background input and `raise_window`, needs the ScreenCast portal + `libpipewire-0.3`, and requests RemoteDesktop permission. The new takeover default has only been tested live on Windows, not macOS or Linux.
 - **Session &amp; scope**: one tool call runs at a time; element refs and screenshot frames live per server process (`reset_session` or restart drops them); graceful close runs on host disconnect / `SIGINT` / `SIGTERM`.
-- **Intentionally omitted from omp**: task-scoped `control.acquire`, the `computer.run` JS runner, omp-decided `foreground`/`always` takeover modes, the `computer.display` setting (pick a `display:<id>` target per call instead) and macOS `bringToCurrentSpace`.
+- **Intentionally omitted from omp**: task-scoped `control.acquire`, the `computer.run` JS runner, the `computer.display` setting (pick a `display:<id>` target per call instead) and macOS `bringToCurrentSpace`.
 
 </details>
 

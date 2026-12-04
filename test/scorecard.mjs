@@ -569,7 +569,7 @@ async function dragRun(name, col, takeover) {
 			const pt = (gx, gy) => ({ x: (gx - win.x) * sx, y: (gy - win.y) * sy });
 			const path = [pt(from.x + from.width - 2, from.y + from.height - 2), pt(to.x + to.width / 2, to.y + to.height - 3)];
 			await select(col + "1");
-			call = await ut.call("drag", { target: xl.id, path, ...(takeover ? { takeover: true } : {}) });
+			call = await ut.call("drag", { target: xl.id, path, takeover });
 		}
 	}
 	await sleep(400);

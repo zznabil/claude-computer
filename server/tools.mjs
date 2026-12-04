@@ -1,8 +1,5 @@
-// Tool catalogue and handlers. Behaviour follows oh-my-pi's `computer` Eval
-// prelude (packages/coding-agent/src/tools/computer/worker.ts, MIT): window
-// input runs in the background first; a call whose background route is
-// unavailable is rerun once in takeover (setting "fallback") or refused
-// (setting "refuse").
+// Tool catalogue and handlers. Window input uses takeover by default, with
+// background-first ("fallback") and no-takeover ("refuse") modes.
 
 import { createHash } from "node:crypto";
 import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
@@ -39,7 +36,7 @@ const obj = (properties, required = []) => ({ type: "object", properties, requir
 
 const TARGET = str(
 	'Window id from list_windows (a "window:<id>" prefix is accepted), "desktop", or "display:<id>" / "display:active" / "display:all". ' +
-		"Prefer a window id: window input runs in the background; desktop/display input drives the user's real pointer and keyboard.",
+		"Prefer a window id so the input stays scoped to that window; desktop/display input directly drives the user's pointer and keyboard.",
 );
 const REF = str('Element ref from ax_tree/ax_find, e.g. "e12".');
 const X = numb('x in pixels of the most recent FULL screenshot of the same target (not zoom pixels, not AX coordinates); with frame: "window", pixels from the window\'s top-left corner.');
@@ -48,7 +45,7 @@ const FRAME = str(
 );
 const Y = numb("y in the same frame as x.");
 const TAKEOVER_OPT = bool(
-	"Omit (default): background first; the server decides any takeover. true: activate the window and post real input now. false: background only, never take over.",
+	'Omit to follow the plugin setting ("prefer" uses real input first, "fallback" tries background input first, "refuse" disables takeover). Use true for reliable input in Chromium (including Brave), Electron, and terminal hosts when takeover is allowed. Takeover brings the window forward and can interrupt the user. For window targets, use false to request background-only input; desktop and display targets send real input.',
 );
 const KEYS = { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: 'Key chord, e.g. "ctrl+s", "enter", "ctrl+shift+p", or ["ctrl","s"].' };
 const POINTER = {
@@ -148,11 +145,19 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
  * wait: the action was delivered, and the blocked worker is abandoned.
  * Resolves to the report lines.
  */
-async function watchAction(ctx, label, targetId, action) {
+function watchAction(ctx, s, label, targetId, action, retryGuard = true, prepare) {
+	// Activation is outside the watch. Each native attempt takes a fresh baseline.
+	const run = () => watchNativeAction(ctx, s, label, targetId, action, prepare);
+	return retryGuard ? guardedAx(ctx, s, run) : run();
+}
+
+async function watchNativeAction(ctx, s, label, targetId, action, prepare) {
 	const probe = await getProbe(ctx);
 	const before = await snapshotWindows(probe);
+	if (prepare) await prepare(before);
 	const pid = before?.find(w => w.id === targetId)?.pid;
 	const opened = async () => openedSince(before, await snapshotWindows(probe), pid);
+	checkInputReady(ctx, s);
 	let outcome;
 	const done = Promise.resolve()
 		.then(action)
@@ -177,10 +182,11 @@ async function watchAction(ctx, label, targetId, action) {
 			RECYCLED,
 		];
 	}
+	const message = outcome.ok ? "" : outcome.error?.message ?? String(outcome.error);
+	if (AX_FOREGROUND_REFUSED.test(message)) throw outcome.error;
 	const found = await opened();
 	if (outcome.ok) return found.length ? [label, `new window: ${describeOpened(found)}`] : [label];
-	const message = outcome.error?.message ?? String(outcome.error);
-	if (!found.length || AX_FOREGROUND_REFUSED.test(message)) throw outcome.error;
+	if (!found.length) throw outcome.error;
 	if (pid !== undefined && /UI Automation failed|AxUnconfirmed|did not reply/.test(message)) {
 		await dropSession("main", 300);
 		return [
@@ -302,7 +308,8 @@ async function windowWatch(ctx, target) {
 }
 
 async function openedByTakeover(ctx, target, message) {
-	if (!/foreground changed during takeover/.test(message) || target === "element" || isScreen(target)) return undefined;
+	if (ctx.inputStepsSent || ctx.inputStepsRemaining > 1 ||
+		!/foreground changed during takeover/.test(message) || target === "element" || isScreen(target)) return undefined;
 	const list = await snapshotWindows(await getProbe(ctx));
 	const pid = list?.find(w => String(w.id) === String(target))?.pid;
 	const front = list?.find(w => w.focused);
@@ -320,10 +327,12 @@ const openedReply = (method, front, why) => [
 ];
 
 /** Windows' foreground lock can refuse a takeover activation for a moment (recent user input, another app's focus request). Nothing was sent then. */
-const ACTIVATE_REFUSED = /refused to activate the exact target window (\d+)[^\n]*no input was sent/;
+const ACTIVATE_REFUSED = /^InputFailed: Windows refused to activate the exact target window (\d+); no input was sent$/;
+const NO_FOREGROUND = /^InputFailed: (?:cannot save the current foreground window(?:; no input was sent)?|the previous foreground window is unavailable; no input was sent)$/;
 /** Windows' foreground lock can also refuse raise_window; raise_window sends no input. */
 const RAISE_REFUSED = /refused to raise window[^\n]*foreground lock/;
-/** The native AX guard refuses before calling the UI Automation provider. */
+// Win32 19.3.0 guards UIA presses and value writes before pattern dispatch.
+// menu_select resolves the existing menu without opening it, then guards before dispatching the command.
 const AX_FOREGROUND_REFUSED = /^BackgroundUnavailable: window (\d+)( \([^\r\n]*\))? can take foreground during UI Automation actions; no action was sent; use coordinate input instead$/;
 const WPF_CLICK_REFUSED = /^BackgroundUnavailable: window (\d+)(?: \([^\r\n]*\))? drops background mouse_click events: WPF ignores posted [^\r\n]*; no input was sent$/;
 const FOREGROUND_ONLY_INPUT = /\b(?:Chrome_WidgetWin(?:_\d+)?|Chromium|WebView2)\b|Gecko element needs system keystrokes|focusing it would bring the window to the front/i;
@@ -379,7 +388,7 @@ async function wpfNonInvokableRecovery(s, args, hit, target) {
 		if (parent?.ref && parent.enabled && parent.actions?.includes("press"))
 			return `${reason} Use element_press on its clickable ancestor ${parent.ref}.`;
 	}
-	if (TAKEOVER === "fallback" && s.capabilities.takeover) return `${reason} Retry the click with takeover: true.`;
+	if (TAKEOVER !== "refuse" && s.capabilities.takeover) return `${reason} Retry the click with takeover: true.`;
 	return `${reason} Ask the user to click manually in the target window.`;
 }
 
@@ -416,7 +425,7 @@ async function wpfClickBlocker(s, args, targetId, windows) {
 }
 
 /** Give one recovery step when the action needs the foreground and sent nothing. */
-async function foregroundUnblock(ctx, targetId, { manual = false, wpfClick } = {}) {
+async function foregroundUnblock(ctx, targetId, { manual = false, wpfClick, background = false } = {}) {
 	if (manual && targetId === undefined)
 		return " The target window could not be identified. Ask the user to perform the action manually.";
 	if (wpfClick && (!wpfClick.args || !plainPrimaryClick(wpfClick.args)))
@@ -431,35 +440,38 @@ async function foregroundUnblock(ctx, targetId, { manual = false, wpfClick } = {
 			: " The target is now in the foreground. Retry this action once.";
 	}
 	const blocker = holder ? `Foreground is currently held by ${describeWindow(holder)}.` : "The foreground holder is unavailable in list_windows.";
-	return ` ${blocker} ${manual ? "Ask the user to perform the action manually in the target window." : "Ask the user to bring the target window to the foreground."}`;
+	const next = manual ? "Ask the user to perform the action manually in the target window."
+		: background ? "Try takeover: false if the app accepts background input. Otherwise ask the user to bring the target window to the foreground."
+		: "Ask the user to bring the target window to the foreground.";
+	return ` ${blocker} ${next}`;
 }
 
-async function axForegroundRefusal(ctx, message) {
+async function axForegroundRefusal(ctx, message, backgroundOnly = false) {
 	const match = AX_FOREGROUND_REFUSED.exec(message);
 	if (!match) return undefined;
 	const [, id, windowClass = ""] = match;
-	return new Error(`${BG}Window ${id}${windowClass} must be in the foreground for this UI Automation action. No action was sent.${await foregroundUnblock(ctx, id)}`);
+	const mode = backgroundOnly ? " This call selected background-only input." : "";
+	return new Error(`${BG}Window ${id}${windowClass} must be in the foreground for this UI Automation action. No action was sent.${mode}${await foregroundUnblock(ctx, id)}`);
 }
 
 /** send() in takeover (or raise_window), retried after a pause when Windows refused the activation and nothing was sent. Notes each retry. */
-async function sendActivating(s, send, opts, notes, pattern = ACTIVATE_REFUSED) {
-	for (let i = 0; ; i++) {
+async function sendActivating(s, send, opts, notes, pattern = ACTIVATE_REFUSED, attempt = 0) {
+	for (let i = attempt; ; i++) {
+		if (i) {
+			await sleep(ACTIVATE_RETRY_MS[i - 1]);
+			checkEscape(s);
+		}
 		try {
 			const result = await send(opts);
-			if (i) notes.push(`Windows refused to bring the window forward ${i === 1 ? "once" : `${i} times`}; the retry worked`);
+			if (i) notes?.push(`Windows refused to bring the window forward ${i === 1 ? "once" : `${i} times`}; the retry worked`);
 			return result;
 		} catch (error) {
 			if (i >= ACTIVATE_RETRY_MS.length || !pattern.test(error?.message ?? String(error))) throw error;
-			await sleep(ACTIVATE_RETRY_MS[i]);
-			checkEscape(s);
 		}
 	}
 }
 
-/**
- * Send one input call: background first; on BackgroundUnavailable (raised only
- * before anything was sent) rerun once in takeover under "fallback".
- */
+/** Prefer real input, but try background after a Windows activation failure that sent nothing. */
 async function input(ctx, s, method, target, opts, send, clickArgs) {
 	checkEscape(s);
 	const screen = target !== "element" && isScreen(target);
@@ -467,18 +479,64 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 		if (opts.takeover === true) refuse(`${method} with takeover: true`, "take the user's keyboard and pointer");
 		if (screen) refuse(`${method} on ${target}`, "drive the user's real pointer and keyboard");
 	}
+	const prefer = !screen && opts.takeover === undefined && TAKEOVER === "prefer" && s.capabilities.takeover;
 	const notes = [];
 	const watch = target !== "element" && !screen ? await windowWatch(ctx, target) : undefined;
 	let result;
+	let refusedWindow;
+	let backgroundReason;
 	try {
-		result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
+		if (prefer) {
+			const original = opts;
+			const stepsBefore = ctx.inputStepsSent ?? 0;
+			opts = { ...opts, takeover: true, returnFocus: true };
+			try {
+				result = await send(opts);
+			} catch (error) {
+				const message = error?.message ?? "";
+				refusedWindow = ACTIVATE_REFUSED.exec(message)?.[1];
+				backgroundReason = refusedWindow ? "Windows refused takeover"
+					: NO_FOREGROUND.test(message) ? "there was no previous foreground window to restore" : undefined;
+				if (!backgroundReason) throw error;
+				checkInputReady(ctx, s);
+				const takeoverOpts = opts;
+				const backgroundStart = ctx.inputStepsSent ?? 0;
+				opts = { ...original, takeover: false };
+				try {
+					result = await send(opts);
+					const route = backgroundStart > stepsBefore
+						? "used takeover for earlier steps, then finished in the background" : "ran in the background";
+					notes.push(`${method} ${route} because ${backgroundReason}`);
+				} catch (backgroundError) {
+					if (!refusedWindow || !backgroundError?.message?.startsWith(BG)) throw backgroundError;
+					const usedBackground = (ctx.inputStepsSent ?? 0) > backgroundStart;
+					opts = takeoverOpts;
+					// The initial takeover already failed; only its two delayed retries remain.
+					result = await sendActivating(s, retryOpts => {
+						checkInputReady(ctx, s);
+						return send(retryOpts);
+					}, opts, notes, ACTIVATE_REFUSED, 1);
+					const route = usedBackground
+						? "used takeover and background input, then finished in takeover"
+						: "ran in takeover after the background route was unavailable";
+					notes.push(`${method} ${route}; ${describeFocusReturn(result?.focusReturn ?? result)}`);
+				}
+			}
+		} else {
+			result = opts.takeover === true ? await sendActivating(s, send, opts, notes) : await send(opts);
+		}
 	} catch (error) {
 		const msg = error?.message ?? String(error);
 		const axGuard = AX_FOREGROUND_REFUSED.test(msg);
-		// A background click can try UI Automation first. For a visible native control,
-		// the guard confirms nothing was sent, so the permitted coordinate takeover can still run.
-		if (axGuard && !((method === "click" || method === "element_click") && !FOREGROUND_ONLY_INPUT.test(msg)
-			&& opts.takeover === undefined && TAKEOVER === "fallback" && s.capabilities.takeover)) throw error;
+		// A foreground-only AX guard confirms the current step sent nothing.
+		if (axGuard && (opts.takeover !== undefined || TAKEOVER !== "fallback" || !s.capabilities.takeover)) {
+			if (opts.takeover === false && !backgroundReason && !screen) throw await axForegroundRefusal(ctx, msg, true);
+			throw error;
+		}
+		if (backgroundReason && msg.startsWith(BG)) {
+			const windowId = refusedWindow ?? (target === "element" ? /\bwindow (\d+)\b/.exec(msg)?.[1] : target);
+			throw new Error(`${msg}. Takeover could not start because ${backgroundReason}; this action has no background route.${await foregroundUnblock(ctx, windowId)}`);
+		}
 		const wpfRefusal = WPF_CLICK_REFUSED.exec(msg);
 		if (msg.startsWith(BG) && (wpfRefusal || FOREGROUND_ONLY_INPUT.test(msg)) && (opts.takeover === false || TAKEOVER === "refuse" || !s.capabilities.takeover)) {
 			const windowId = wpfRefusal?.[1] ?? /\bwindow (\d+)\b/.exec(msg)?.[1];
@@ -502,14 +560,21 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 				throw new Error(`${msg}. Without a screenshot, pass frame: "window" with pixels from the window's top-left corner, or use element_click.`);
 			const refused = ACTIVATE_REFUSED.exec(msg);
 			if (opts.takeover === true && refused) {
-				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx, refused[1])}`);
+				const prior = backgroundReason ? " The background route was also unavailable." : "";
+				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${prior}${await foregroundUnblock(ctx, refused[1], { background: TAKEOVER === "prefer" && !backgroundReason })}`);
+			}
+			if (opts.takeover === true && NO_FOREGROUND.test(msg)) {
+				const next = method === "element_set_value" ? "Ask the user to bring the target window forward."
+					: "Try takeover: false if the app accepts background input. Otherwise ask the user to bring the target window forward.";
+				throw new Error(`${msg}. Takeover needs a foreground window to hand focus back to. ${next}`);
 			}
 			throw error;
 		}
 		if (TAKEOVER === "refuse")
 			throw new Error(`${msg}; the plugin's takeover setting is "refuse", so no takeover happened`);
 		if (!s.capabilities.takeover) throw new Error(`${msg}; this backend has no takeover, so no takeover happened`);
-		const why = axGuard ? "the background click's accessibility action requires the foreground"
+		const why = axGuard ? (method === "click" || method === "element_click"
+			? "the background click's accessibility action requires the foreground" : "the accessibility action requires the foreground")
 			: msg.slice(BG.length).replace(/(?:;|,? so) (?:nothing|no input) was sent$/, "");
 		try {
 			result = await sendActivating(s, send, { ...opts, takeover: true, returnFocus: true }, notes);
@@ -522,10 +587,10 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 			if (refused) {
 				throw new Error(`${m} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx, refused[1])}`);
 			}
-			if (/cannot save the current foreground window/.test(m) && (axGuard || FOREGROUND_ONLY_INPUT.test(why))) {
+			if (NO_FOREGROUND.test(m) && (axGuard || FOREGROUND_ONLY_INPUT.test(why))) {
 				throw new Error(`${m}. No window is in the foreground to hand focus back to. Ask the user to bring the target window to the foreground.`);
 			}
-			const hint = /cannot save the current foreground window/.test(m)
+			const hint = NO_FOREGROUND.test(m)
 				? /XAML hosts/.test(why)
 					? " No window is in the foreground, and this XAML window takes keys only from the foreground; its menus need the foreground too, so element_press on them fails as well. Set text with element_set_value; for keystrokes or menu commands, ask the user."
 				: method === "element_set_value"
@@ -534,13 +599,7 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 				: "";
 			throw new Error(`${m} (${method} fell back to takeover because ${why}, and the takeover failed.${hint})`);
 		}
-		const focus = result?.focusReturn ?? result;
-		const where =
-			focus?.handedBack === true ? "focus was handed back to the app that was in front before"
-			: focus?.previousPid !== undefined && focus.previousPid === focus.frontPid ? "the app in front before is still in front"
-			: focus?.frontPid !== undefined ? `pid ${focus.frontPid} is now in front (before: pid ${focus.previousPid ?? "unknown"})`
-			: "where focus ended was not confirmed";
-		notes.push(`${method} ran in takeover because ${why}; ${where}`);
+		notes.push(`${method} ran in takeover because ${why}; ${describeFocusReturn(result?.focusReturn ?? result)}`);
 		opts = { ...opts, takeover: true };
 	}
 	if (method === "drag" && opts.takeover !== true)
@@ -558,6 +617,17 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 	return [text([`${method}: sent`, ...notes].join("\n") + "\nVerify the effect with screenshot changes: true or ax_tree.")];
 }
 
+function describeFocusReturn(focus) {
+	return focus?.handedBack === true ? "focus was handed back to the app that was in front before"
+		: focus?.stayedOnTarget === true ? `focus stayed on the target window (pid ${focus.frontPid}); it was not handed back`
+		: focus?.previousPid !== undefined && focus.previousPid === focus.frontPid ? "the app in front before is still in front"
+		: focus?.frontPid !== undefined ? `pid ${focus.frontPid} is now in front (before: pid ${focus.previousPid ?? "unknown"})`
+		: "where focus ended was not confirmed";
+}
+
+const axTakeoverNote = ctx =>
+	`${ctx.name} ran in takeover because the accessibility action requires the foreground; ${describeFocusReturn(ctx.axTakeover)}`;
+
 /**
  * A send for input() that types text with each "\t" as a Tab key press. Steps
  * already sent are not repeated when input() reruns the call in takeover: a
@@ -567,21 +637,26 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
  * (round 6, item I: "rice" for "Price", about 1 in 50).
  */
 const TAB_SETTLE_MS = 100;
-function tabbed(value, sendText, sendTab) {
+function tabbed(ctx, value, sendText, sendTab) {
 	const tab = before => async opts => {
 		const result = await sendTab(opts);
 		if (before) await sleep(TAB_SETTLE_MS);
 		return result;
 	};
-	return stepped(value.split("\t").flatMap((part, i) => [...(i ? [tab(!!part)] : []), ...(part ? [opts => sendText(part, opts)] : [])]));
+	return stepped(ctx, value.split("\t").flatMap((part, i) => [...(i ? [tab(!!part)] : []), ...(part ? [opts => sendText(part, opts)] : [])]));
 }
 
-/** A send for input() that runs steps in order; a takeover rerun resumes at the step that sent nothing. */
-function stepped(steps) {
+/** Send each step at most once, even when the next step changes delivery mode. */
+function stepped(ctx, steps) {
 	let done = 0;
 	return async opts => {
 		let result;
-		for (; done < steps.length; done++) result = (await steps[done](opts)) ?? result;
+		for (; done < steps.length; done++) {
+			ctx.inputStepsRemaining = steps.length - done;
+			result = (await steps[done](opts)) ?? result;
+			ctx.inputStepsSent = (ctx.inputStepsSent ?? 0) + 1;
+		}
+		ctx.inputStepsRemaining = 0;
 		return result;
 	};
 }
@@ -753,53 +828,86 @@ async function browserWindow(ctx, s, ref, attributes) {
 }
 
 /** Check the HWND and PID before input. Takeover also requires that exact window to own foreground. */
-async function withBrowserWindow(ctx, s, engine, { probe, target, owner }, opts, send) {
+async function withExactWindow(ctx, s, label, { probe, target, owner }, takeover, send, onTakeover) {
 	if (!owner)
-		throw new Error(`InputFailed: the ${engine} element's window could not be identified; no input was sent. Find the element again in its window.`);
+		throw new Error(`InputFailed: ${label} could not be identified; no input was sent. Find the element again in its window.`);
 	const current = await snapshotWindows(probe);
 	const window = current?.find(w => exactWindow(w, owner));
 	if (!window)
-		throw new Error(`InputFailed: the ${engine} element's window is no longer available; no input was sent. Find the element again in its window.`);
+		throw new Error(`InputFailed: ${label} is no longer available; no input was sent. Find the element again in its window.`);
 	const previous = current.find(w => w.focused);
-	if (opts.takeover === true && !previous)
-		throw new Error(`InputFailed: Windows reports no foreground window; no input was sent. Bring the target window to the foreground and retry ${ctx.name}.`);
-	const activate = opts.takeover === true && !exactWindow(previous, owner);
-	let raised = false;
+	if (takeover && !previous)
+		throw new Error("InputFailed: the previous foreground window is unavailable; no input was sent");
+	const activate = takeover && !exactWindow(previous, owner);
+	let focusReturn;
 	let result;
-	let front;
 	try {
 		if (activate) {
 			checkInputReady(ctx, s);
 			try {
 				await s.raiseWindow(target);
-				raised = true;
+				focusReturn = { previousPid: previous.pid };
+				onTakeover?.(focusReturn);
 			} catch (error) {
 				if (!RAISE_REFUSED.test(error?.message ?? "")) throw error;
 				throw new Error(`InputFailed: Windows refused to activate the exact target window ${target}; no input was sent`);
 			}
 		}
-		const win = opts.takeover === true ? (await snapshotWindows(probe))?.find(w => w.focused) : window;
+		const win = takeover ? (await snapshotWindows(probe))?.find(w => w.focused) : window;
 		if (!exactWindow(win, owner))
-			throw new Error(`InputFailed: the ${engine} element's window lost foreground; no input was sent. Bring it forward and retry ${ctx.name}.`);
+			throw new Error(`InputFailed: ${label} lost foreground; no input was sent. Bring it forward and retry ${ctx.name}.`);
 		result = await send(target, win);
 	} finally {
-		if (raised && !ctx.over) {
+		if (focusReturn && !ctx.over) {
 			const now = await snapshotWindows(probe);
-			front = now?.find(w => w.focused);
+			let front = now?.find(w => w.focused);
 			if (!ctx.over && exactWindow(front, owner) && now.some(w => exactWindow(w, previous))) {
 				await s.raiseWindow(String(previous.id)).catch(() => {});
 				front = (await snapshotWindows(probe))?.find(w => w.focused);
 			}
+			focusReturn.handedBack = exactWindow(front, previous);
+			focusReturn.stayedOnTarget = exactWindow(front, owner);
+			focusReturn.frontPid = front?.pid;
 		}
 	}
-	return raised ? { ...result, focusReturn: { handedBack: exactWindow(front, previous), previousPid: previous.pid, frontPid: front?.pid } } : result;
+	return focusReturn && !onTakeover ? { ...result, focusReturn } : result;
+}
+
+/** Retry only a native AX guard that confirms the action was not sent. */
+async function guardedAx(ctx, s, action) {
+	try {
+		return await action();
+	} catch (error) {
+		if (TAKEOVER === "refuse" || !s.capabilities.takeover) throw error;
+		const target = AX_FOREGROUND_REFUSED.exec(error?.message ?? "")?.[1];
+		if (!target) throw error;
+		const probe = await getProbe(ctx);
+		const windows = await snapshotWindows(probe);
+		const owner = windows?.find(w => String(w.id) === target);
+		if (owner?.pid === undefined) throw error;
+		const window = { probe, target, owner };
+		const send = () => withExactWindow(ctx, s, "the UI Automation window", window, true, () => {
+			checkInputReady(ctx, s);
+			return action();
+		}, focus => { ctx.axTakeover = focus; });
+		try {
+			return await sendActivating(s, send);
+		} catch (retry) {
+			const msg = retry?.message ?? String(retry);
+			if (ACTIVATE_REFUSED.test(msg))
+				throw new Error(`${msg} (Windows' foreground lock refused it ${ACTIVATE_RETRY_MS.length + 1} times in a row).${await foregroundUnblock(ctx, target)}`);
+			if (NO_FOREGROUND.test(msg))
+				throw new Error(`${msg}. Takeover needs a foreground window to hand focus back to. Ask the user to bring the target window forward.`);
+			throw retry;
+		}
+	}
 }
 
 async function clickBrowserElement(ctx, s, ref, attributes, engine, browser, opts) {
 	const gecko = engine === "Gecko";
 	const disabled = gecko ? GECKO_DISABLED : DISABLED_CLICK;
 	const noPoint = gecko ? "InputFailed: no checked pointer point reaches the Gecko element. Ask the user to click the intended control manually." : UNCOVER_CLICK;
-	return withBrowserWindow(ctx, s, engine, browser, opts, async (target, win) => {
+	return withExactWindow(ctx, s, `the ${engine} element's window`, browser, opts.takeover === true, async (target, win) => {
 		const node = await s.axNode(ref);
 		if (node.enabled === false) throw new Error(disabled);
 		const bounds = intersectRects(node, win);
@@ -822,11 +930,11 @@ async function clickBrowserElement(ctx, s, ref, attributes, engine, browser, opt
 	});
 }
 
-async function requireGeckoForeground({ owner, probe }, action) {
+async function requireGeckoForeground({ owner, probe }, action, windows) {
 	if (!owner)
 		throw new Error("InputFailed: the Gecko element's window could not be identified. Find the element again in its window.");
 	if (TAKEOVER !== "refuse") return;
-	const holder = (await snapshotWindows(probe))?.find(w => w.focused);
+	const holder = (windows ?? await snapshotWindows(probe))?.find(w => w.focused);
 	if (exactWindow(holder, owner)) return;
 	const foreground = holder ? ` Foreground is currently held by ${describeWindow(holder)}.` : "";
 	throw new Error(`${BG}Gecko's accessibility ${action} can bring its window to the foreground. The plugin's takeover setting is "refuse".${foreground} Ask the user to bring ${describeWindow(owner)} to the foreground before retrying.`);
@@ -846,6 +954,20 @@ function checkValueWriteStop(ctx, s) {
 	checkEscape(s, !!ctx.valueWriteStarted, false);
 	if (ctx.cancelled)
 		throw valueWriteCancelled(!!ctx.valueWriteStarted);
+}
+
+function writeAxValue(ctx, s, ref, value) {
+	return guardedAx(ctx, s, async () => {
+		checkValueWriteStop(ctx, s);
+		if (ctx.over || performance.now() >= ctx.deadline) throw valueWriteCancelled(false);
+		ctx.valueWriteStarted = true;
+		try {
+			await s.axSetValue(ref, value);
+		} catch (error) {
+			if (AX_FOREGROUND_REFUSED.test(error?.message ?? "")) ctx.valueWriteStarted = false;
+			throw error;
+		}
+	});
 }
 
 async function confirmBrowserValue(ctx, s, ref, attributes, value) {
@@ -873,18 +995,14 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 		throw new Error(unsupported);
 
 	if (gecko) await requireGeckoForeground(await browserWindow(ctx, s, ref, attributes), "value write");
-	checkValueWriteStop(ctx, s);
-	if (ctx.over || performance.now() >= ctx.deadline)
-		throw valueWriteCancelled(false);
-	ctx.valueWriteStarted = true;
 	ctx.browserWriteEngine = engine;
 	try {
-		await s.axSetValue(ref, value);
+		await writeAxValue(ctx, s, ref, value);
 	} catch (error) {
 		const message = error?.message ?? String(error);
 		if (INPUT_STOP.test(message)) throw error;
 		checkValueWriteStop(ctx, s);
-		if (AX_FOREGROUND_REFUSED.test(message) || WORKER_STUCK.test(message)) throw error;
+		if (!ctx.valueWriteStarted || WORKER_STUCK.test(message)) throw error;
 		if (/^AxFailed: UI Automation failed: Cannot call SetValue on read[- ]only value/i.test(message)) {
 			if (!protectedField && node.value === value) {
 				const matches = await confirmBrowserValue(ctx, s, ref, attributes, value);
@@ -957,7 +1075,7 @@ async function typeInGecko(ctx, s, ref, value, attributes, opts) {
 	return input(ctx, s, "element_type", "element", opts, async send => {
 		if (send.takeover !== true || !s.capabilities.takeover)
 			throw new Error(`${BG}${browser.target ? `window ${browser.target}'s` : "the"} Gecko element needs system keystrokes; nothing was sent`);
-		return withBrowserWindow(ctx, s, "Gecko", browser, send, async (target, win) => {
+		return withExactWindow(ctx, s, "the Gecko element's window", browser, true, async (target, win) => {
 			const refusal = "InputFailed: Gecko did not focus the requested element. Ask the user to type into the intended field manually.";
 			checkInputReady(ctx, s);
 			await s.axFocus(ref).catch(() => { throw new Error(refusal); });
@@ -1593,7 +1711,7 @@ const TOOLS = [
 	tool(
 		"click",
 		"Click",
-		"Click at screenshot pixels in a target window (background first; a takeover brings the window to the front and sends real input).",
+		"Click at screenshot pixels in a target window. Takeover brings the window forward and sends real pointer input.",
 		obj({ target: TARGET, x: X, y: Y, frame: FRAME, ...POINTER }, ["target", "x", "y"]),
 		ACT,
 		async (a, ctx) => {
@@ -1663,7 +1781,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			return input(ctx, s, "type_text", a.target, pick(a, ["takeover"]), tabbed(a.text, (t, opts) => s.typeText(a.target, t, opts), opts => s.keyChord(a.target, ["tab"], opts)));
+			return input(ctx, s, "type_text", a.target, pick(a, ["takeover"]), tabbed(ctx, a.text, (t, opts) => s.typeText(a.target, t, opts), opts => s.keyChord(a.target, ["tab"], opts)));
 		},
 	),
 	tool(
@@ -1720,7 +1838,7 @@ const TOOLS = [
 	tool(
 		"element_press",
 		"Press element",
-		'Perform an accessibility action on an element: default "press"; others from ax_element actions (e.g. "showMenu", "increment"). With menu, choose that item path in the menu the action opens. Some Windows controls require their window to be in the foreground.',
+		'Perform an accessibility action on an element: default "press"; others from ax_element actions (e.g. "showMenu", "increment"). With menu, choose that item path in the menu the action opens. When a Windows control requires the foreground, the server takes over if its setting allows.',
 		obj({ ref: REF, action: str('Action name (default "press").'), menu: strs("Menu item path to choose.") }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
@@ -1750,13 +1868,10 @@ const TOOLS = [
 				browser = await browserWindow(ctx, s, a.ref, attributes);
 			}
 			const target = gecko ? browser.target : refTargets.get(a.ref);
-			const lines = await watchAction(ctx, `${a.action ?? "press"} performed on ${a.ref}`, target, async () => {
-				if (browser) {
-					await requireGeckoForeground(browser, "press");
-					checkInputReady(ctx, s);
-				}
-				return s.axPerform(a.ref, action, a.menu);
-			});
+			// Win32 19.3.0 does not support an AX press with a menu path. Never replay a combined opener and menu selection.
+			const prepare = browser && (windows => requireGeckoForeground(browser, "press", windows));
+			const lines = await watchAction(ctx, s, `${a.action ?? "press"} performed on ${a.ref}`, target,
+				() => s.axPerform(a.ref, action, a.menu), a.menu === undefined, prepare);
 			if (!lines.includes(RECYCLED)) lines.push("Verify with a fresh read.");
 			return [text(lines.join("\n"))];
 		},
@@ -1764,7 +1879,7 @@ const TOOLS = [
 	tool(
 		"element_set_value",
 		"Set element value",
-		"Set an element's value through accessibility (text fields, sliders, pickers) without keystrokes. When the accessibility write does not stick (classic Win32 edit and combo boxes), it selects the field's text and types the value instead, then reads it back.",
+		"Set an element's value through accessibility (text fields, sliders, pickers) without keystrokes. On Windows, the server takes over for a foreground-only write when permitted. If a classic Win32 edit or combo box ignores the accessibility write, it selects and types the value, then reads it back.",
 		obj({ ref: REF, value: { type: ["string", "number"], description: "New value." } }, ["ref", "value"]),
 		ACT,
 		async (a, ctx) => {
@@ -1781,10 +1896,8 @@ const TOOLS = [
 			const role = await roleFor(s, a.ref);
 			checkValueWriteStop(ctx, s);
 			if (role === "AXPopUpButton") refuseControlMenu(s, "element_set_value", role);
-			if (ctx.over || performance.now() >= ctx.deadline) throw valueWriteCancelled(false);
-			ctx.valueWriteStarted = true;
 			try {
-				await s.axSetValue(a.ref, value);
+				await writeAxValue(ctx, s, a.ref, value);
 				return [text(`value set on ${a.ref}; verify with ax_element`)];
 			} catch (error) {
 				const why = error?.message ?? String(error);
@@ -1795,16 +1908,16 @@ const TOOLS = [
 				// Click the field, then send keystrokes to its window: AX insertion is the write that did not stick.
 				const win = refTargets.get(a.ref);
 				let [sent] = win
-					? await input(ctx, s, "element_set_value", win, {}, stepped([
+					? await input(ctx, s, "element_set_value", win, {}, stepped(ctx, [
 							opts => s.axClick(a.ref, opts),
 							opts => s.keyChord(win, all, opts),
 							opts => s.typeText(win, value, opts),
 						]), a)
-					: await input(ctx, s, "element_set_value", "element", {}, stepped([opts => s.axKeyChord(a.ref, all, opts), opts => s.axType(a.ref, value, opts)]));
+					: await input(ctx, s, "element_set_value", "element", {}, stepped(ctx, [opts => s.axKeyChord(a.ref, all, opts), opts => s.axType(a.ref, value, opts)]));
 				let now = (await s.axNode(a.ref))?.value;
 				// Classic Win32 RefEdit/Edit controls (e.g. Excel Data Validation Source) ignore Ctrl+A and append; select with End -> Shift+Home -> Backspace.
 				if (!same(now, value) && win && !quartz(s)) {
-					[sent] = await input(ctx, s, "element_set_value", win, {}, stepped([
+					[sent] = await input(ctx, s, "element_set_value", win, {}, stepped(ctx, [
 						opts => s.keyChord(win, ["end"], opts),
 						opts => s.keyChord(win, ["shift", "home"], opts),
 						opts => s.keyChord(win, ["backspace"], opts),
@@ -1891,7 +2004,7 @@ const TOOLS = [
 				const plain = plainPrimaryClick(o) && o.takeover === undefined;
 				if (!plain || !/occluded or outside the exact target/.test(error?.message ?? "")) throw error;
 				const label = `element_click on ${a.ref}: its centre is covered or outside its window, so the element was pressed through accessibility instead`;
-				const lines = await watchAction(ctx, label, refTargets.get(a.ref), () => s.axPerform(a.ref, "press"));
+				const lines = await watchAction(ctx, s, label, refTargets.get(a.ref), () => s.axPerform(a.ref, "press"));
 				return [text(`${lines.join("\n")}\nVerify with a fresh read.`)];
 			}
 		},
@@ -1936,20 +2049,20 @@ const TOOLS = [
 	tool(
 		"menu_select",
 		"Select menu command",
-		'Select an enabled, unambiguous native menu command, e.g. ["File", "Export…"]. Missing/disabled/ambiguous paths fail.',
+		'Select an enabled, unambiguous native menu command, e.g. ["File", "Export…"]. Missing, disabled or ambiguous paths fail. On Windows, the server takes over for a foreground-only command when permitted.',
 		obj({ target: TARGET, path: strs("Menu path.") }, ["target", "path"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			checkEscape(s);
-			const lines = await watchAction(ctx, `selected ${a.path.join(" > ")}`, a.target, () => s.menuSelect(a.target, a.path));
+			const lines = await watchAction(ctx, s, `selected ${a.path.join(" > ")}`, a.target, () => s.menuSelect(a.target, a.path));
 			return [text(lines.join("\n"))];
 		},
 	),
 	tool(
 		"raise_window",
 		"Raise window",
-		"Bring a window to the front and give it the user's keyboard. Some Windows controls, including Chromium and WebView2, require the foreground. Ask the user to bring the target forward when input is refused.",
+		"Bring a window to the front and give it the user's keyboard. Use when the window itself needs to be raised; prefer and fallback already take over for foreground-only actions when permitted.",
 		obj({ id: str('Window id ("window:<id>" accepted).'), target: str("Alias of id.") }),
 		ACT,
 		async (a, ctx) => {
@@ -2095,6 +2208,7 @@ async function execute(entry, name, rawArgs, call) {
 	const budget = base + extraMs;
 	const ctx = { name, budget, deadline: performance.now() + budget, used: new Set(), over: false,
 		get cancelled() { return call.cancelled; } };
+	call.context = ctx;
 	const after = entry.def.annotations.readOnlyHint
 		? "It only reads, so nothing was sent."
 		: "Input may have been partly delivered: inspect the target before retrying.";
@@ -2155,6 +2269,7 @@ async function execute(entry, name, rawArgs, call) {
 			if ("refreshEscapeStops" in ctx.valueWriteSession) await ctx.valueWriteSession.refreshEscapeStops();
 			checkValueWriteStop(ctx, ctx.valueWriteSession);
 		}
+		if (ctx.axTakeover) content.push(text(axTakeoverNote(ctx)));
 		return { content };
 	} catch (error) {
 		const message = error?.message ?? String(error);
@@ -2229,7 +2344,18 @@ export function callTool(name, args, { requestId }) {
 		},
 	};
 	calls.set(key, call);
-	const run = () => execute(entry, name, args, call);
+	const run = () => execute(entry, name, args, call).catch(error => {
+		const ctx = call.context;
+		if (!ctx?.inputStepsSent && !ctx?.axTakeover) throw error;
+		const failure = error instanceof Error ? error : new Error(String(error));
+		if (ctx.inputStepsSent) {
+			const progress = ctx.inputStepsRemaining ? "Partial delivery" : "Input already sent";
+			failure.message = failure.message.replace(/\b(?:nothing|no (?:input|action)) was sent\b/gi, "the failed step sent nothing") +
+				`\n${progress}: ${ctx.inputStepsSent} input step(s) completed. Inspect the target before retrying; do not repeat completed steps.`;
+		}
+		if (ctx.axTakeover) failure.message += `\n${axTakeoverNote(ctx)}`;
+		throw failure;
+	});
 	// One call at a time on the main session: screenshot frames and refs are per-session state.
 	const result = unqueued ? run() : queue.then(run, run);
 	if (!unqueued) queue = result.catch(() => {});

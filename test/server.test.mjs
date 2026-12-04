@@ -98,25 +98,70 @@ test("#27 a refused AX button press advises readback and manual action without a
 	assert.equal(called("axPerform").length, 1);
 });
 
-test("#39 a guarded AX press names the foreground holder and gives one unblock step", async () => {
-	impl.listWindows = async () => [{ id: "1", title: "Scratch app", app: "Chromium" },
-		{ id: "2", title: "Scratch note", app: "Notepad", pid: 42, focused: true }];
+test("#39 a guarded AX press takes over in fallback and restores focus", async () => {
+	let front = "2";
+	let presses = 0;
+	impl.listWindows = async () => [{ id: "1", pid: 5, focused: front === "1" }, { id: "2", pid: 42, focused: front === "2" }];
+	impl.raiseWindow = async id => { front = id; };
 	impl.axPerform = async () => {
-		throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+		if (front !== "1")
+			throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+		presses++;
 	};
-	const expected = "BackgroundUnavailable: Window 1 (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. " +
-		'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.';
-	await assert.rejects(start("element_press", { ref: "e1" }), { message: expected });
-	assert.equal(called("axPerform").length, 1);
+	assert.match(await run("element_press", { ref: "e1" }), /^press performed on e1[\s\S]*element_press ran in takeover.*focus was handed back/);
+	assert.deepEqual([presses, front], [1, "2"]);
+	assert.equal(called("axPerform").length, 2);
 	assert.equal(called("axClick").length, 0);
-	assert.equal(called("raiseWindow").length, 0);
+
 	impl.axNode = async () => ({ role: "button" });
 	impl.axClick = async () => { throw new Error("InputFailed: centre is occluded or outside the exact target"); };
-	await assert.rejects(start("element_click", { ref: "e1" }), { message: expected });
-	assert.equal(called("axPerform").length, 2);
+	assert.match(await run("element_click", { ref: "e1" }), /element was pressed through accessibility/);
+	assert.deepEqual([presses, front], [2, "2"]);
+	assert.equal(called("axPerform").length, 4);
 });
 
-test("#39 guarded AX actions share the refusal, including WebView2 writes and classes with parentheses", async () => {
+test("#39 a guarded value write and menu command take over in fallback", async () => {
+	const guard = "BackgroundUnavailable: window 1 (HwndWrapper[Scratch.exe;;fixture]) can take foreground during UI Automation actions; no action was sent; use coordinate input instead";
+	let front = "2";
+	let value = "old";
+	let opened = false;
+	impl.listWindows = async () => [{ id: "1", pid: 5, focused: front === "1" }, { id: "2", pid: 42, focused: front === "2" }];
+	impl.raiseWindow = async id => { front = id; };
+	impl.axSetValue = async (_ref, text) => {
+		if (front !== "1") throw new Error(guard);
+		value = text;
+	};
+	impl.menuSelect = async () => {
+		if (front !== "1") throw new Error(guard);
+		opened = true;
+	};
+	assert.match(await run("element_set_value", { ref: "e1", value: "new" }), /^value set on e1[\s\S]*element_set_value ran in takeover.*focus was handed back/);
+	assert.deepEqual([value, front], ["new", "2"]);
+	assert.match(await run("menu_select", { target: "1", path: ["File", "Properties"] }), /^selected File > Properties[\s\S]*menu_select ran in takeover.*focus was handed back/);
+	assert.deepEqual([opened, front], [true, "2"]);
+});
+
+test("#39 guarded element keystrokes and typing can take over, but not with takeover: false", async () => {
+	const guard = "BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead";
+	impl.listWindows = async () => [{ id: "1", pid: 5 }, { id: "2", pid: 42, focused: true }];
+	for (const [tool, method, args] of [
+		["element_type", "axType", { ref: "e1", text: "Sample" }],
+		["element_press_keys", "axKeyChord", { ref: "e1", keys: "enter" }],
+	]) {
+		const delivered = [];
+		impl[method] = async (_ref, data, opts) => {
+			if (!opts.takeover) throw new Error(guard);
+			delivered.push(data);
+			return { focusReturn: { handedBack: true } };
+		};
+		await assert.rejects(start(tool, { ...args, takeover: false }), /must be in the foreground.*No action was sent/);
+		assert.deepEqual(delivered, []);
+		assert.match(await run(tool, args), /ran in takeover.*focus was handed back/);
+		assert.deepEqual(delivered, [args.text ?? ["enter"]]);
+	}
+});
+
+test("#39 when takeover is unavailable, guarded AX actions give one recovery step", async () => {
 	const cases = [
 		["element_set_value", { ref: "e1", value: "new" }, "axSetValue", "WindowsForms10.Window.8.app.0.34f5582_r6_ad1"],
 		["element_focus", { ref: "e1" }, "axFocus", "HwndWrapper[Scratch (Preview).exe;;fixture]"],
@@ -127,6 +172,9 @@ test("#39 guarded AX actions share the refusal, including WebView2 writes and cl
 		["menu_select", { target: "1", path: ["File"] }, "menuSelect", "Chrome_WidgetWin_1"],
 	];
 	impl.listWindows = async () => [{ id: "1", pid: 5 }, { id: "2", title: "Scratch", app: "Notepad", pid: 42, focused: true }];
+	impl.axQuery = async () => [];
+	await run("ax_find", { target: "1" });
+	sessions[0].capabilities.takeover = false;
 	for (const [tool, args, method, windowClass] of cases) {
 		impl[method] = async () => { throw new Error(`BackgroundUnavailable: window 1 (${windowClass}) can take foreground during UI Automation actions; no action was sent; use coordinate input instead`); };
 		const expected = `BackgroundUnavailable: Window 1 (${windowClass}) must be in the foreground for this UI Automation action. No action was sent. ` +
@@ -532,6 +580,37 @@ test("#3 a native reply that its worker is still busy recycles the session", asy
 const main = { id: "1", pid: 10, app: "Excel", title: "Book1", focused: false };
 const dialog = { id: "2", pid: 10, app: "Excel", title: "All done", focused: true };
 
+test("#4 a popup during AX takeover activation is not evidence of a press", async t => {
+	const setTimeout = globalThis.setTimeout;
+	t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => setTimeout(callback, ms === 30 ? 5 : ms, ...args));
+	let front = "9";
+	let open = false;
+	let presses = 0;
+	impl.listWindows = async () => [
+		{ ...main, focused: front === "1" },
+		{ id: "9", pid: 42, focused: front === "9" },
+		...(open ? [{ ...dialog, focused: false }] : []),
+	];
+	impl.axQuery = async () => [{ ref: "e1" }];
+	impl.axPerform = async () => {
+		if (front !== "1")
+			throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+		presses++;
+	};
+	impl.raiseWindow = async id => {
+		if (id === "1") {
+			open = true;
+			await sleep(40);
+		}
+		front = id;
+	};
+	await start("ax_find", { target: "1" });
+	const reply = await run("element_press", { ref: "e1" });
+	assert.doesNotMatch(reply, /new window|recycled/);
+	assert.match(reply, /ran in takeover.*focus was handed back/);
+	assert.deepEqual([presses, front], [1, "9"]);
+});
+
 test("#4 element_press returns once the modal it opened appears, although Invoke is still blocked", async () => {
 	let open = false;
 	impl.listWindows = async () => (open ? [main, dialog] : [main]);
@@ -690,6 +769,18 @@ test("a XAML keystroke with no foreground window does not suggest element_press"
 	const err = await start("press_keys", { target: "1", keys: "ctrl+s" }).then(() => undefined, e => e.message);
 	assert.match(err, /this XAML window takes keys only from the foreground.*ask the user/);
 	assert.doesNotMatch(err, /element_press \//);
+});
+
+test("fallback sends background-capable input even when no window has focus", async () => {
+	impl.listWindows = async () => [{ id: "1", pid: 5 }];
+	let field = "";
+	impl.typeText = async (_target, value, opts) => {
+		if (opts.takeover) throw new Error("InputFailed: cannot save the current foreground window; no input was sent");
+		field += value;
+	};
+	assert.match(await run("type_text", { target: "1", text: "draft" }), /^type_text: sent/);
+	assert.equal(field, "draft");
+	assert.equal(called("typeText").length, 1);
 });
 
 test("#39 Chromium without a foreground window gets one recovery step across input routes", async () => {
@@ -1153,21 +1244,23 @@ for (const [tool, args, method] of [
 		assert.equal(presses, 1);
 		assert.deepEqual(called(method).map(call => call.at(-1).takeover), [undefined, true]);
 		assert.equal(called(method).at(-1).at(-1).returnFocus, true);
-		await assert.rejects(start(tool, { ...args, takeover: false }), /UI Automation action\. No action was sent.*Notepad.*Ask the user/);
+		await assert.rejects(start(tool, { ...args, takeover: false }), /UI Automation action\. No action was sent\. This call selected background-only input\..*Notepad.*Ask the user/);
 		assert.equal(presses, 1);
 		assert.deepEqual(called(method).map(call => call.at(-1).takeover), [undefined, true, false]);
 	});
 
-	test(`#39 ${tool} keeps the guarded Chromium refusal`, async () => {
+	test(`#39 ${tool} falls back to real input when a Chromium click's AX action is guarded`, async () => {
 		impl.listWindows = async () => [{ ...win1, app: "Chromium" }, { id: "2", pid: 42, title: "Scratch note", app: "Notepad", focused: true }];
 		impl.capture = async () => halfFrame;
-		impl[method] = async () => {
-			throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+		let presses = 0;
+		impl[method] = async (...nativeArgs) => {
+			if (!nativeArgs.at(-1).takeover)
+				throw new Error("BackgroundUnavailable: window 1 (Chrome_WidgetWin_1) can take foreground during UI Automation actions; no action was sent; use coordinate input instead");
+			presses++;
 		};
-		await assert.rejects(start(tool, args), { message: "BackgroundUnavailable: Window 1 (Chrome_WidgetWin_1) must be in the foreground for this UI Automation action. No action was sent. " +
-			'Foreground is currently held by id 2 "Scratch note" (Notepad, pid 42). Ask the user to bring the target window to the foreground.',
-		});
-		assert.deepEqual(called(method).map(call => call.at(-1).takeover), [undefined]);
+		assert.match(await run(tool, args), /^.*: sent\n.*ran in takeover because the background click's accessibility action requires the foreground/s);
+		assert.equal(presses, 1);
+		assert.deepEqual(called(method).map(call => call.at(-1).takeover), [undefined, true]);
 	});
 }
 
