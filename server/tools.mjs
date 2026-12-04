@@ -676,9 +676,11 @@ async function nativeTabCloseOwner(s, ref) {
 		if (node.role === "window") {
 			if (!inStrip) return;
 			const root = await s.axAttributes(node.ref);
+			// UI Automation exposes NativeWindowHandle as signed VT_I4; zero means no HWND.
+			const handle = Number(/^I4\((-?\d+)\)$/.exec(axAttribute(root, "NativeWindowHandle"))?.[1]);
 			if (axAttribute(root, "FrameworkId") === "STRING(Win32)" &&
 				/^STRING\(Chrome_WidgetWin(?:_\d+)?\)$/.test(axAttribute(root, "ClassName")) &&
-				/^I4\([1-9]\d*\)$/.test(axAttribute(root, "NativeWindowHandle")))
+				handle !== 0 && handle >= -0x80000000 && handle <= 0x7fffffff)
 				return { tabRef: tab.ref, windowRef: node.ref };
 			return;
 		}
@@ -695,10 +697,10 @@ function prepareTabClose(s, ref) {
 		const attributes = owner && await s.axAttributes(ref);
 		const current = attributes && isChromiumTabClose(attributes) ? owner : undefined;
 		if (previous && (current?.tabRef !== previous.tabRef || current?.windowRef !== previous.windowRef)) throw stale();
-		if (!current) return;
-		previous = current;
 		const node = await s.axNode(ref);
 		if (!node) throw stale();
+		if (!current) return;
+		previous = current;
 		const { width, height } = node;
 		const cause = axAttribute(attributes, "IsOffscreen") === "BOOL(true)" ? "is offscreen"
 			: Number.isFinite(width) && Number.isFinite(height) && (width <= 0 || height <= 0) ? "has empty bounds" : undefined;

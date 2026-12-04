@@ -234,6 +234,17 @@ test("#20 hidden tab Close refuses without sending input or taking focus", async
 	});
 });
 
+test("#20 a signed window handle still proves native tab ownership", async () => {
+	await withBrowser(async state => {
+		state.front = "1";
+		const attributes = chromeTabStrip.e11.attributes.map(([key, value]) =>
+			[key, key === "NativeWindowHandle" ? "I4(-123)" : value]);
+		state.elements = { ...chromeTabStrip, e1: tabClose(0, 28, false), e11: { attributes } };
+		await assert.rejects(invoke("element_press", { ref: "e1" }), /has empty bounds; no input was sent/);
+		assert.deepEqual(state.pressAttempts, []);
+	});
+});
+
 test("#20 a visible tab Close and another Chromium Close control keep their AX actions", async () => {
 	await withBrowser(async state => {
 		state.front = "1";
@@ -257,15 +268,16 @@ test("#20 matching Chromium page classes do not make a button a native tab Close
 			...chromeTabStrip,
 			e1: { ...tabClose(1, 1, true), parent: { ref: "e12", role: "group" } },
 			e2: { ...tabClose(1, 1, true), parent: { ref: "e13", role: "tab" } },
+			e3: { ...tabClose(1, 1, true), parent: null },
 			e13: { parent: { ref: "e14", role: "tabgroup" } },
 			e14: { parent: { ref: "e15", role: "textarea", nativeRole: "Document" } },
 			e15: { parent: { ref: "e11", role: "window" } },
 		};
-		for (const ref of ["e1", "e2"]) {
+		for (const ref of ["e1", "e2", "e3"]) {
 			const result = await invoke("element_press", { ref });
 			assert.match(result.content[0].text, new RegExp(`^press performed on ${ref}\\b`));
 		}
-		assert.deepEqual(state.pressAttempts, [["e1", "press"], ["e2", "press"]]);
+		assert.deepEqual(state.pressAttempts, [["e1", "press"], ["e2", "press"], ["e3", "press"]]);
 	});
 });
 
@@ -300,5 +312,15 @@ test("#20 a missing node is stale, but incomplete bounds alone do not refuse a p
 			assert.match(result.content[0].text, new RegExp(`^press performed on ${ref}\\b`));
 		}
 		assert.deepEqual(state.pressAttempts, [["e2", "press"], ["e3", "press"]]);
+	});
+});
+
+test("#20 a vanished Close candidate cannot fall through to an ordinary press", async () => {
+	await withBrowser(async state => {
+		state.front = "1";
+		state.elements = { e1: { ...tabClose(0, 0, false), parent: null } };
+		state.missingNode = "e1";
+		await assert.rejects(invoke("element_press", { ref: "e1" }), /^Error: StaleRef: e1 expired/);
+		assert.deepEqual(state.pressAttempts, []);
 	});
 });
