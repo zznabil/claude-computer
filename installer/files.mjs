@@ -323,7 +323,9 @@ export class FilePlan {
 				const before = adopted ? undo(entry.file, entry.before.text, adopted, this.yamlVersion) : entry.before.text;
 				if (!changed && adopted === previous) continue;
 				const backup = previous ? previous.backup : entry.before.text !== null ? this.backupFor(entry.file) : undefined;
-				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup });
+				this.history.set(entry.file, {
+					before, after: entry.after, format: entry.format, backup, metadata: previous?.metadata ?? entry.metadata,
+				});
 				updated = true;
 			}
 			if (updated) this.text(this.stateFile, json([...this.history]));

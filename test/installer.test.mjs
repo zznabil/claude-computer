@@ -601,6 +601,130 @@ for (const prefix of ["PAOTUI", "COMPUTER"]) test(`Claude refuses uninstall when
 	assert.equal(read(market), model);
 });
 
+for (const prefix of ["PAOTUI", "COMPUTER"]) for (const upgrade of [false, true]) for (const reset of [false, true]) {
+	test(`Claude restores skills-only ${reset ? "reset" : "explicit"} options with ${prefix} inheritance ${upgrade ? "after upgrade" : "directly"}`, t => {
+		const { configs, env, root, launcher, invoke, temp } = scratch(t);
+		const { dir } = configs.claude;
+		const skills = "paotui@skills-dir";
+		const settings = path.join(dir, "settings.json");
+		const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+		const rules = path.join(dir, "rules", "paotui.md");
+		const original = parse(path.join(checkout, ".claude-plugin", "plugin.json"));
+		original.mcpServers.paotui.command = process.execPath;
+		original.mcpServers.paotui.args = [path.join(checkout, "server", "index.mjs")];
+		const originalEnv = original.mcpServers.paotui.env;
+		const keys = ["takeover", "max_width"];
+		if (!reset) for (const key of keys) delete originalEnv[`PAOTUI_${key.toUpperCase()}`];
+		const save = (takeover, max_width) => write(settings, JSON.stringify({
+			enabledPlugins: { [skills]: true }, pluginConfigs: { [skills]: { options: { takeover, max_width } } },
+		}));
+		write(manifest, JSON.stringify(original) + "\n");
+		save("prefer", 999);
+		const observe = (takeover, width) => {
+			const result = probeClaudeSettings(manifest, settings, {
+				...env,
+				[`${prefix}_TAKEOVER`]: takeover, [`${prefix}_MAX_WIDTH`]: String(width),
+			});
+			return [result.takeover, result.max_width];
+		};
+		invoke(["install", "claude"]);
+		if (reset) {
+			save("saved", -1);
+			assert.deepEqual(observe("fallback", 811), ["fallback", 811]);
+		} else {
+			save("refuse", 777);
+		}
+		if (upgrade) invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+		if (reset) {
+			const hostDir = path.join(root, "hosts");
+			const state = path.join(hostDir, readdirSync(hostDir).find(file => file.startsWith("claude-")));
+			const files = [settings, manifest, launcher, rules, state];
+			const before = files.map(read);
+			assert.throws(() => invoke(["uninstall", "claude"]), /cannot verify Claude's inherited 'takeover'/);
+			assert.deepEqual(files.map(read), before);
+			assert.deepEqual(observe("refuse", 777), ["refuse", 777]);
+			save("refuse", 777);
+		}
+		assert.deepEqual(observe("prefer", 999), ["refuse", 777]);
+		invoke(["uninstall", "claude"]);
+		assert.deepEqual(observe("prefer", 999), ["refuse", 777]);
+		save("fallback", 811);
+		assert.deepEqual(observe("prefer", 999), ["fallback", 811]);
+	});
+}
+
+test("Claude does not restore unsupported skills reset values even when literals mask them", t => {
+	const { configs, env, invoke } = scratch(t);
+	const { dir } = configs.claude;
+	const skills = "paotui@skills-dir";
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	const original = parse(path.join(checkout, ".claude-plugin", "plugin.json"));
+	Object.assign(original.mcpServers.paotui.env, { PAOTUI_TAKEOVER: "refuse", PAOTUI_MAX_WIDTH: "777" });
+	const manifestText = JSON.stringify(original) + "\n";
+	write(manifest, manifestText);
+	write(settings, JSON.stringify({ enabledPlugins: { [skills]: true } }));
+	invoke(["install", "claude"]);
+	write(settings, JSON.stringify({
+		enabledPlugins: { [skills]: true }, pluginConfigs: { [skills]: { options: { takeover: "saved", max_width: -1 } } },
+	}));
+	const { takeover, max_width } = probeClaudeSettings(manifest, settings, env);
+	assert.deepEqual([takeover, max_width], ["refuse", 777]);
+	invoke(["uninstall", "claude"]);
+	assert.equal(read(manifest), manifestText);
+	assert.deepEqual(parse(settings).pluginConfigs[skills].options, { takeover, max_width });
+});
+
+test("Claude keeps later options without pinning untouched options that the restored skills plugin never used", t => {
+	const { configs, env, invoke, temp } = scratch(t);
+	const { dir } = configs.claude;
+	const skills = "paotui@skills-dir";
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	const original = parse(path.join(checkout, ".claude-plugin", "plugin.json"));
+	const server = original.mcpServers.paotui;
+	server.command = process.execPath;
+	server.args = [path.join(checkout, "server", "index.mjs")];
+	for (const key of ["takeover", "max_height"]) {
+		delete original.userConfig[key];
+		delete server.env[`PAOTUI_${key.toUpperCase()}`];
+	}
+	const policy = { enabledPlugins: { [skills]: false }, pluginConfigs: { [skills]: {
+		options: { takeover: "prefer", max_height: 701 },
+	} } };
+	write(manifest, JSON.stringify(original) + "\n");
+	write(settings, JSON.stringify(policy));
+	const observe = () => {
+		const { takeover, max_height } = probeClaudeSettings(manifest, settings, { ...env, PAOTUI_TAKEOVER: "prefer", PAOTUI_MAX_HEIGHT: "677" });
+		return [takeover, max_height];
+	};
+	assert.deepEqual(observe(), ["prefer", 677]);
+	invoke(["install", "claude"]);
+	assert.deepEqual(parse(settings).enabledPlugins, { [skills]: false });
+	policy.enabledPlugins[skills] = true;
+	policy.pluginConfigs[skills].options.takeover = "refuse";
+	write(settings, JSON.stringify(policy));
+	invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+	assert.deepEqual(observe(), ["refuse", 701]);
+	invoke(["uninstall", "claude"]);
+	assert.deepEqual(parse(settings), policy);
+	assert.deepEqual(observe(), ["refuse", 677]);
+});
+
+test("Claude uninstalls fresh reset options without creating a rollback destination", t => {
+	const { configs, root, invoke } = scratch(t);
+	const { dir } = configs.claude;
+	const skills = "paotui@skills-dir";
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	invoke(["install", "claude"]);
+	write(settings, editConfig("json", read(settings), [[["pluginConfigs", skills, "options"], { takeover: "saved", max_width: -1 }]]));
+	invoke(["uninstall", "claude"]);
+	assert.ok(!existsSync(manifest));
+	assert.equal(parse(settings).enabledPlugins?.[skills], undefined);
+	assert.deepEqual(readdirSync(path.join(root, "hosts"), { recursive: true }), []);
+});
+
 for (const local of [false, true]) test(`Claude uses literal overrides from the active ${local ? "directory" : "cached"} marketplace plugin`, t => {
 	const { configs, env, invoke, temp } = scratch(t);
 	const { dir } = configs.claude;
