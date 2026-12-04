@@ -1,0 +1,261 @@
+import jsonc from "jsonc-parser";
+import { parseTOML, getStaticTOMLValue } from "toml-eslint-parser";
+import { isMap, isSeq, parseDocument, stringify } from "yaml";
+import { isDeepStrictEqual } from "node:util";
+
+const replace = (src, start, end, value) => src.slice(0, start) + value + src.slice(end);
+const nest = (keys, value) => keys.reduceRight((inner, key) => ({ [key]: inner }), value);
+const lineStart = (text, i) => text.lastIndexOf("\n", i - 1) + 1;
+const column = (text, i) => i - lineStart(text, i);
+const indentOf = (text, i) => /^[\t ]*/.exec(text.slice(lineStart(text, i)))[0];
+const newlineOf = text => text.includes("\r\n") ? "\r\n" : "\n";
+const endOfLine = (text, i) => {
+	if (i > 0 && text[i - 1] === "\n") return i;
+	const end = text.indexOf("\n", i);
+	return end < 0 ? text.length : end + 1;
+};
+const flowComma = (text, start, end, comment) => {
+	const tail = text.slice(start, end);
+	const withoutComments = tail.replace(comment, match => " ".repeat(match.length));
+	const comma = withoutComments.indexOf(",");
+	return comma === -1 ? -1 : start + comma;
+};
+const jsonComment = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g;
+const hashComment = /#[^\r\n]*/g;
+
+// Keep the prefix, suffix, indentation and comments of the existing collection.
+function flowAppend(text, close, spans, entry, comment, multiline = true) {
+	const last = spans.at(-1)?.[1];
+	const trailing = last !== undefined && flowComma(text, last, close, comment) !== -1;
+	const line = lineStart(text, close);
+	const ownLine = multiline && line > 0 && /^[\t ]*$/.test(text.slice(line, close));
+	const at = ownLine ? line : close;
+	const nl = newlineOf(text);
+	const indent = spans.length ? indentOf(text, spans[0][0]) : `${text.slice(line, close)}${text.includes("\n\t") ? "\t" : "  "}`;
+	const needsComma = last !== undefined && !trailing;
+	const prefix = ownLine ? indent : last !== undefined && (last === at || !/\s/.test(text[at - 1])) ? " " : "";
+	const insertion = `${prefix}${entry}${trailing ? "," : ""}${ownLine ? nl : ""}`;
+	if (!needsComma) return replace(text, at, at, insertion);
+	return text.slice(0, last) + "," + text.slice(last, at) + insertion + text.slice(at);
+}
+
+function flowRemove(text, close, spans, index, comment) {
+	const [start, end] = spans[index];
+	const next = spans[index + 1]?.[0] ?? close;
+	const following = flowComma(text, end, next, comment);
+	if (following !== -1) return text.slice(0, start) + text.slice(end, following) + text.slice(following + 1);
+	if (index === 0) return replace(text, start, end, "");
+	const preceding = flowComma(text, spans[index - 1][1], start, comment);
+	return text.slice(0, preceding) + text.slice(preceding + 1, start) + text.slice(end);
+}
+
+function parseJson(text) {
+	const errors = [];
+	// Keep source offsets for Windows files with a UTF-8 BOM.
+	const input = text.startsWith("\uFEFF") ? ` ${text.slice(1)}` : text;
+	const tree = jsonc.parseTree(input, errors, { allowTrailingComma: true, allowEmptyContent: true });
+	if (errors.length) throw new Error(`${jsonc.printParseErrorCode(errors[0].error)} at offset ${errors[0].offset}`);
+	if (tree && tree.type !== "object") throw new Error("Expected a JSON object");
+	return tree;
+}
+
+const jsonSpan = node => [node.offset, node.offset + node.length];
+
+// Compare JSON values without treating the parser's null-prototype objects as changes.
+function jsonMatches(node, value) {
+	if (node.type === "object") {
+		return value !== null && typeof value === "object" && !Array.isArray(value) &&
+			node.children.length === Object.keys(value).length &&
+			node.children.every(({ children: [key, child] }) => Object.hasOwn(value, key.value) && jsonMatches(child, value[key.value]));
+	}
+	if (node.type === "array") return Array.isArray(value) &&
+		node.children.length === value.length && node.children.every((child, i) => jsonMatches(child, value[i]));
+	return Object.is(node.value, value);
+}
+
+function changeJson(text, keys, value, op) {
+	let node = parseJson(text);
+	if (!node) {
+		if (op === "delete" || op === "remove") return text;
+		const nl = newlineOf(text);
+		return text + (text && !text.endsWith("\n") ? nl : "") + JSON.stringify(nest(keys, op === "add" ? [value] : value), null, 2).replaceAll("\n", nl) + nl;
+	}
+	for (const [i, key] of keys.entries()) {
+		if (node.type !== "object") throw new Error(`Expected an object at ${keys.slice(0, i).join(".")}`);
+		const properties = node.children;
+		const index = properties.findIndex(p => p.children[0].value === key);
+		const item = properties[index]?.children[1];
+		const close = node.offset + node.length - 1;
+		if (!item) {
+			if (op === "delete" || op === "remove") return text;
+			const inner = nest(keys.slice(i + 1), op === "add" ? [value] : value);
+			return flowAppend(text, close, properties.map(jsonSpan), `${JSON.stringify(key)}: ${JSON.stringify(inner)}`, jsonComment);
+		}
+		if (i < keys.length - 1) {
+			node = item;
+			continue;
+		}
+		if (op === "delete") return flowRemove(text, close, properties.map(jsonSpan), index, jsonComment);
+		if (op === "add" || op === "remove") {
+			if (item.type !== "array") throw new Error(`Expected an array at ${keys.join(".")}`);
+			const index = item.children.findIndex(child => jsonMatches(child, value));
+			const close = item.offset + item.length - 1;
+			const spans = item.children.map(jsonSpan);
+			if (op === "remove") return index < 0 ? text : flowRemove(text, close, spans, index, jsonComment);
+			return index >= 0 ? text : flowAppend(text, close, spans, JSON.stringify(value), jsonComment);
+		}
+		return jsonMatches(item, value) ? text : replace(text, ...jsonSpan(item), JSON.stringify(value));
+	}
+}
+
+function parseYaml(text) {
+	const doc = parseDocument(text, { keepSourceTokens: true });
+	if (doc.errors.length) throw new Error(doc.errors[0].message);
+	if (doc.contents !== null && !isMap(doc.contents)) throw new Error("Expected a YAML mapping");
+	return doc;
+}
+
+function appendYamlBlock(text, range, indent, fragment) {
+	const at = endOfLine(text, range[2]);
+	const lines = fragment.trimEnd().split("\n").map(line => `${" ".repeat(indent)}${line}\n`).join("");
+	return replace(text, at, at, (at > 0 && text[at - 1] !== "\n" ? "\n" : "") + lines);
+}
+
+function changeYaml(text, keys, value, op) {
+	text = text.replaceAll("\r\n", "\n");
+	const doc = parseYaml(text);
+	let node = doc.contents;
+	if (node === null) {
+		if (op === "delete" || op === "remove") return text;
+		const at = doc.range?.[1] ?? text.length;
+		return appendYamlBlock(text, [at, at, at], 0, stringify(nest(keys, op === "set" ? value : [value])));
+	}
+	for (const [i, key] of keys.entries()) {
+		if (!isMap(node)) throw new Error(`Expected a mapping at ${keys.slice(0, i).join(".")}`);
+		const pair = node.items.find(pair => pair.key?.value === key);
+		const item = pair?.value;
+		if (!pair) {
+			if (op === "delete" || op === "remove") return text;
+			const inner = nest(keys.slice(i + 1), op === "set" ? value : [value]);
+			if (node.flow) {
+				const spans = node.items.map(pair => [pair.key.range[0], (pair.value ?? pair.key).range[1]]);
+				return flowAppend(text, node.range[1] - 1, spans, `${JSON.stringify(key)}: ${JSON.stringify(inner)}`, hashComment);
+			}
+			const last = node.items.at(-1);
+			return appendYamlBlock(text, (last.value ?? last.key).range, column(text, node.range[0]), stringify({ [key]: inner }));
+		}
+		if (i < keys.length - 1 && item?.value !== null && item !== null) {
+			node = item;
+			continue;
+		}
+		if (op === "delete") {
+			if (node.flow) {
+				const spans = node.items.map(pair => [pair.key.range[0], (pair.value ?? pair.key).range[1]]);
+				return flowRemove(text, node.range[1] - 1, spans, node.items.indexOf(pair), hashComment);
+			}
+			return replace(text, pair.key.range[0], (item ?? pair.key).range[1], "");
+		}
+		if (op === "remove") {
+			if (!isSeq(item)) return text;
+			const index = item.items.findIndex(entry => isDeepStrictEqual(entry?.value, value));
+			if (index < 0) return text;
+			if (item.flow) return flowRemove(text, item.range[1] - 1, item.items.map(entry => entry.range), index, hashComment);
+			const entry = item.items[index];
+			return replace(text, item.items.length === 1 ? item.range[0] : lineStart(text, entry.range[0]), entry.range[1],
+				item.items.length === 1 ? "[]" : "");
+		}
+		if (item === null || item?.value === null) {
+			const inner = nest(keys.slice(i + 1), op === "set" ? value : [value]);
+			// A key with no value has a zero-width scalar immediately after the colon.
+			const start = item?.range[0] ?? text.indexOf(":", pair.key.range[1]) + 1;
+			const end = item?.range[1] ?? start;
+			return replace(text, start, end, `${text[start - 1] === ":" ? " " : ""}${JSON.stringify(inner)}${text[end] === "#" ? " " : ""}`);
+		}
+		if (op === "add" && isSeq(item)) {
+			if (item.items.some(entry => isDeepStrictEqual(entry?.value, value))) return text;
+			if (item.flow) return flowAppend(text, item.range[1] - 1, item.items.map(entry => entry.range), JSON.stringify(value), hashComment);
+			return appendYamlBlock(text, item.items.at(-1).range, column(text, item.range[0]), stringify([value]));
+		}
+		if (op === "add" && typeof item.value !== "string") throw new Error(`Expected a sequence at ${keys.join(".")}`);
+		const old = op === "add" ? item.value.split(",").map(name => name.trim()).filter(Boolean) : item.toJSON();
+		if (op === "add" && old.includes(value) || op === "set" && isDeepStrictEqual(old, value)) return text;
+		return replace(text, item.range[0], item.range[1], JSON.stringify(op === "add" ? [...old, value] : value));
+	}
+}
+
+const tomlKey = key => /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+const tomlPath = keys => keys.map(tomlKey).join(".");
+const tomlKeys = key => key.keys.map(part => part.type === "TOMLBare" ? part.name : part.value);
+const tomlValue = value => Array.isArray(value) ? `[${value.map(tomlValue).join(", ")}]` : JSON.stringify(value);
+const prefixOf = (prefix, keys) => prefix.every((key, i) => key === keys[i]);
+
+function changeToml(text, keys, value, op) {
+	const ast = parseTOML(text);
+	const root = ast.body[0];
+	const nl = newlineOf(text);
+	let scope = { node: root, prefix: [] };
+	function visit(node, base, entries) {
+		if (prefixOf(base, keys) && base.length > scope.prefix.length) scope = { node, prefix: base };
+		for (const [i, pair] of entries.entries()) {
+			const local = tomlKeys(pair.key);
+			const full = base.concat(local);
+			if (!prefixOf(full, keys) && !prefixOf(keys, full)) continue;
+			if (full.length === keys.length) return { pair, node, entries, i };
+			if (pair.value.type === "TOMLInlineTable" && prefixOf(full, keys)) {
+				const found = visit(pair.value, full, pair.value.body);
+				if (found) return found;
+			} else if (full.length < keys.length) {
+				throw new Error(`Expected a TOML table at ${full.join(".")}`);
+			} else {
+				throw new Error(`Cannot replace a TOML table at ${keys.join(".")}`);
+			}
+		}
+	}
+	const direct = root.body.filter(node => node.type === "TOMLKeyValue");
+	let found = visit(root, [], direct);
+	for (const table of root.body) {
+		if (found || table.type !== "TOMLTable") continue;
+		const prefix = tomlKeys(table.key);
+		if (table.kind === "standard" && prefixOf(prefix, keys)) found = visit(table, prefix, table.body);
+	}
+	if (found) {
+		const { pair, node, entries, i } = found;
+		if (op === "delete") {
+			if (node.type === "TOMLInlineTable") return flowRemove(text, node.range[1] - 1, entries.map(pair => pair.range), i, hashComment);
+			return replace(text, ...pair.range, "");
+		}
+		const previous = getStaticTOMLValue(ast);
+		if (isDeepStrictEqual(keys.reduce((value, key) => value[key], previous), value)) return text;
+		return replace(text, ...pair.value.range, tomlValue(value));
+	}
+	if (op === "delete") return text;
+	const rest = keys.slice(scope.prefix.length);
+	const entry = `${tomlPath(rest)} = ${tomlValue(value)}`;
+	if (scope.node.type === "TOMLInlineTable") {
+		return flowAppend(text, scope.node.range[1] - 1, scope.node.body.map(pair => pair.range), entry, hashComment, false);
+	}
+	// Dotted assignments in an existing table may also define implicit tables.
+	// Insert under the nearest explicit table, using the remaining dotted key.
+	if (scope.node !== root) {
+		const at = endOfLine(text, scope.node.range[1]);
+		return replace(text, at, at, (text[at - 1] === "\n" ? "" : nl) + entry + nl);
+	}
+	const firstTable = root.body.find(node => node.type === "TOMLTable");
+	const at = firstTable ? lineStart(text, firstTable.range[0]) : text.length;
+	return replace(text, at, at, (at && text[at - 1] !== "\n" ? nl : "") + entry + nl + (firstTable ? nl : ""));
+}
+
+export function readConfig(format, text) {
+	if (text === null) return {};
+	if (format === "json") return jsonc.getNodeValue(parseJson(text)) ?? {};
+	if (format === "yaml") return parseYaml(text).toJS() ?? {};
+	return getStaticTOMLValue(parseTOML(text));
+}
+
+export function editConfig(format, text, changes) {
+	const edit = { json: changeJson, yaml: changeYaml, toml: changeToml }[format];
+	let next = text ?? "";
+	for (const [keys, value, op = "set"] of changes) next = edit(next, keys, value, op);
+	if (next !== text) readConfig(format, next);
+	return next;
+}

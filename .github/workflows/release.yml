@@ -39,6 +39,7 @@ jobs:
           version="${PAOTUI_RELEASE_TAG#v}"
           mkdir -p dist stage
           git archive --format=tar --prefix=paotui/ HEAD | tar -xf - -C stage
+          (cd stage/paotui && npm install --omit=optional --no-package-lock --ignore-scripts --no-audit --no-fund)
           node -p 'Object.entries(require("./package.json").optionalDependencies).map(([n, v]) => `${n}@${v}`).join("\n")' > addons.txt
           while IFS= read -r spec; do
             dest="stage/paotui/node_modules/${spec%@*}"
@@ -83,6 +84,7 @@ jobs:
           for package in pkg/{zip,tar}/paotui; do
             echo "Validating $package"
             node "$package/scripts/check-manifests.mjs" --tag "$PAOTUI_RELEASE_TAG" --bundled
+            PAOTUI_TEST_BUNDLE="$package" node --test --test-name-pattern="shared installer" test/installer.test.mjs
             npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate --strict "$package"
             agy plugin validate --strict "$package"
           done

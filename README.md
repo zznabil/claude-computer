@@ -8,34 +8,41 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-C98A2B?labelColor=23140D" alt="License: MIT"></a>
 </p>
 
-**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time and uses real pointer and keyboard input by default. See [When paotui interrupts](#when-paotui-interrupts).
+**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) gives six agent hosts desktop computer use. It acts in one window at a time and uses real pointer and keyboard input by default. See [When paotui interrupts](#when-paotui-interrupts).
 
 **Requires Windows build 22000 or later** (including Windows 11 and Windows Server 2025) with x64 or Arm64 Node.js. The MCP server uses [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Windows addon to list windows, take screenshots, inspect accessibility trees, send input and access the clipboard.
 
 ## Quick start
 
-**Claude Code** (v2.1.271+, Node.js 18+):
+Extract a [release archive](https://github.com/zznabil/paotui/releases/latest), then run this command from its `paotui` folder. It installs paotui for each detected host without downloading the Windows addon.
 
-```sh
-claude plugin marketplace add zznabil/paotui
-claude plugin install paotui@paotui
+```powershell
+npx --offline paotui install --all
 ```
 
-**Antigravity CLI (`agy` 1.5.17+)** — same folder, native plugin, no conversion:
+Run `npm install` first if you use a checkout. Name hosts to install only for those hosts, even if the installer does not detect them.
 
-```sh
-agy plugin install https://github.com/zznabil/paotui
+| Host | Registration and guidance | `--exclusive` disables |
+| --- | --- | --- |
+| Claude Code (`claude`) | User skills-directory plugin, MCP server and rules | Not applicable |
+| Antigravity CLI (`agy`) | User plugin with MCP server and rules | Not applicable |
+| Codex (`codex`) | Local marketplace plugin, skill and TOML MCP registration | Both OpenAI-bundled computer-use plugins |
+| oh-my-pi (`omp`) | User plugin with skill and three TTSR rules, plus MCP registration | `computer.enabled` |
+| OpenCode 2 (`opencode`) | Local server plugin with skill and JSONC MCP registration | Not applicable |
+| Hermes (`hermes`) | User plugin with skill and YAML MCP registration | `computer_use` on all platforms |
+
+```powershell
+npx --offline paotui install codex omp hermes --exclusive
+npx --offline paotui uninstall omp
 ```
 
-Pin a release with `agy plugin install https://github.com/zznabil/paotui/tree/v0.4.0`. agy also installs a local folder (a clone, or the extracted release zip): `agy plugin install ./paotui`. It does not install a `.zip` file directly.
+Run `install --all` from a newer archive to upgrade all hosts, then restart their sessions. Every host launches the same server and uses the same native addon and data folder under `%LOCALAPPDATA%\paotui`.
 
-Release archives include the Windows x64 and Arm64 addons. For a repository install, the server downloads `@oh-my-pi/pi-natives-win32-<arch>@19.3.0` on first use (exact pin, `--ignore-scripts`, about 130–155 MB unpacked). Then just ask:
+Uninstall restores only that host's managed edits, including its `--exclusive` settings. Timestamped backups stay under `%LOCALAPPDATA%\paotui\backups`. If an edit overlaps a later change you made, uninstall leaves the file in place and points to the backup.
 
-- *"List my open windows."*
-- *"Take a screenshot of the Notepad window and tell me what it says."*
-- *"In the Settings window, turn on Dark mode."*
+Ask an installed host to list your open windows. For direct use without the installer, Claude Code still supports `claude plugin install paotui@paotui` after `claude plugin marketplace add zznabil/paotui`, and Antigravity supports `agy plugin install https://github.com/zznabil/paotui`.
 
-**Coming from `computer@claude-computer`** (0.3.x): this is the same plugin under its new name. Install `paotui@paotui` as above, then `claude plugin uninstall computer@claude-computer` and `claude plugin marketplace remove claude-computer` (agy: `agy plugin uninstall computer`). Old `COMPUTER_*` variables and an old `settings.json` still apply until you set new ones. Tool names change from `mcp__plugin_computer_computer__*` to `mcp__plugin_paotui_paotui__*` (agy: `computer_computer` to `paotui_paotui`): update allow-lists.
+Direct repository plugins download `@oh-my-pi/pi-natives-win32-<arch>@19.3.0` on first use. If migrating from `computer@claude-computer`, remove that older plugin and update its tool allow-lists.
 
 ## When paotui interrupts
 
@@ -176,7 +183,7 @@ To update in `agy`, close running `agy` sessions first so the open server does n
 | `call_timeout_ms` | `120000` | Env: `PAOTUI_CALL_TIMEOUT_MS`. Cancels calls past deadline (`Timeout`). |
 | `install_timeout_ms` | `600000` | Env: `PAOTUI_INSTALL_TIMEOUT_MS`. Kills hung first-run `npm install`. |
 
-**Precedence**: environment variable (`PAOTUI_*`, else the pre-0.4 `COMPUTER_*`) → `settings.json` in plugin data dir (`CLAUDE_PLUGIN_DATA`, `PLUGIN_DATA`, or `~/.cache/paotui`; while that has none, the one under the old plugin id) → default. Call `capabilities` to inspect the active host, data folder, settings, and sources.
+**Precedence**: environment variable (`PAOTUI_*`, else the pre-0.4 `COMPUTER_*`) → `settings.json` in `%LOCALAPPDATA%\paotui\data` for the shared install → default. Direct plugins keep their own data and legacy settings. Call `capabilities` to see the active data folder and setting sources.
 
 </details>
 
@@ -201,7 +208,7 @@ To update in `agy`, close running `agy` sessions first so the open server does n
 Antigravity desktop and `agy` share the root `plugin.json`. Claude Code reads `.claude-plugin/plugin.json`. Keep both manifest versions in sync with `package.json`.
 
 ```sh
-npm install                    # optional: install platform addon into ./node_modules
+npm install                    # install the CLI dependencies and current Windows addon
 npm test                       # protocol, annotation, config, refuse and timeout tests
 claude plugin validate .
 agy plugin validate . --strict

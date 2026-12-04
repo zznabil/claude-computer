@@ -20,8 +20,9 @@ export const HOST = env.CLAUDE_PLUGIN_ROOT ? "claude-code" : env.PLUGIN_ROOT ? "
 
 const set = v => typeof v === "string" && v.trim() !== "" && !/\$\{[^}]*\}/.test(v);
 
-/** Persistent per-plugin data: CLAUDE_PLUGIN_DATA (Claude Code), PLUGIN_DATA (agy), else ~/.cache/paotui. */
+/** Managed installations share a data directory; standalone plugins retain their host-specific data. */
 export function dataDir(e = env) {
+	if (set(e.PAOTUI_DATA_DIR)) return e.PAOTUI_DATA_DIR;
 	if (set(e.CLAUDE_PLUGIN_DATA)) return e.CLAUDE_PLUGIN_DATA;
 	if (set(e.PLUGIN_DATA)) return e.PLUGIN_DATA;
 	return path.join(os.homedir(), ".cache", "paotui");
@@ -40,6 +41,7 @@ export function legacyDataDir(e = env) {
 /** settings.json in the data folder; before the first one is written there, the one under the old plugin id. */
 export function settingsFile(e = env) {
 	const now = path.join(dataDir(e), "settings.json");
+	if (set(e.PAOTUI_DATA_DIR)) return now;
 	const old = path.join(legacyDataDir(e), "settings.json");
 	return !existsSync(now) && existsSync(old) ? old : now;
 }

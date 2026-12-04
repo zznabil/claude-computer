@@ -1,0 +1,133 @@
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { findBundledAddon, unsupportedHost } from "../server/platform.mjs";
+import { applyFiles, FilePlan, json, keyFor } from "./files.mjs";
+import { configRoots, hostWriters, isInstalled, preparePackages, sharedPackages } from "./hosts.mjs";
+
+const packageRoot = fileURLToPath(new URL("../", import.meta.url));
+const hosts = Object.keys(hostWriters);
+const usage = version => `paotui ${version}
+
+Usage:
+  paotui install [--all | <host>...] [--exclusive]
+  paotui uninstall <host>
+
+Hosts: ${hosts.join(", ")}
+Without host names, install selects the detected hosts. Run install from a newer
+release to update the shared server. Restart host sessions to load the update.`;
+
+function parseArgs(args) {
+	const [command, ...rest] = args;
+	const exclusive = rest.includes("--exclusive");
+	const all = rest.includes("--all");
+	const names = [...new Set(rest.filter(arg => arg !== "--all" && arg !== "--exclusive"))];
+	if (command === "uninstall" && (rest.length !== 1 || all || exclusive)) throw new Error("Uninstall takes exactly one host name");
+	if (command !== "install" && command !== "uninstall") throw new Error(`Unknown command: ${command}`);
+	if (all && names.length) throw new Error("Choose --all or host names, not both");
+	for (const name of names) if (!hosts.includes(name)) throw new Error(`Unknown host: ${name}. Choose ${hosts.join(", ")}`);
+	return { command, names, exclusive };
+}
+
+function stageRelease(root, source, version) {
+	const hash = createHash("sha256").update(version);
+	const files = readdirSync(path.join(source, "server")).sort().map(name => {
+		const contents = readFileSync(path.join(source, "server", name));
+		hash.update(`\0${name}\0${contents.length}\0`).update(contents);
+		return [name, contents];
+	});
+	const release = `${version}-${hash.digest("hex").slice(0, 16)}`;
+	const parent = path.join(root, "versions");
+	const target = path.join(parent, release);
+	if (!existsSync(target)) {
+		mkdirSync(parent, { recursive: true, mode: 0o700 });
+		const stage = mkdtempSync(path.join(parent, ".stage-"));
+		try {
+			mkdirSync(path.join(stage, "server"));
+			writeFileSync(path.join(stage, "package.json"), json({ version, private: true }));
+			for (const [name, contents] of files) writeFileSync(path.join(stage, "server", name), contents);
+			renameSync(stage, target);
+		} finally {
+			rmSync(stage, { recursive: true, force: true });
+		}
+	}
+	return release;
+}
+
+function stageAddon(root, source, leaf, pin) {
+	const relative = `native/${process.arch}-${pin}.node`;
+	const target = path.join(root, relative);
+	if (!existsSync(target)) {
+		const addon = findBundledAddon(source, leaf, pin);
+		if (!addon) throw new Error(`Missing ${leaf}@${pin}; run npm install in the checkout or use a release archive`);
+		mkdirSync(path.dirname(target), { recursive: true });
+		const temp = `${target}.${randomUUID()}.tmp`;
+		try {
+			copyFileSync(addon, temp);
+			renameSync(temp, target);
+		} finally {
+			rmSync(temp, { force: true });
+		}
+	}
+	return relative;
+}
+
+export function run(args, { env = process.env, log = console.log, source = packageRoot } = {}) {
+	const pkg = JSON.parse(readFileSync(path.join(source, "package.json"), "utf8"));
+	const { version } = pkg;
+	if (args.length === 0 || ["--help", "-h", "help"].includes(args[0])) return log(usage(version));
+	if (args[0] === "--version") return log(version);
+	const unsupported = unsupportedHost();
+	if (unsupported) throw new Error(unsupported);
+	const { command, names, exclusive } = parseArgs(args);
+	const home = env.USERPROFILE || env.HOME || os.homedir();
+	const local = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+	const root = path.resolve(env.PAOTUI_INSTALL_DIR || path.join(local, "paotui"));
+	const configs = configRoots(env, home);
+	const selected = names.length ? names : hosts.filter(host => isInstalled(host, configs[host], env));
+	if (!selected.length) throw new Error(`No supported hosts detected; choose ${hosts.join(", ")} explicitly to preconfigure one`);
+
+	const removing = command === "uninstall";
+	if (removing && !existsSync(root)) return log(`${selected[0]}: no managed installation found`);
+	mkdirSync(root, { recursive: true, mode: 0o700 });
+	const lock = path.join(root, ".installer-lock");
+	try {
+		mkdirSync(lock);
+	} catch (error) {
+		if (error.code !== "EEXIST") throw error;
+		throw new Error(`Another installer holds ${lock}; if it stopped unexpectedly, remove the empty lock directory before retrying`);
+	}
+	try {
+		const timestamp = `${new Date().toISOString().replaceAll(":", "-")}-${randomUUID().slice(0, 8)}`;
+		const backups = path.join(root, "backups", timestamp);
+		const shared = new FilePlan(null, null);
+		const guidance = removing ? null : readFileSync(path.join(source, "rules", "AGENTS.md"), "utf8").replaceAll("\r\n", "\n");
+		const context = { root, source, version, guidance, node: process.execPath, launcher: path.join(root, "launch.mjs") };
+		if (!removing) preparePackages(context);
+		const plans = selected.map(host => {
+			const config = configs[host];
+			const scope = path.join(root, "hosts", `${host}-${keyFor(config.anchor)}.json`);
+			const plan = new FilePlan(scope, path.join(backups, host));
+			const exclusiveNotes = removing ? [] : hostWriters[host](plan, config, context, exclusive);
+			return { host, exclusiveNotes, entries: plan.finish(removing) };
+		});
+		if (!removing) {
+			const leaf = `@oh-my-pi/pi-natives-win32-${process.arch}`;
+			const addon = stageAddon(root, source, leaf, pkg.optionalDependencies[leaf]);
+			const release = stageRelease(root, source, version);
+			sharedPackages(shared, context);
+			shared.text(context.launcher, `import { fileURLToPath } from "node:url";\nprocess.env.PAOTUI_DATA_DIR = fileURLToPath(new URL("./data/", import.meta.url));\nprocess.env.PAOTUI_NATIVE_FILE = fileURLToPath(new URL("./${addon}", import.meta.url));\nawait import(${JSON.stringify(`./versions/${release}/server/index.mjs`)});\n`);
+		}
+		const saved = applyFiles([...shared.finish(), ...plans.flatMap(plan => plan.entries)]);
+		for (const { host, exclusiveNotes, entries } of plans) {
+			log(`${host}: ${removing ? entries.length ? "uninstalled; restored managed edits" : "no managed installation found" : entries.length ? "installed" : "already configured"}`);
+			for (const note of exclusiveNotes) log(`  ${note}`);
+		}
+		for (const dir of saved) log(`Backup: ${dir}`);
+		if (!removing) log(`Shared paotui ${version}: ${root}`);
+	} finally {
+		rmSync(lock, { recursive: true });
+	}
+}
