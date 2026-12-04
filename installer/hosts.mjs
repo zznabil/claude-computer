@@ -13,7 +13,6 @@ const firstFile = (...files) => files.find(existsSync) ?? files[0];
 const skill = guidance => `---\nname: paotui\ndescription: ${description}\n---\n\n${guidance}`;
 const put = (keys, value) => [keys, value];
 const add = (keys, value) => [keys, value, "add"];
-const remove = (keys, value) => [keys, value, "remove"];
 const del = keys => [keys, undefined, "delete"];
 
 export function configRoots(env, home) {
@@ -130,6 +129,9 @@ function openCodeServerPath(config) {
 
 const unsupported = exclusive => exclusive ? ["No built-in desktop toolset toggle for this host"] : [];
 const toggle = (key, already) => `${already ? "Already disabled" : "Disabled"}: ${key}`;
+function requireAvailable(exclusive, disabled, file) {
+	if (exclusive && disabled) throw new Error(`${file}: paotui is disabled; rerun install without --exclusive`);
+}
 
 export const hostWriters = {
 	claude(plan, { dir, file }, ctx, exclusive) {
@@ -154,6 +156,7 @@ export const hostWriters = {
 			ctx.collectSettings?.(direct?.env, file);
 			plan.config(file, "json", claudeStdio(direct ?? {}, ctx));
 			plan.text(rules, ctx.guidance);
+			plan.text(path.join(plugin, "SKILL.md"), skill(ctx.guidance));
 			return unsupported(exclusive);
 		}
 
@@ -215,31 +218,32 @@ export const hostWriters = {
 		codexPackage(plan, path.join(dir, "plugins", "cache", codexMarket, "paotui", ctx.version), ctx);
 		const config = plan.value(file, "toml");
 		const server = ["mcp_servers", "paotui"];
-		ctx.collectSettings?.(config.mcp_servers?.paotui?.env, file);
+		const existing = config.mcp_servers?.paotui ?? {};
+		requireAvailable(exclusive, existing.enabled === false, file);
+		ctx.collectSettings?.(existing.env, file);
 		const changes = [
-			put([...server, "command"], ctx.node), put([...server, "args"], [ctx.launcher]), put([...server, "enabled"], true),
+			...stdioFields(server, ctx),
 			put(["marketplaces", codexMarket, "source_type"], "local"), put(["marketplaces", codexMarket, "source"], marketRoot(ctx)),
-			put(["plugins", codexPlugin, "enabled"], true),
 		];
-		for (const key of ["url", "bearer_token_env_var", "http_headers", "env_http_headers"]) {
-			if (Object.hasOwn(config.mcp_servers?.paotui ?? {}, key)) changes.push(del([...server, key]));
-		}
+		changes.push(...dropFields(server, existing, "url", "bearer_token_env_var", "http_headers", "env_http_headers"));
+		const pluginEnabled = ["plugins", codexPlugin, "enabled"];
+		if (config.plugins?.[codexPlugin]?.enabled === undefined && !plan.history.has(file)) changes.push(put(pluginEnabled, true));
 		if (exclusive) for (const plugin of codexComputer) changes.push(put(["plugins", plugin, "enabled"], false));
-		plan.config(file, "toml", changes);
+		plan.config(file, "toml", changes, [[...server, "enabled"], pluginEnabled]);
 		return exclusive ? codexComputer.map(id => toggle(id, config.plugins?.[id]?.enabled === false)) : [];
 	},
 
 	omp(plan, { dir, file }, ctx, exclusive) {
-		const server = ["mcpServers", "paotui"];
-		const existing = plan.value(file, "json").mcpServers?.paotui ?? {};
+		const server = paotuiServer;
+		const mcp = plan.value(file, "json");
+		const existing = mcp.mcpServers?.paotui ?? {};
+		requireAvailable(exclusive, existing.enabled === false || mcp.disabledServers?.includes("paotui"), file);
 		ctx.collectSettings?.(existing.env, file);
 		const changes = [
 			put([...server, "type"], "stdio"), ...stdioFields(server, ctx),
 			...dropFields(server, existing, "url", "headers", "auth", "oauth"),
-			remove(["disabledServers"], "paotui"),
 		];
-		if (existing.enabled === false) changes.push(put([...server, "enabled"], true));
-		plan.config(file, "json", changes);
+		plan.config(file, "json", changes, [[...server, "enabled"]]);
 		if (!exclusive) return [];
 		const yaml = firstFile(path.join(dir, "config.yml"), path.join(dir, "config.yaml"));
 		const settings = path.join(dir, "settings.json");
@@ -255,6 +259,7 @@ export const hostWriters = {
 		const server = openCodeServerPath(config);
 		const existing = server.reduce((value, key) => value?.[key], config) ?? {};
 		const legacy = server.length === 2;
+		requireAvailable(exclusive, existing.enabled === false || existing.disabled === true, file);
 		const plugins = config.plugins !== undefined || config.plugin === undefined && !legacy ? "plugins" : "plugin";
 		ctx.collectSettings?.(existing.environment, file);
 		const changes = [
@@ -263,9 +268,7 @@ export const hostWriters = {
 			...dropFields(server, existing, "url", "headers", "oauth"),
 			add([plugins], pathToFileURL(opencodePackage(ctx)).href),
 		];
-		if (legacy && existing.enabled === false) changes.push(put([...server, "enabled"], true));
-		if (!legacy && existing.disabled === true) changes.push(put([...server, "disabled"], false));
-		plan.config(file, "json", changes);
+		plan.config(file, "json", changes, [[...server, "enabled"], [...server, "disabled"]]);
 		return unsupported(exclusive);
 	},
 
@@ -276,15 +279,15 @@ export const hostWriters = {
 		plan.text(path.join(plugin, "skills", "paotui", "SKILL.md"), skill(ctx.guidance));
 		const config = plan.value(file, "yaml");
 		const server = ["mcp_servers", "paotui"];
-		ctx.collectSettings?.(config.mcp_servers?.paotui?.env, file);
-		const changes = [
-			put([...server, "command"], ctx.node), put([...server, "args"], [ctx.launcher]), put([...server, "enabled"], true),
-			add(["plugins", "enabled"], "paotui"), remove(["plugins", "disabled"], "paotui"),
-		];
+		const existing = config.mcp_servers?.paotui ?? {};
+		requireAvailable(exclusive, existing.enabled === false, file);
+		ctx.collectSettings?.(existing.env, file);
+		const changes = stdioFields(server, ctx);
+		if (!config.plugins?.disabled?.includes("paotui") && !plan.history.has(file)) changes.push(add(["plugins", "enabled"], "paotui"));
 		// Hermes dispatches URL before command. Do not silently leave the old remote server active.
-		if (Object.hasOwn(config.mcp_servers?.paotui ?? {}, "url")) changes.push(del([...server, "url"]));
+		if (Object.hasOwn(existing, "url")) changes.push(del([...server, "url"]));
 		if (exclusive) changes.push(add(["agent", "disabled_toolsets"], "computer_use"));
-		plan.config(file, "yaml", changes);
+		plan.config(file, "yaml", changes, [[...server, "enabled"]]);
 		const disabled = config.agent?.disabled_toolsets;
 		return exclusive ? [toggle("computer_use (all platforms)", (Array.isArray(disabled) ? disabled : String(disabled ?? "").split(",").map(item => item.trim())).includes("computer_use"))] : [];
 	},

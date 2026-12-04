@@ -31,7 +31,7 @@ Run `npm install` first if you use a checkout. Name hosts to install only for th
 | OpenCode 1 and 2 (`opencode`) | Local plugin with guidance and JSONC MCP registration | Not applicable |
 | Hermes (`hermes`) | User plugin with skill and YAML MCP registration | `computer_use` on all platforms |
 
-Install updates an existing direct Claude Code or Antigravity `paotui` server in place. It adds native rules without adding a plugin server, so existing permission rules still apply.
+Install updates an existing direct Claude Code or Antigravity `paotui` server in place. Claude Code gains a personal skill and rules. Antigravity gains plugin rules. Neither gains a second server, so existing permission rules still apply.
 
 If install reports a duplicate, remove the unwanted registration and retry.
 
@@ -39,6 +39,8 @@ If install reports a duplicate, remove the unwanted registration and retry.
 npx --offline paotui install codex omp hermes --exclusive
 npx --offline paotui uninstall omp
 ```
+
+Install and upgrade leave disabled servers disabled. If `--exclusive` refuses a disabled server, rerun without `--exclusive` to keep its existing tool access.
 
 Run `install --all` from a newer archive to upgrade all hosts, then restart their sessions. Every host launches the same server and uses the same native addon and data folder under `%LOCALAPPDATA%\paotui`.
 

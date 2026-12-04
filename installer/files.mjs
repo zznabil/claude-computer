@@ -148,6 +148,35 @@ function keepsComments(format, text, required) {
 	return false;
 }
 
+function rebaseBooleans(current, history, paths) {
+	const { format, before, after } = history;
+	if (!paths || !format || current === null || current === after) return history;
+	const original = readConfig(format, before);
+	const installed = readConfig(format, after);
+	const live = readConfig(format, current);
+	const beforeChanges = [], afterChanges = [];
+	for (const keys of paths) {
+		const parents = keys.slice(0, -1);
+		const flag = keys.at(-1);
+		const previous = parents.reduce(own, installed);
+		const now = parents.reduce(own, live);
+		if (!isMapping(previous) || !isMapping(now)) continue;
+		const old = own(previous, flag), value = own(now, flag);
+		if (value === old || value !== undefined && typeof value !== "boolean" || old !== undefined && typeof old !== "boolean") continue;
+		// The live flag is user-owned. Keep it on a pre-existing registration,
+		// but don't leave an orphan flag when removing a newly installed server.
+		const change = [keys, value, value === undefined ? "delete" : "set"];
+		afterChanges.push(change);
+		if (isMapping(parents.reduce(own, original))) beforeChanges.push(change);
+	}
+	if (!afterChanges.length) return history;
+	return {
+		...history,
+		before: beforeChanges.length ? editConfig(format, before, beforeChanges) : before,
+		after: editConfig(format, after, afterChanges),
+	};
+}
+
 function overlappingEdit(file, history, key) {
 	const { backup, before, format } = history;
 	const recovery = backup && lstatSync(backup, { throwIfNoEntry: false })?.isFile()
@@ -158,9 +187,8 @@ function overlappingEdit(file, history, key) {
 	return new Error(`${file}: changes overlap paotui's edits${key ? ` at ${key}` : ""}; ${recovery}`);
 }
 
-function mergeText(current, { format, before, after }) {
-	const original = format === "yaml" ? before?.replaceAll("\r\n", "\n") : before;
-	const merged = diff3Merge(lines(current), lines(after), lines(original));
+function mergeText(current, { before, after }) {
+	const merged = diff3Merge(lines(current), lines(after), lines(before));
 	const result = [];
 	for (const chunk of merged) {
 		if (chunk.ok) {
@@ -180,8 +208,9 @@ function mergeText(current, { format, before, after }) {
 	}
 	// A restored last line may not have had a terminator before the user
 	// appended more lines (for example, a YAML footer comment).
+	const nl = current.includes("\r\n") ? "\r\n" : "\n";
 	return result.map((line, i) =>
-		i + 1 < result.length && line && !line.endsWith("\n") ? `${line}\n` : line).join("");
+		i + 1 < result.length && line && !line.endsWith("\n") ? `${line}${nl}` : line).join("");
 }
 
 function undo(file, current, history) {
@@ -252,12 +281,12 @@ export class FilePlan {
 		this.file(file).after = text;
 	}
 
-	config(file, format, changes) {
+	config(file, format, changes, userBooleans) {
 		const entry = this.file(file);
 		try {
-			const text = format === "yaml" ? entry.after?.replaceAll("\r\n", "\n") ?? null : entry.after;
-			entry.after = editConfig(format, text, changes);
+			entry.after = editConfig(format, entry.after, changes);
 			entry.format = format;
+			entry.userBooleans = userBooleans;
 		} catch (error) {
 			throw new Error(`${file}: ${error.message}`, { cause: error });
 		}
@@ -281,9 +310,12 @@ export class FilePlan {
 		} else if (this.stateFile) {
 			let updated = false;
 			for (const entry of this.files.values()) {
-				if (entry.before.text === entry.after) continue;
 				const previous = this.history.get(entry.file);
-				const before = previous ? undo(entry.file, entry.before.text, previous) : entry.before.text;
+				const changed = entry.before.text !== entry.after;
+				if (!changed && (!previous || !entry.userBooleans)) continue;
+				const adopted = previous && rebaseBooleans(entry.before.text, previous, entry.userBooleans);
+				const before = adopted ? undo(entry.file, entry.before.text, adopted) : entry.before.text;
+				if (!changed && adopted === previous) continue;
 				const backup = previous ? previous.backup : entry.before.text !== null ? this.backupFor(entry.file) : undefined;
 				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup });
 				updated = true;

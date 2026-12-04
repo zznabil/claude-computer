@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const checkout = path.resolve(process.env.PAOTUI_TEST_BUNDLE || fileURLToPath(new URL("../", import.meta.url)));
-const { readConfig } = await import(pathToFileURL(path.join(checkout, "installer/config-text.mjs")));
+const { editConfig, readConfig } = await import(pathToFileURL(path.join(checkout, "installer/config-text.mjs")));
 const { configRoots } = await import(pathToFileURL(path.join(checkout, "installer/hosts.mjs")));
 const { run } = await import(pathToFileURL(path.join(checkout, "installer/install.mjs")));
 const read = file => readFileSync(file, "utf8");
@@ -55,7 +55,7 @@ function fixtureConfigs(configs) {
 		[agy.file, '{"mcpServers":{"review":{"command":"keep"}}}\n'],
 		[path.join(agy.dir, "plugins", "paotui", "plugin.json"), '{"name":"paotui","version":"0.1.0","disabled":true}\n'],
 		[codex.file, win('# Codex fixture\nmodel = "old-model" # preserve this line\n\n[mcp_servers.paotui]\nurl = "http://127.0.0.1:9" # old endpoint\n\n[plugins."computer-use@openai-bundled"]\nenabled = true # keep toggle comment\n\n[plugins."unified-computer-use@openai-bundled"]\nenabled = false\n')],
-		[omp.file, '{"mcpServers":{"paotui":{"type":"http","url":"http://127.0.0.1:9","headers":{"X-Fixture":"old-remote"},"timeout":44000}},"disabledServers":["paotui","keep"]}\n'],
+		[omp.file, '{"mcpServers":{"paotui":{"type":"http","url":"http://127.0.0.1:9","headers":{"X-Fixture":"old-remote"},"timeout":44000}},"disabledServers":["keep"]}\n'],
 		[path.join(omp.dir, "config.yml"), win('# OMP settings\ncomputer:\n    enabled: true  # preserve toggle indent\n    maxWidth: 1200\n')],
 		[opencode.file, '{\n\t// Keep OpenCode comments and tabs.\n\t"model":"old-model",\n\t"mcp": {"servers": {"paotui":{"type":"remote","url":"http://127.0.0.1:9","oauth":false,"timeout":{"catalog":45000}}}},\n}\n'],
 		[hermes.file, win('# Hermes settings\nagent:\n  disabled_toolsets: ["image_gen"] # keep flow style\nplugins:\n  enabled: ["other"]\n  disabled: ["paotui", "later"]\nmcp_servers:\n  paotui:\n    url: "http://127.0.0.1:9" # old endpoint\n')],
@@ -116,8 +116,7 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 	assert.match(read(codex.file), /model = "old-model" # preserve this line\r\n/);
 	const ompSettings = path.join(omp.dir, "config.yml");
 	assert.equal(parse(ompSettings, "yaml").computer.enabled, false);
-	assert.match(read(ompSettings), /\n {4}enabled: false  # preserve toggle indent\n/);
-	assert.doesNotMatch(read(ompSettings), /\r/);
+	assert.match(read(ompSettings), /\r\n {4}enabled: false  # preserve toggle indent\r\n/);
 	assert.deepEqual(parse(omp.file).disabledServers, ["keep"]);
 	const ompServer = parse(omp.file).mcpServers.paotui;
 	assert.deepEqual(ompServer, { type: "stdio", command: process.execPath, args: [launcher], timeout: 44000 });
@@ -127,10 +126,9 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 	assert.match(read(opencode.file), /\t\/\/ Keep OpenCode comments and tabs\.\n\t"model":"old-model",/);
 	const hermesConfig = parse(hermes.file, "yaml");
 	assert.equal(hermesConfig.mcp_servers.paotui.url, undefined);
-	assert.deepEqual(hermesConfig.plugins, { enabled: ["other", "paotui"], disabled: ["later"] });
+	assert.deepEqual(hermesConfig.plugins, { enabled: ["other"], disabled: ["paotui", "later"] });
 	assert.deepEqual(hermesConfig.agent.disabled_toolsets, ["image_gen", "computer_use"]);
-	assert.match(read(hermes.file), /\["image_gen", "computer_use"\] # keep flow style\n/);
-	assert.doesNotMatch(read(hermes.file), /\r/);
+	assert.match(read(hermes.file), /\["image_gen", "computer_use"\] # keep flow style\r\n/);
 	for (const message of ["Disabled: computer-use@openai-bundled", "Already disabled: unified-computer-use@openai-bundled", "Disabled: computer.enabled", "Disabled: computer_use (all platforms)"]) {
 		assert.ok(output.includes(`  ${message}`));
 	}
@@ -157,14 +155,14 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 	assert.deepEqual(serverCommands(configs), Array(6).fill(command));
 
 	write(opencode.file, read(opencode.file).replace('"old-model"', '"new-model"'));
-	write(hermes.file, `${read(hermes.file)}# Local note added after installation.\n`);
+	write(hermes.file, `${read(hermes.file)}# Local note added after installation.\r\n`);
 	for (const host of Object.keys(configs)) {
 		assert.match(invoke(["uninstall", host])[0], /uninstalled; restored managed edits/);
 		assert.match(invoke(["uninstall", host])[0], /no managed installation found/);
 	}
 	for (const [file, original] of originals) {
 		const expected = file === opencode.file ? original.replace('"old-model"', '"new-model"')
-			: file === hermes.file ? `${original.replaceAll("\r\n", "\n")}# Local note added after installation.\n` : original;
+			: file === hermes.file ? `${original}# Local note added after installation.\r\n` : original;
 		assert.equal(read(file), expected, file);
 	}
 	assert.ok(!existsSync(path.join(claude.dir, "skills", "paotui", ".claude-plugin", "plugin.json")));
@@ -185,6 +183,7 @@ for (const type of ["stdio", "http"]) test(`Claude keeps direct ${type} registra
 	const { dir, file } = configs.claude;
 	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
 	const rules = path.join(dir, "rules", "paotui.md");
+	const skill = path.join(dir, "skills", "paotui", "SKILL.md");
 	const settings = path.join(dir, "settings.json");
 	const policy = { permissions: { deny: ["mcp__paotui__click"], allow: ["mcp__paotui__capabilities"] } };
 	const policyText = win(JSON.stringify(policy, null, 2) + "\n");
@@ -202,6 +201,7 @@ for (const type of ["stdio", "http"]) test(`Claude keeps direct ${type} registra
 	assert.deepEqual(parse(file), { projects, mcpServers: { paotui: { type: "stdio", ...options, command: process.execPath, args: [launcher] }, unrelated } });
 	assert.equal(read(settings), policyText);
 	assert.ok(!existsSync(manifest), "a plugin would put tools under a second namespace");
+	assert.match(read(skill), /^---\nname: paotui\n/);
 	assert.match(read(rules), /paotui/);
 	const installed = read(file);
 	assert.equal(invoke(["install", "claude"])[0], "claude: already configured");
@@ -210,6 +210,7 @@ for (const type of ["stdio", "http"]) test(`Claude keeps direct ${type} registra
 	assert.equal(read(file), original);
 	assert.equal(read(settings), policyText);
 	assert.ok(!existsSync(rules));
+	assert.ok(!existsSync(skill));
 });
 
 for (const endpoint of ["stdio", "serverUrl", "url", "httpUrl"]) test(`Antigravity keeps direct ${endpoint} settings and its existing permission namespace`, t => {
@@ -353,15 +354,99 @@ for (const version of [1, 2]) test(`OpenCode ${version} keeps its configuration 
 	write(file, original);
 	invoke(["install", "opencode"]);
 	const after = parse(file);
-	const enabled = version === 1 ? { enabled: true } : { disabled: false };
 	assert.deepEqual(version === 1 ? after.mcp.paotui : after.mcp.servers.paotui,
-		{ ...server, command: [process.execPath, launcher], ...enabled });
+		{ ...server, command: [process.execPath, launcher] });
 	if (version === 1) assert.equal(after.mcp.servers, undefined);
 	assert.deepEqual(after.mcp.review, other);
 	assert.deepEqual(after[pluginKey], [...config[pluginKey], pathToFileURL(path.join(root, "packages", "opencode", "paotui")).href]);
 	assert.match(read(file), /^\/\/ Keep this comment\./);
 	invoke(["uninstall", "opencode"]);
 	assert.equal(read(file), original);
+});
+
+const availabilityFixtures = [
+	["Codex", "codex", "toml", "[mcp_servers.paotui]\ncommand = \"old\"\n", ["mcp_servers", "paotui"], ["enabled"], false, true],
+	["OMP list", "omp", "json", '{"mcpServers":{"paotui":{"command":"old"}}}\n', ["mcpServers", "paotui"], ["disabledServers"], ["paotui", "keep"], ["keep"]],
+	["OMP flag", "omp", "json", '{"mcpServers":{"paotui":{"command":"old"}}}\n', ["mcpServers", "paotui"], ["enabled"], false, true],
+	["OpenCode 1", "opencode", "json", '{"mcp":{"paotui":{"type":"local","command":["old"]}}}\n', ["mcp", "paotui"], ["enabled"], false, true],
+	["OpenCode 2", "opencode", "json", '{"plugins":[],"mcp":{"servers":{"paotui":{"type":"local","command":["old"]}}}}\n', ["mcp", "servers", "paotui"], ["disabled"], true, false],
+	["Hermes", "hermes", "yaml", "mcp_servers:\n  paotui:\n    command: old\n", ["mcp_servers", "paotui"], ["enabled"], false, true],
+];
+
+for (const [label, host, format, seed, server, flag, off, on] of availabilityFixtures) {
+	const keys = flag[0] === "disabledServers" ? flag : [...server, ...flag];
+	const get = (config, path) => path.reduce((value, key) => value?.[key], config);
+	const configured = (text, value) => editConfig(format, text, [[keys, value]]);
+	const command = launcher => host === "opencode" ? [process.execPath, launcher] : process.execPath;
+	test(`${label} migrates an existing disabled server without turning it on`, t => {
+		const { configs, launcher, invoke, temp } = scratch(t);
+		const { file } = configs[host];
+		const original = configured(seed, off);
+		write(file, original);
+		assert.throws(() => invoke(["install", "agy", host, "--exclusive"]), /paotui is disabled; rerun install without --exclusive/);
+		assert.equal(read(file), original);
+		assert.ok(!existsSync(configs.agy.dir));
+		assert.ok(!existsSync(launcher));
+		invoke(["install", host]);
+		assert.deepEqual(get(parse(file, format), keys), off);
+		assert.deepEqual(get(parse(file, format), [...server, "command"]), command(launcher));
+		write(file, configured(read(file), on));
+		invoke(["install", host, "--exclusive"], newerSource(temp, "99.0.0"));
+		assert.deepEqual(get(parse(file, format), keys), on);
+		invoke(["uninstall", host]);
+		const expected = configured(original, on);
+		assert.deepEqual(parse(file, format), format === "json" ? JSON.parse(expected) : readConfig(format, expected));
+	});
+
+	test(`${label} honours a disablement added after install without accepting other overlapping edits`, t => {
+		const { configs, env, launcher, invoke, temp } = scratch(t);
+		const { file } = configs[host];
+		if (label === "OpenCode 2") write(file, '{"plugins":[],"mcp":{"servers":{}}}\n');
+		const version = JSON.parse(read(path.join(checkout, "package.json"))).version;
+		invoke(["install", host, "--exclusive"]);
+		assert.deepEqual(get(parse(file, format), [...server, "command"]), command(launcher));
+		const disabled = configured(read(file), off);
+		write(file, disabled);
+		const source = newerSource(temp, "99.0.0");
+		assert.throws(() => invoke(["install", host, "--exclusive"], source), /paotui is disabled; rerun install without --exclusive/);
+		assert.equal(read(file), disabled);
+		assert.equal(probeVersion(launcher, env), version);
+		invoke(["install", host], source);
+		assert.equal(read(file), disabled);
+		assert.equal(probeVersion(launcher, env), "99.0.0");
+		const changed = editConfig(format, disabled, [[[...server, "command"], host === "opencode" ? ["other"] : "other"]]);
+		write(file, changed);
+		assert.throws(() => invoke(["install", host], source), /changes overlap paotui's edits/);
+		assert.equal(read(file), changed);
+		write(file, disabled);
+		invoke(["uninstall", host]);
+		const restored = existsSync(file) ? parse(file, format) : {};
+		assert.equal(get(restored, server), undefined);
+		if (keys === flag) assert.deepEqual(get(restored, keys), off);
+	});
+}
+
+for (const style of ["block", "flow"]) for (const boundary of ["sibling", "eof"]) test(`Hermes round-trips ${style} args at ${boundary} with CRLF and comments`, t => {
+	const { configs, launcher, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	const first = "    args:\n      - old # Keep the first note.";
+	const args = style === "flow" ? '    args: [old, # Keep the first note.\n      old-extra # Keep the final note.\n    ]'
+		: boundary === "eof" ? first : `${first}\n      - old-extra # Keep the final note.`;
+	const sibling = boundary === "sibling" ? "\n    enabled: false # Keep the sibling note.\n" : "";
+	const original = win(`plugins: {enabled: [paotui]}\nmcp_servers:\n  paotui:\n    command: old\n${args}${sibling}`);
+	write(file, original);
+	invoke(["install", "hermes"]);
+	const migrated = read(file);
+	assert.deepEqual(parse(file, "yaml").mcp_servers.paotui.args, [launcher]);
+	assert.ok(migrated.includes("# Keep the first note."));
+	if (args !== first) assert.ok(migrated.includes("# Keep the final note."));
+	assert.ok(!migrated.replaceAll("\r\n", "").includes("\n"), migrated);
+	if (style === "block") assert.match(migrated, /args:\r\n {6}- /);
+	if (boundary === "sibling") assert.match(migrated, /^ {4}enabled: false # Keep the sibling note\.\r$/m);
+	const footer = "\r\n# Keep the later footer.\r\n";
+	write(file, migrated + footer);
+	invoke(["uninstall", "hermes"]);
+	assert.equal(read(file), original + footer);
 });
 
 test("install keeps effective cache and plugin settings without copying other files", t => {
@@ -415,10 +500,10 @@ test("Hermes uninstall retains unrelated YAML changes and a footer after an unte
 	const original = "# Hermes\nunrelated: original\nmcp_servers:\n  paotui:\n    url: http://127.0.0.1:9";
 	write(file, win(original));
 	invoke(["install", "hermes", "--exclusive"]);
-	const footer = "# Unrelated settings added after installation.\n";
+	const footer = "# Unrelated settings added after installation.\r\n";
 	write(file, read(file).replace("unrelated: original", "unrelated: changed") + footer);
 	invoke(["uninstall", "hermes"]);
-	assert.equal(read(file), `${original.replace("unrelated: original", "unrelated: changed")}\n${footer}`);
+	assert.equal(read(file), `${win(original.replace("unrelated: original", "unrelated: changed"))}\r\n${footer}`);
 });
 
 test("Hermes uninstall keeps siblings added to a formerly null MCP mapping", t => {
@@ -433,7 +518,7 @@ test("Hermes uninstall keeps siblings added to a formerly null MCP mapping", t =
 	const edited = installed.replace(/^mcp_servers: .*\n/m,
 		`mcp_servers: # Originally empty.\n  paotui: ${JSON.stringify(managed)}\n${sibling}`);
 	assert.notEqual(edited, installed);
-	const overlap = edited.replace('"enabled":true', '"enabled":false');
+	const overlap = edited.replace(JSON.stringify(process.execPath), '"other"');
 	assert.notEqual(overlap, edited);
 	write(file, overlap);
 	assert.throws(() => invoke(["uninstall", "hermes"]), /changes overlap paotui's edits at mcp_servers\.paotui/);
@@ -549,7 +634,7 @@ test("uninstall removes only paotui from a newly created plugin list", t => {
 	assert.equal(read(hermes.file), win(`plugins:\n  enabled:\n    - unrelated # ${note}\n`));
 });
 
-test("uninstall restores a disabled plugin without changing later YAML list members", t => {
+test("install and uninstall preserve a disabled Hermes guidance plugin and later YAML list members", t => {
 	const { configs, invoke } = scratch(t);
 	const { file } = configs.hermes;
 	write(file, "plugins:\n  disabled:\n    - paotui\n    - original # Original plugin.\n");
@@ -558,7 +643,7 @@ test("uninstall restores a disabled plugin without changing later YAML list memb
 	write(file, win(installed.replace("    - original # Original plugin.\n",
 		"    - unrelated # Added after install.\n    - original # Original plugin.\n")));
 	invoke(["uninstall", "hermes"]);
-	assert.deepEqual(parse(file, "yaml"), { plugins: { disabled: ["unrelated", "paotui", "original"] } });
+	assert.deepEqual(parse(file, "yaml"), { plugins: { disabled: ["paotui", "unrelated", "original"] } });
 	assert.ok(read(file).includes("    - unrelated # Added after install.\r\n"));
 	assert.ok(read(file).includes("    - original # Original plugin.\r\n"));
 });

@@ -31,9 +31,12 @@ function flowAppend(text, close, spans, entry, comment, multiline = true) {
 	const ownLine = multiline && line > 0 && /^[\t ]*$/.test(text.slice(line, close));
 	const at = ownLine ? line : close;
 	const nl = newlineOf(text);
-	const indent = spans.length ? indentOf(text, spans[0][0]) : `${text.slice(line, close)}${text.includes("\n\t") ? "\t" : "  "}`;
 	const needsComma = last !== undefined && !trailing;
-	const prefix = ownLine ? indent : last !== undefined && (last === at || !/\s/.test(text[at - 1])) ? " " : "";
+	let prefix = last !== undefined && (last === at || !/\s/.test(text[at - 1])) ? " " : "";
+	if (ownLine) {
+		const firstIndent = spans.length ? indentOf(text, spans[0][0]) : "";
+		prefix = firstIndent.length > close - line ? firstIndent : `${text.slice(line, close)}${text.includes("\n\t") ? "\t" : "  "}`;
+	}
 	const insertion = `${prefix}${entry}${trailing ? "," : ""}${ownLine ? nl : ""}`;
 	if (!needsComma) return replace(text, at, at, insertion);
 	return text.slice(0, last) + "," + text.slice(last, at) + insertion + text.slice(at);
@@ -124,6 +127,45 @@ function appendYamlBlock(text, range, indent, fragment) {
 	return replace(text, at, at, (at > 0 && text[at - 1] !== "\n" ? nl : "") + lines);
 }
 
+function setYamlSequence(text, key, seq, values) {
+	const count = seq.items.length;
+	const retained = Math.min(count, values.length);
+	const nl = newlineOf(text);
+	if (seq.flow) {
+		const spans = seq.items.map(item => item.range);
+		let close = seq.range[1] - 1;
+		while (spans.length > retained) {
+			const size = text.length;
+			text = flowRemove(text, close, spans, spans.length - 1, hashComment);
+			spans.pop();
+			close += text.length - size;
+		}
+		if (values.length > count) text = flowAppend(text, close, spans, values.slice(count).map(value => JSON.stringify(value)).join(", "), hashComment);
+	} else if (values.length > count) {
+		text = appendYamlBlock(text, seq.items.at(-1).range, column(text, seq.range[0]), stringify(values.slice(count)));
+	} else if (retained < count) {
+		const dash = seq.srcToken.items[retained].start.find(token => token.type === "seq-item-ind");
+		const end = seq.range[1];
+		const start = lineStart(text, dash.offset);
+		const comments = configComments("yaml", text.slice(start, end));
+		const indent = " ".repeat(dash.indent);
+		const lines = comments.map(comment => indent + comment);
+		if (!retained) lines.unshift(`${" ".repeat(Math.max(dash.indent, column(text, key.range[0]) + 2))}[]`);
+		text = replace(text, start, end, lines.join(nl) + (lines.length && text[end - 1] === "\n" ? nl : ""));
+	}
+	for (let i = retained - 1; i >= 0; i--) {
+		const item = seq.items[i];
+		if (isDeepStrictEqual(item.toJSON(), values[i])) continue;
+		const [start, end] = item.range;
+		const source = text.slice(start, end);
+		const notes = configComments("yaml", source);
+		const suffix = (notes.length ? ` ${notes.join(`${nl}${" ".repeat(column(text, start))}`)}` : "") +
+			(source.endsWith("\n") || notes.length && seq.flow ? nl : "");
+		text = replace(text, start, end, JSON.stringify(values[i]) + suffix);
+	}
+	return text;
+}
+
 export const yamlListMembers = text => text.split(",").map(name => name.trim()).filter(Boolean);
 
 function changeYaml(text, keys, value, op, at) {
@@ -208,6 +250,7 @@ function changeYaml(text, keys, value, op, at) {
 		if (op === "add" && typeof item.value !== "string") throw new Error(`Expected a sequence at ${keys.join(".")}`);
 		const old = op === "add" ? yamlListMembers(item.value) : item.toJSON();
 		if (op === "add" && old.includes(value) || op === "set" && isDeepStrictEqual(old, value)) return text;
+		if (op === "set" && isSeq(item) && Array.isArray(value)) return setYamlSequence(text, pair.key, item, value);
 		return replace(text, item.range[0], item.range[1], JSON.stringify(op === "add" ? [...old, value] : value));
 	}
 }
