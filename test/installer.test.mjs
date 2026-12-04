@@ -105,7 +105,7 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 	assert.deepEqual(serverCommands(configs), Array(6).fill(command));
 	assert.deepEqual(JSON.parse(read(claude.file)).mcpServers, { review: { command: "keep" } });
 	assert.deepEqual(JSON.parse(read(agy.file)).mcpServers, { review: { command: "keep" } });
-	assert.equal(parse(path.join(claude.dir, "settings.json")).enabledPlugins["paotui@paotui"], false);
+	assert.deepEqual(parse(path.join(claude.dir, "settings.json")).enabledPlugins, { "review@local": true, "paotui@skills-dir": true });
 	assert.equal(parse(path.join(agy.dir, "plugins", "paotui", "plugin.json")).disabled, true);
 	const codexConfig = parse(codex.file, "toml");
 	assert.equal(codexConfig.mcp_servers.paotui.url, undefined);
@@ -235,10 +235,10 @@ for (const identity of ["paotui@paotui", "paotui@skills-dir"]) test(`Claude pres
 	assert.equal(read(settings), original);
 });
 
-for (const legacy of [true, false]) test(`Claude refuses conflicting plugin preferences with legacy ${legacy}`, t => {
+for (const [legacy, skills] of [[true, false], [false, true], [true, true]]) test(`Claude refuses competing plugin preferences ${legacy}/${skills}`, t => {
 	const { configs, launcher, invoke, root } = scratch(t);
 	const settings = path.join(configs.claude.dir, "settings.json");
-	const original = JSON.stringify({ enabledPlugins: { "paotui@paotui": legacy, "paotui@skills-dir": !legacy } });
+	const original = JSON.stringify({ enabledPlugins: { "paotui@paotui": legacy, "paotui@skills-dir": skills } });
 	write(settings, original);
 	assert.throws(() => invoke(["install", "hermes", "claude"]), error =>
 		error.message.includes(settings) && error.message.includes("conflicting preferences") && error.message.includes("rerun install"));
@@ -257,7 +257,7 @@ for (const legacy of [true, undefined]) test(`Claude keeps user changes to a man
 	if (legacy) write(settings, JSON.stringify({ enabledPlugins: { "paotui@paotui": true } }));
 	invoke(["install", "claude"]);
 	assert.equal(parse(settings).enabledPlugins[id], true);
-	assert.equal(parse(settings).enabledPlugins["paotui@paotui"], legacy ? false : undefined);
+	assert.equal(parse(settings).enabledPlugins["paotui@paotui"], undefined);
 	const removed = editConfig("json", read(settings), [[["enabledPlugins", id], undefined, "delete"]]);
 	write(settings, removed);
 	invoke(["install", "claude"], newerSource(temp, "99.0.0"));
@@ -269,6 +269,24 @@ for (const legacy of [true, undefined]) test(`Claude keeps user changes to a man
 		invoke(["install", "claude"]);
 		assert.equal(read(settings), changed);
 	}
+});
+
+for (const enabled of [true, false]) test(`Claude clears a previously managed legacy key when the replacement is ${enabled}`, t => {
+	const { configs, invoke, root, temp } = scratch(t);
+	const settings = path.join(configs.claude.dir, "settings.json");
+	const legacy = ["enabledPlugins", "paotui@paotui"], skills = ["enabledPlugins", "paotui@skills-dir"];
+	write(settings, '{"enabledPlugins":{"paotui@paotui":true,"other@market":false}}\n');
+	invoke(["install", "claude"]);
+	// Earlier installers recorded the migrated key as false instead of removing it.
+	const scopes = path.join(root, "hosts");
+	const state = path.join(scopes, readdirSync(scopes).find(file => file.startsWith("claude-")));
+	const history = JSON.parse(read(state));
+	const record = history.find(([file]) => file === settings)[1];
+	record.after = editConfig("json", record.after, [[legacy, false]]);
+	write(state, JSON.stringify(history));
+	write(settings, editConfig("json", record.after, [[skills, enabled]]));
+	invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+	assert.deepEqual(parse(settings).enabledPlugins, { "paotui@skills-dir": enabled, "other@market": false });
 });
 
 for (const endpoint of ["stdio", "serverUrl", "url", "httpUrl"]) test(`Antigravity keeps direct ${endpoint} settings and its existing permission namespace`, t => {

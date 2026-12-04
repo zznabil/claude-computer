@@ -67,18 +67,20 @@ function claudePluginChanges(plan, settings, manifest, plugins) {
 	const legacy = plugins?.[claudeLegacy];
 	const skills = plugins?.[claudeSkills];
 	const previous = plan.history.get(settings);
-	if (typeof legacy === "boolean" && typeof skills === "boolean" && legacy !== skills) {
-		// A completed migration leaves the old identity explicitly off. It is
-		// not a competing preference unless the user has changed it.
-		const retired = legacy === false && previous &&
-			readConfig("json", previous.before).enabledPlugins?.[claudeLegacy] === true &&
-			readConfig("json", previous.after).enabledPlugins?.[claudeLegacy] === false;
-		if (!retired) throw new Error(
-			`${settings}: ${claudeLegacy} and ${claudeSkills} have conflicting preferences; remove the unwanted preference and rerun install`,
+	// An explicit legacy key reserves the plugin name in Claude, even when
+	// false. Clear it only when the installer owns it or transfers its access.
+	if (legacy === false && typeof skills === "boolean" && previous &&
+		readConfig("json", previous.before).enabledPlugins?.[claudeLegacy] === true &&
+		readConfig("json", previous.after).enabledPlugins?.[claudeLegacy] === false) {
+		return [del(claudePreferences[0])];
+	}
+	if (typeof legacy === "boolean" && typeof skills === "boolean" && (legacy || skills)) {
+		throw new Error(
+			`${settings}: ${claudeLegacy} and ${claudeSkills} have conflicting preferences for the same plugin name; remove the unwanted preference and rerun install`,
 		);
 	}
 	if (skills !== undefined || previous || plan.history.has(manifest)) return [];
-	if (legacy === true) return [put(claudePreferences[0], false), put(claudePreferences[1], true)];
+	if (legacy === true) return [del(claudePreferences[0]), put(claudePreferences[1], true)];
 	if (legacy === false) return [put(claudePreferences[1], false)];
 	return plan.file(manifest).before.text === null ? [put(claudePreferences[1], true)] : [];
 }

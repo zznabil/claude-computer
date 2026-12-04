@@ -42,7 +42,9 @@ npx --offline paotui uninstall omp
 
 Install and upgrade leave disabled servers disabled. If `--exclusive` refuses a disabled server, rerun without `--exclusive` to keep its existing tool access.
 
-The installer keeps an explicitly disabled Claude Code plugin disabled. If its old and new plugin preferences conflict, remove the unwanted preference and retry.
+The installer transfers an active legacy Claude Code plugin preference to the new plugin. It keeps an explicitly disabled plugin disabled.
+
+If both Claude Code plugin identities compete, remove the unwanted preference and retry.
 
 If Hermes reports a shared YAML value it cannot safely edit, expand the indicated alias or merge into explicit values and retry.
 
