@@ -42,7 +42,7 @@ npx --offline paotui uninstall omp
 
 Install and upgrade leave disabled servers disabled. If `--exclusive` refuses a disabled server, rerun without `--exclusive` to keep its existing tool access.
 
-The installer transfers an active legacy Claude Code plugin preference to the new plugin. It keeps an explicitly disabled plugin disabled.
+The installer carries forward saved Claude Code plugin settings without enabling a disabled plugin. Uninstall returns the current enablement preference to the legacy plugin after an identity transfer.
 
 If both Claude Code plugin identities compete, remove the unwanted preference and retry.
 

@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBundledAddon, unsupportedHost } from "../server/platform.mjs";
 import { applyFiles, FilePlan, json, keyFor } from "./files.mjs";
-import { configRoots, hostWriters, isInstalled, preparePackages, sharedPackages, writeOmpStore } from "./hosts.mjs";
+import { configRoots, hostWriters, isInstalled, preparePackages, restoreClaudePreferences, sharedPackages, writeOmpStore } from "./hosts.mjs";
 import { collectSettings, migrateSettings } from "./settings.mjs";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -133,6 +133,7 @@ export function run(args, { env = process.env, log = console.log, source = packa
 				...context,
 				collectSettings: (overrides, file) => collectSettings(sources, env, home, overrides, file),
 			} : context;
+			if (removing && host === "claude") restoreClaudePreferences(plan, config);
 			const exclusiveNotes = removing ? [] : hostWriters[host](plan, config, hostContext, exclusive);
 			const entries = plan.finish(removing);
 			if (host === "omp") entries.push(...planOmpStore(shared, config, path.basename(scope), context, backups, removing));

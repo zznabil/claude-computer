@@ -1,8 +1,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { readConfig } from "./config-text.mjs";
-import { json, physicalPath } from "./files.mjs";
+import { editConfig, readConfig } from "./config-text.mjs";
+import { json, physicalPath, readText } from "./files.mjs";
 
 const description = "Inspect and act on desktop windows with paotui. Read before using desktop tools.";
 const codexMarket = "paotui-local";
@@ -62,6 +62,56 @@ const claudeStdio = (existing, ctx) => [
 const claudeLegacy = "paotui@paotui";
 const claudeSkills = "paotui@skills-dir";
 const claudePreferences = [claudeLegacy, claudeSkills].map(id => ["enabledPlugins", id]);
+const claudeEnabled = text => readConfig("json", text).enabledPlugins;
+const claudeManifest = dir => path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+
+function claudeLegacyAdoption(plan, settings) {
+	const history = plan.history.get(settings);
+	if (!history) return;
+	let original = claudeEnabled(history.before);
+	if (typeof original?.[claudeLegacy] !== "boolean" || original[claudeSkills] !== undefined) {
+		// Earlier versions rebased both flags into the same undo snapshot.
+		if (!history.backup) return;
+		original = claudeEnabled(readText(history.backup));
+	}
+	if (typeof original?.[claudeLegacy] === "boolean" && original[claudeSkills] === undefined) return history;
+}
+
+function claudeRetiredLegacy(history, legacy) {
+	return legacy === false && history &&
+		claudeEnabled(history.before)?.[claudeLegacy] === true &&
+		claudeEnabled(history.after)?.[claudeLegacy] === false;
+}
+
+function checkClaudePreferences(settings, legacy, skills, command) {
+	if (typeof legacy === "boolean" && typeof skills === "boolean" && (legacy || skills)) {
+		throw new Error(
+			`${settings}: ${claudeLegacy} and ${claudeSkills} have conflicting preferences for the same plugin name; remove the unwanted preference and rerun ${command}`,
+		);
+	}
+}
+
+export function restoreClaudePreferences(plan, { dir }) {
+	const settings = path.join(dir, "settings.json");
+	const history = claudeLegacyAdoption(plan, settings);
+	if (!history) return;
+	const live = plan.value(settings, "json").enabledPlugins;
+	const legacy = live?.[claudeLegacy];
+	const skills = live?.[claudeSkills];
+	const retired = claudeRetiredLegacy(history, legacy);
+	if (!retired) checkClaudePreferences(settings, legacy, skills, "uninstall");
+	// Skills-directory plugins are enabled by default when present. A legacy
+	// key blocks that default unless it is the installer's old retirement flag.
+	const enabled = !retired && typeof legacy === "boolean" ? legacy
+		: skills !== false && plan.value(claudeManifest(dir), "json").mcpServers?.paotui !== undefined;
+	const entry = plan.file(settings);
+	const original = claudeEnabled(history.before);
+	if (entry.before.text === history.after && original?.[claudeLegacy] === enabled && original[claudeSkills] === undefined) return;
+	plan.config(settings, "json", [put(claudePreferences[0], enabled), del(claudePreferences[1])]);
+	// Only the two managed keys change; keep unrelated live text as the
+	// baseline instead of restoring an older settings file over it.
+	plan.history.set(settings, { ...history, before: entry.after, after: entry.before.text });
+}
 
 function claudePluginChanges(plan, settings, manifest, plugins) {
 	const legacy = plugins?.[claudeLegacy];
@@ -69,16 +119,12 @@ function claudePluginChanges(plan, settings, manifest, plugins) {
 	const previous = plan.history.get(settings);
 	// An explicit legacy key reserves the plugin name in Claude, even when
 	// false. Clear it only when the installer owns it or transfers its access.
-	if (legacy === false && typeof skills === "boolean" && previous &&
-		readConfig("json", previous.before).enabledPlugins?.[claudeLegacy] === true &&
-		readConfig("json", previous.after).enabledPlugins?.[claudeLegacy] === false) {
+	if (typeof skills === "boolean" && claudeRetiredLegacy(previous, legacy)) {
+		const after = editConfig("json", previous.after, [put(claudePreferences[1], skills)]);
+		plan.history.set(settings, { ...previous, after });
 		return [del(claudePreferences[0])];
 	}
-	if (typeof legacy === "boolean" && typeof skills === "boolean" && (legacy || skills)) {
-		throw new Error(
-			`${settings}: ${claudeLegacy} and ${claudeSkills} have conflicting preferences for the same plugin name; remove the unwanted preference and rerun install`,
-		);
-	}
+	checkClaudePreferences(settings, legacy, skills, "install");
 	if (skills !== undefined || previous || plan.history.has(manifest)) return [];
 	if (legacy === true) return [del(claudePreferences[0]), put(claudePreferences[1], true)];
 	if (legacy === false) return [put(claudePreferences[1], false)];
@@ -163,7 +209,7 @@ function requireAvailable(exclusive, disabled, file) {
 export const hostWriters = {
 	claude(plan, { dir, file }, ctx, exclusive) {
 		const plugin = path.join(dir, "skills", "paotui");
-		const manifestPath = path.join(plugin, ".claude-plugin", "plugin.json");
+		const manifestPath = claudeManifest(dir);
 		const settings = path.join(dir, "settings.json");
 		const user = plan.value(settings, "json");
 		const direct = plan.value(file, "json").mcpServers?.paotui;
@@ -191,7 +237,9 @@ export const hostWriters = {
 		const { icon, userConfig, mcpServers, ...claude } = JSON.parse(readFileSync(path.join(ctx.source, ".claude-plugin", "plugin.json"), "utf8"));
 		const legacyPreference = user.enabledPlugins?.[claudeLegacy];
 		const skillsPreference = user.enabledPlugins?.[claudeSkills];
-		const skillsAvailable = skillsPreference ?? (legacyPreference !== false);
+		const legacyAdopted = legacyPreference !== undefined || claudeLegacyAdoption(plan, settings);
+		const skillsOptions = user.pluginConfigs?.[claudeSkills]?.options;
+		const legacyOptions = legacyAdopted ? user.pluginConfigs?.[claudeLegacy]?.options : undefined;
 		const manifestChanges = [
 			...Object.entries(claude).map(([key, value]) => put([key], value)),
 			...claudeStdio(existing ?? {}, ctx),
@@ -200,23 +248,26 @@ export const hostWriters = {
 			const name = `PAOTUI_${key.toUpperCase()}`;
 			const value = existing?.env?.[name];
 			if (value !== undefined && value !== mcpServers.paotui.env[name]) continue;
-			const saved = user.pluginConfigs?.[claudeSkills]?.options?.[key] ??
-				(legacyPreference === true ? user.pluginConfigs?.[claudeLegacy]?.options?.[key] : undefined);
+			const saved = skillsOptions?.[key] ?? legacyOptions?.[key];
 			if (typeof saved === "string" || typeof saved === "number") manifestChanges.push(put([...paotuiServer, "env", name], String(saved)));
 			else if (value !== undefined) manifestChanges.push(del([...paotuiServer, "env", name]));
 		}
 		if (legacyPreference !== true && !existing) ctx.collectSettings?.(undefined, file);
 		const data = path.join(dir, "plugins", "data");
-		if (legacyPreference === true || !existing && skillsAvailable) {
+		if (legacyAdopted || !existing && skillsPreference === undefined) {
 			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-paotui") }, settings);
 		}
-		if (existing && skillsAvailable) {
-			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-skills-dir"), ...existing.env }, settings);
+		if (existing || skillsPreference !== undefined || skillsOptions) {
+			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-skills-dir"), ...existing?.env }, settings);
 		}
 		plan.config(manifestPath, "json", manifestChanges);
 		plan.text(path.join(plugin, "skills", "paotui", "SKILL.md"), skill(ctx.guidance));
 		plan.text(rules, ctx.guidance);
-		if (preferences.length || plan.history.has(settings)) plan.config(settings, "json", preferences, claudePreferences);
+		// Keep the original legacy identity in the undo snapshot; its current
+		// replacement preference is transferred only when uninstalling.
+		if (preferences.length || !legacyAdopted && plan.history.has(settings)) {
+			plan.config(settings, "json", preferences, legacyAdopted ? undefined : claudePreferences);
+		}
 		return unsupported(exclusive);
 	},
 
