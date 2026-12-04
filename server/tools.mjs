@@ -9,7 +9,7 @@ import { cropScale, decodePng, encodePng, isUniform, pngDimensions } from "./bla
 import { captureCaps, estimateImageTokens, imageCostLine } from "./image-cost.mjs";
 import { screenshotDelta } from "./delta.mjs";
 import { layoutAxFrames, renderAxFrame } from "./ax-frames.mjs";
-import { win32ValueMatches } from "./win32-value.mjs";
+import { win32Values } from "./win32-value.mjs";
 
 const TAKEOVER = SETTINGS.takeover;
 const MAX_W = SETTINGS.max_width;
@@ -941,9 +941,10 @@ async function requireGeckoForeground({ owner, probe }, action, windows) {
 }
 
 const unconfirmedBrowserValue = (cause, note = "") =>
-	new Error(`ValueUnconfirmed: ${cause}${note} Inspect the intended field before retrying.`);
+	new Error(`ValueUnconfirmed: ${cause}${note} The write may have landed. Re-read the intended field before retrying.`);
 const INPUT_STOP = /^(?:UserStopped|Cancelled):/;
 const BROWSER_NON_VALUE_ROLES = new Set(["button", "checkbox", "group", "link", "list", "listitem", "radio"]);
+const CHROMIUM_VALUE_SETTLE_MS = 250;
 
 const valueWriteCancelled = (started, note = "") => new Error(started
 	? `Cancelled: element_set_value was cancelled after the write started. It may have applied.${note}`
@@ -970,19 +971,32 @@ function writeAxValue(ctx, s, ref, value) {
 	});
 }
 
-async function confirmBrowserValue(ctx, s, ref, attributes, value) {
+async function browserValueTarget(ctx, s, ref, attributes) {
 	const id = runtimeId(attributes);
-	if (!id || ctx.over || performance.now() >= ctx.deadline) return false;
+	if (!id || ctx.over || performance.now() >= ctx.deadline) return;
 	try {
 		const windows = await snapshotWindows(await getProbe(ctx));
 		const owner = await owningAxWindow(s, { ref }, attributes, windows, { verifyPid: true });
 		checkValueWriteStop(ctx, s);
-		return !!owner && await win32ValueMatches(owner.window, id, value, Math.floor(ctx.deadline - performance.now()));
+		if (owner) return { window: owner.window, id };
 	} catch (error) {
 		const message = error?.message ?? "";
 		if (INPUT_STOP.test(message) || WORKER_STUCK.test(message)) throw error;
-		return false;
 	}
+}
+
+async function compareBrowserValue(ctx, s, ref, attributes, value) {
+	const target = await browserValueTarget(ctx, s, ref, attributes);
+	if (target) return win32Values.compare(target.window, target.id, value, Math.floor(ctx.deadline - performance.now()));
+}
+
+async function watchChromiumValue(ctx, s, ref, attributes, value) {
+	const target = await browserValueTarget(ctx, s, ref, attributes);
+	if (!target) return;
+	const watch = win32Values.watch(target.window, target.id, value, Math.floor(ctx.deadline - performance.now()));
+	if (!watch) return;
+	ctx.stopValueWatch = watch.stop;
+	if (await watch.ready) return watch;
 }
 
 async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
@@ -994,6 +1008,17 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 	if (BROWSER_NON_VALUE_ROLES.has(node.role) || PASSIVE_HIT_ROLES.has(node.role))
 		throw new Error(unsupported);
 
+	let watch;
+	if (!gecko && !protectedField && runtimeId(attributes)) {
+		// A matching snapshot can predate a renderer update. Give the observer a
+		// chance to see that update when establishing the pre-write baseline.
+		if ((node.value ?? "") === value && ctx.deadline - performance.now() > 2 * CHROMIUM_VALUE_SETTLE_MS) {
+			await sleep(CHROMIUM_VALUE_SETTLE_MS);
+			checkValueWriteStop(ctx, s);
+		}
+		watch = await watchChromiumValue(ctx, s, ref, attributes, value);
+		if ("refreshEscapeStops" in s) await s.refreshEscapeStops();
+	}
 	if (gecko) await requireGeckoForeground(await browserWindow(ctx, s, ref, attributes), "value write");
 	ctx.browserWriteEngine = engine;
 	try {
@@ -1004,8 +1029,8 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 		checkValueWriteStop(ctx, s);
 		if (!ctx.valueWriteStarted || WORKER_STUCK.test(message)) throw error;
 		if (/^AxFailed: UI Automation failed: Cannot call SetValue on read[- ]only value/i.test(message)) {
-			if (!protectedField && node.value === value) {
-				const matches = await confirmBrowserValue(ctx, s, ref, attributes, value);
+			if (gecko && !protectedField && node.value === value) {
+				const matches = await compareBrowserValue(ctx, s, ref, attributes, value);
 				checkValueWriteStop(ctx, s);
 				if (matches) return [text(`${ref} already has the requested value. No write was needed.`)];
 			}
@@ -1018,9 +1043,21 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 	if (protectedField)
 		throw unconfirmedBrowserValue(`the ${engine} field is protected and its value cannot be verified through accessibility.`);
 
+	if (watch) {
+		const result = await watch.finish();
+		checkValueWriteStop(ctx, s);
+		if (result === "confirmed")
+			return [text(`value set on ${ref}; verified with a responsive renderer and a fresh UI Automation read`)];
+		if (result === "reverted")
+			throw unconfirmedBrowserValue("the Chromium field reverted from the requested value during readback.");
+		if (result === "different")
+			throw unconfirmedBrowserValue("UI Automation observed a different value on the Chromium field after the write attempt. The page may have reverted the write.");
+		throw unconfirmedBrowserValue("UI Automation could not establish that the Chromium renderer responded after the write attempt.");
+	}
+
 	// UI Automation can accept a setter even if a page rejects or immediately reverts it.
 	const confirmed = [text(`value set on ${ref}; verified with accessibility`)];
-	// Repeated matches need an observed change. Chromium can serve the pre-write value while its renderer is busy.
+	// Chromium samples without a value observer are diagnostic only.
 	let observedDifferentValue = (node.value ?? "") !== value;
 	let latest;
 	let sawRequested = false;
@@ -1041,15 +1078,13 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 			if (sawRequested) reverted = true;
 		}
 		const matches = observedDifferentValue && current?.value === value;
-		if (matches) {
-			if (matched) return confirmed;
-			sawRequested = true;
-		}
+		if (gecko && matches && matched && !reverted) return confirmed;
+		if (matches) sawRequested = true;
 		matched = matches;
 		latest = current;
 	}
-	if (value === "" && observedDifferentValue && latest && latest.value === undefined) {
-		const cleared = await confirmBrowserValue(ctx, s, ref, attributes, value);
+	if (gecko && !reverted && value === "" && observedDifferentValue && latest && latest.value === undefined) {
+		const cleared = await compareBrowserValue(ctx, s, ref, attributes, value);
 		checkValueWriteStop(ctx, s);
 		if (cleared) return confirmed;
 	}
@@ -2323,6 +2358,7 @@ async function execute(entry, name, rawArgs, call) {
 		throw error;
 	} finally {
 		ctx.over = true;
+		ctx.stopValueWatch?.();
 		clearTimeout(timer);
 		clearTimeout(graceTimer);
 		call.active = false;

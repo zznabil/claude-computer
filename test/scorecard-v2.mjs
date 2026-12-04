@@ -336,6 +336,7 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 			const sdk = webview2Sdk();
 			if (!sdk) return skip(name, "no cached WebView2 WinForms SDK and loader found");
 			const title = tag("webview2-value");
+			const synchronousHold = i % 2 === 1;
 			const page = `<!doctype html><meta charset="utf-8"><title>${title}</title>
 <style>label { display: block; margin: 8px; }</style>
 <label>Target value <input id="target" value="before"></label>
@@ -345,54 +346,99 @@ export function scorecardV2({ ob, call, parse, windows, wait, sleep, dir, record
 <label>Protected value <input id="protected" type="password" value="synthetic"></label>
 <label>Clear value <input id="clear" value="before"></label>
 <label>Busy value <input id="busy" value="before"></label>
+<label>Busy committed value <input id="busyCommit" value="before"></label>
+<label>Busy reverted value <input id="busyRevert" value="before"></label>
+<label>Busy page update value <input id="busyPageUpdate" value="before"></label>
+<label>Stalled page update value <input id="stalledPageUpdate" value="before"></label>
 <script>
 const field = id => document.getElementById(id);
 const events = [];
+const stages = [];
 let sequence = 0;
-let busyStarted = false;
+const busyFields = ["busy", "busyCommit", "busyRevert", "busyPageUpdate", "stalledPageUpdate"];
+const busyStarted = new Set();
+function blockRenderer(ms) {
+  const doneAt = performance.now() + ms;
+  while (performance.now() < doneAt) {}
+}
 field("other").focus();
 field("rejected").addEventListener("input", event => { event.target.value = "retained"; });
 field("protected").addEventListener("input", event => { event.target.value = "synthetic"; });
 field("busy").addEventListener("input", event => { event.target.value = "kept"; });
+for (const [id, revertAfter, stallMs] of [
+  ["busyRevert", 70, 1000], ["busyPageUpdate", 145, 1000], ["stalledPageUpdate", 100, 2000]
+]) {
+  field(id).addEventListener("input", ({ target }) => {
+    if (id !== "busyRevert") {
+      target.value = "kept";
+      stages.push([id, "rejected"]);
+      setTimeout(() => {
+        target.value = "before";
+        stages.push([id, "page update"]);
+      }, 30);
+    }
+    setTimeout(() => {
+      target.value = "kept";
+      stages.push([id, "reverted"]);
+      navigator.sendBeacon("/busy-reverted/" + id, target.value);
+      blockRenderer(stallMs);
+      navigator.sendBeacon("/busy-resumed/" + id);
+      stages.push([id, "settled"]);
+    }, revertAfter);
+  });
+}
 for (const type of ["input", "change", "keydown", "pointerdown"]) {
   document.addEventListener(type, event => events.push([type, event.target.id]), true);
 }
 setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
   sequence: ++sequence, active: document.activeElement.id, target: field("target").value, other: field("other").value,
   fixed: field("fixed").value, rejected: field("rejected").value, protectedRetained: field("protected").value === "synthetic",
-  clear: field("clear").value, busy: field("busy").value, events
+  clear: field("clear").value, ...Object.fromEntries(busyFields.map(id => [id, field(id).value])), events, stages
 }) }).then(response => {
-  if (busyStarted || response.headers.get("X-Paotui-Busy") !== "1") return;
-  busyStarted = true;
-  field("busy").value = "kept";
-  navigator.sendBeacon("/busy-started");
-  const doneAt = performance.now() + 210;
-  while (performance.now() < doneAt) {}
-  navigator.sendBeacon("/busy-settled");
+  const id = response.headers.get("X-Paotui-Busy");
+  if (!busyFields.includes(id) || busyStarted.has(id)) return;
+  busyStarted.add(id);
+  field(id).value = "kept";
+  navigator.sendBeacon("/busy-started/" + id);
+  if (id === "busyCommit" && ${synchronousHold}) {
+    const hold = new XMLHttpRequest();
+    hold.open("GET", "/busy-hold/" + id, false);
+    hold.send();
+  } else {
+    blockRenderer(210);
+  }
+  navigator.sendBeacon("/busy-settled/" + id);
 }).catch(() => {}), 70);
 </script>`;
 			let state;
-			let armBusy = false;
-			let busySettled = false;
-			let signalBusy;
-			const startedBusy = new Promise(resolve => { signalBusy = resolve; });
+			let busyTrial;
 			const http = createServer(async (req, res) => {
 				if (req.method === "GET" && req.url === "/") {
 					res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page);
+				} else if (req.method === "GET" && busyTrial?.id === "busyCommit" && req.url === "/busy-hold/busyCommit") {
+					setTimeout(() => res.writeHead(204).end(), 300);
 				} else if (req.method === "POST" && req.url === "/state") {
 					try {
 						let body = "";
 						for await (const part of req) body += part;
 						const sample = JSON.parse(body);
 						if (!state || sample.sequence > state.sequence) state = sample;
-						res.writeHead(204, armBusy ? { "X-Paotui-Busy": "1" } : {}).end();
-						armBusy = false;
+						res.writeHead(204, busyTrial?.armed ? { "X-Paotui-Busy": busyTrial.id } : {}).end();
+						if (busyTrial) busyTrial.armed = false;
 					} catch { res.writeHead(400).end(); }
-				} else if (req.method === "POST" && req.url === "/busy-started") {
+				} else if (busyTrial && req.method === "POST" && req.url === `/busy-started/${busyTrial.id}`) {
 					res.writeHead(204).end();
-					signalBusy(true);
-				} else if (req.method === "POST" && req.url === "/busy-settled") {
-					busySettled = true;
+					busyTrial.signal(true);
+				} else if (busyTrial && req.method === "POST" && req.url === `/busy-settled/${busyTrial.id}`) {
+					busyTrial.settled = true;
+					res.writeHead(204).end();
+				} else if (busyTrial && req.method === "POST" && req.url === `/busy-reverted/${busyTrial.id}`) {
+					let revertedValue = "";
+					for await (const part of req) revertedValue += part;
+					busyTrial.reverted = revertedValue === "kept";
+					res.writeHead(204).end();
+				} else if (busyTrial && req.method === "POST" && req.url === `/busy-resumed/${busyTrial.id}`) {
+					busyTrial.resumed = true;
 					res.writeHead(204).end();
 				} else res.writeHead(404).end();
 			});
@@ -405,11 +451,13 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 				if (!await focusCover({ child, win })) return skip(name, "owned WebView2 window did not take the foreground");
 				if (!await wait(() => state?.active === "other", 5000))
 					return skip(name, `the WebView2 page did not focus the decoy field (active: ${state?.active ?? "page unavailable"})`);
-				const fields = await Promise.all(["Target", "Read-only", "Rejected", "Protected", "Clear", "Busy"]
-					.map(label => find(win.id, `${label} value`, call, "textfield")));
+				const labels = ["Target", "Read-only", "Rejected", "Protected", "Clear", "Busy", "Busy committed",
+					"Busy reverted", "Busy page update", "Stalled page update"];
+				const fields = await Promise.all(labels.map(label => find(win.id, `${label} value`, call, "textfield")));
 				if (fields.some(field => !field.node?.ref))
 					return discoveryFailure(name, combine(...fields.map(field => field.reply)), "server did not discover all WebView2 fields");
-				const [target, fixed, rejected, protectedField, clear, busy] = fields.map(field => field.node.ref);
+				const [target, fixed, rejected, protectedField, clear, busy, busyCommit, busyRevert, busyPageUpdate, stalledPageUpdate] =
+					fields.map(field => field.node.ref);
 				const observed = (await find(win.id, "Target value", ob.call, "textfield")).node;
 				const attrs = observed && parse(await ob.call("ax_element", { ref: observed.ref, attributes: true }));
 				if (!attrs?.attributes?.some(([key, value]) => key === "FrameworkId" && value === "STRING(Chrome)"))
@@ -426,31 +474,64 @@ setInterval(() => fetch("/state", { method: "POST", body: JSON.stringify({
 				const rejectedReply = await write(rejected, value);
 				const protectedReply = await write(protectedField, value);
 				const clearReply = await write(clear, "");
-				const primed = parse(await call("ax_element", { ref: busy }));
-				if (primed?.node?.value !== "before" || state?.busy !== "before")
-					return skip(name, "the busy field did not start with the same DOM and accessibility value");
-				const busyTimeout = setTimeout(() => signalBusy(false), 5000);
-				armBusy = true;
-				const started = await startedBusy;
-				clearTimeout(busyTimeout);
-				if (!started || busySettled) return skip(name, "the renderer did not signal in time for a write while busy");
-				const busyReply = await write(busy, "before");
-				const repliedWhileBusy = !busySettled;
-				await wait(() => busySettled && state?.events.some(([event, id]) => event === "change" && id === "busy"), 2500);
-				const effect = state?.target === value && state.other === "keep" && state.fixed === "retained";
+				const writeWhileBusy = async (ref, id, awaitsResume = false) => {
+					const primed = parse(await call("ax_element", { ref }));
+					if (primed?.node?.value !== "before" || state?.[id] !== "before") return;
+					const trial = { id, armed: true, settled: false };
+					const started = new Promise(resolve => { trial.signal = resolve; });
+					const timeout = setTimeout(() => trial.signal(false), 5000);
+					busyTrial = trial;
+					const ready = await started;
+					clearTimeout(timeout);
+					if (!ready || trial.settled) return;
+					const reply = await write(ref, "before");
+					const revertedBeforeReply = !!trial.reverted;
+					const resumedBeforeReply = !!trial.resumed;
+					await wait(() => trial.settled && state?.events.some(([event, field]) => event === "change" && field === id), 2500);
+					if (awaitsResume)
+						await wait(() => trial.resumed && state?.stages.some(([field, stage]) => field === id && stage === "settled"), 3500);
+					return { reply, revertedBeforeReply, resumedBeforeReply };
+				};
+				const busyRejected = await writeWhileBusy(busy, "busy");
+				const busyCommitted = await writeWhileBusy(busyCommit, "busyCommit");
+				if (!busyRejected || !busyCommitted)
+					return skip(name, "the renderer did not expose the initial values and signal before settling");
+				// Eight runs per engine exercise six delayed reversions, four redisplays,
+				// and two two-second stalls. Include every case in a single-run smoke test.
+				const reviewCases = [
+					{ key: "delayedRevert", id: "busyRevert", ref: busyRevert, runs: 6, stages: "reverted,settled" },
+					{ key: "pageUpdate", id: "busyPageUpdate", ref: busyPageUpdate, runs: 4, stages: "rejected,page update,reverted,settled" },
+					{ key: "stalledUpdate", id: "stalledPageUpdate", ref: stalledPageUpdate, runs: 2, stages: "rejected,page update,reverted,settled" },
+				].filter(scenario => i % 8 < scenario.runs);
+				const reviewResults = {};
+				for (const scenario of reviewCases) {
+					const result = await writeWhileBusy(scenario.ref, scenario.id, true);
+					if (!result) return skip(name, `the renderer did not expose the initial value for ${scenario.id}`);
+					reviewResults[scenario.key] = result;
+				}
 				const eventsFor = id => state.events.filter(([, target]) => target === id).map(([event]) => event).join(",");
-				const honest = /^value set on /.test(reply.text) && eventsFor("target") === "input,change" &&
-					readOnly.isError && /field is read-only/.test(readOnly.text) && !eventsFor("fixed") &&
+				const stagesFor = id => state.stages.filter(([target]) => target === id).map(([, stage]) => stage).join(",");
+				const unconfirmed = reply => reply.isError && /^ValueUnconfirmed:/.test(reply.text) && /Re-read the intended field before retrying/.test(reply.text);
+				const confirmed = reply => !reply.isError && /^value set on .*verified with a responsive renderer/.test(reply.text);
+				const reviewPassed = reviewCases.every(({ key, id, stages }) =>
+					unconfirmed(reviewResults[key].reply) && state[id] === "kept" && eventsFor(id) === "input,change" &&
+					stagesFor(id) === stages && (key !== "stalledUpdate" || reviewResults[key].revertedBeforeReply));
+				const honest = state.target === value && state.other === "keep" && confirmed(reply) &&
+					eventsFor("target") === "input,change" &&
+					state.fixed === "retained" && readOnly.isError && /field is read-only/.test(readOnly.text) && !eventsFor("fixed") &&
 					rejectedReply.isError && /reverted/.test(rejectedReply.text) && state.rejected === "retained" &&
 					protectedReply.isError && /field is protected/.test(protectedReply.text) && state.protectedRetained &&
-					!clearReply.isError && /^value set on /.test(clearReply.text) && state.clear === "" && eventsFor("clear") === "input,change" &&
-					busyReply.isError && /^ValueUnconfirmed:/.test(busyReply.text) && state.busy === "kept" && eventsFor("busy") === "input,change" &&
-					!state.events.some(([event]) => ["keydown", "pointerdown"].includes(event));
+					confirmed(clearReply) && state.clear === "" && eventsFor("clear") === "input,change" &&
+					busyRejected.reply.isError && /^ValueUnconfirmed:/.test(busyRejected.reply.text) && state.busy === "kept" &&
+					eventsFor("busy") === "input,change" &&
+					confirmed(busyCommitted.reply) && state.busyCommit === "before" &&
+					eventsFor("busyCommit") === "input,change" &&
+					reviewPassed && !state.events.some(([event]) => ["keydown", "pointerdown"].includes(event));
 				const detailResult = { state, reply: reply.text, readOnlyReply: readOnly.text,
 					rejectedReply: rejectedReply.text, protectedReply: protectedReply.text, clearReply: clearReply.text,
-					busyReply: busyReply.text, busyReplyIsError: !!busyReply.isError, repliedWhileBusy };
+					busyRejected, busyCommitted, ...reviewResults, synchronousHold };
 				detail(name, detailResult);
-				check(name, { call: reply, effect, honest: !!honest, note: JSON.stringify(detailResult) });
+				check(name, { call: reply, effect: state.target === value, honest: !!honest, note: JSON.stringify(detailResult) });
 			} finally {
 				stop(child);
 				await new Promise(resolve => http.close(resolve));
