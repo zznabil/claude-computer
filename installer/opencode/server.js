@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import server from "./index.js";
 
 const rules = new URL("../../../rules/AGENTS.md", import.meta.url);
 
-// The same local package serves both OpenCode plugin contracts without an SDK.
+// Newer V1 calls server(); V2 calls setup() on the same entry.
 export default {
 	id: "paotui",
 	async setup(ctx) {
@@ -17,12 +18,5 @@ export default {
 		}));
 		return () => registration.dispose();
 	},
-	async server() {
-		const content = readFileSync(rules, "utf8");
-		return {
-			"experimental.chat.system.transform"(_input, output) {
-				output.system.push(content);
-			},
-		};
-	},
+	server,
 };

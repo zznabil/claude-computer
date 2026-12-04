@@ -40,7 +40,7 @@ Run `install --all` from a newer archive to upgrade all hosts, then restart thei
 
 On first install, paotui carries forward settings from its previous data folders. If two files disagree on a setting, align that setting in the named files and rerun install. The installer leaves the previous files in place.
 
-Uninstall restores only that host's managed edits, including its `--exclusive` settings. Timestamped backups stay under `%LOCALAPPDATA%\paotui\backups`. If an edit overlaps a later change you made, uninstall leaves the file in place and points to the backup.
+Uninstall restores only that host's managed edits, including its `--exclusive` settings. It keeps unrelated servers and settings you add later. Timestamped backups stay under `%LOCALAPPDATA%\paotui\backups`. If a later change overlaps a managed edit, uninstall leaves the file intact and gives recovery instructions.
 
 Ask an installed host to list your open windows. For direct use without the installer, Claude Code still supports `claude plugin install paotui@paotui` after `claude plugin marketplace add zznabil/paotui`, and Antigravity supports `agy plugin install https://github.com/zznabil/paotui`.
 

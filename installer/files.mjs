@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { diff3Merge, diffIndices } from "node-diff3";
 import { editConfig, readConfig } from "./config-text.mjs";
 
@@ -68,9 +69,43 @@ function mergeAdjacent(a, base, b) {
 	return result;
 }
 
+const isMapping = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function addedConfigRemovals(owned, current, prefix, removals) {
+	for (const [key, installed] of Object.entries(owned)) {
+		if (!Object.hasOwn(current, key)) continue;
+		const keys = [...prefix, key];
+		const value = current[key];
+		if (isDeepStrictEqual(value, installed)) removals.push([keys, undefined, "delete"]);
+		else if (isMapping(installed) && isMapping(value)) {
+			const overlap = addedConfigRemovals(installed, value, keys, removals);
+			if (overlap) return overlap;
+		} else return keys.join(".");
+	}
+}
+
+function overlappingEdit(file, history, key) {
+	const { backup, before, format } = history;
+	const recovery = backup && lstatSync(backup, { throwIfNoEntry: false })?.isFile()
+		? `compare the overlapping edits with the backup in ${backup}`
+		: before === null && format ? "remove paotui's entries from this file and retry"
+			: before === null ? "move this file aside and retry"
+				: "restore paotui's installed settings in this file and retry";
+	return new Error(`${file}: changes overlap paotui's edits${key ? ` at ${key}` : ""}; ${recovery}`);
+}
+
 function undo(file, current, history) {
 	if (current === history.after) return history.before;
 	if (current === history.before || current === null) return current;
+	const { format, before, after } = history;
+	if (before === null && (format === "json" || format === "yaml")) {
+		// The installer created the file, but not the entries added to it later.
+		// Remove unchanged owned subtrees without rewriting their siblings.
+		const removals = [];
+		const overlap = addedConfigRemovals(readConfig(format, after), readConfig(format, current), [], removals);
+		if (overlap) throw overlappingEdit(file, history, overlap);
+		return editConfig(format, current, removals);
+	}
 	// Merge the inverse of our change, not a wholesale replacement with an old
 	// config. If the user edited the same lines, keep their file and the backup.
 	const original = history.format === "yaml" ? history.before?.replaceAll("\r\n", "\n") : history.before;
@@ -89,7 +124,7 @@ function undo(file, current, history) {
 		}
 		// Inline JSONC and TOML can hold several independent settings on one line.
 		const chars = diff3Merge(a.join("").split(""), o.join("").split(""), b.join("").split(""));
-		if (chars.some(part => part.conflict)) throw new Error(`${file}: changes overlap paotui's edits; compare with the backup in ${history.backup}`);
+		if (chars.some(part => part.conflict)) throw overlappingEdit(file, history);
 		result.push(chars.flatMap(part => part.ok).join(""));
 	}
 	// A restored last line may not have had a terminator before the user
@@ -127,7 +162,8 @@ export class FilePlan {
 	config(file, format, changes) {
 		const entry = this.file(file);
 		try {
-			entry.after = editConfig(format, entry.after, changes);
+			const text = format === "yaml" ? entry.after?.replaceAll("\r\n", "\n") ?? null : entry.after;
+			entry.after = editConfig(format, text, changes);
 			entry.format = format;
 		} catch (error) {
 			throw new Error(`${file}: ${error.message}`, { cause: error });
@@ -155,15 +191,15 @@ export class FilePlan {
 				if (entry.before.text === entry.after) continue;
 				const previous = this.history.get(entry.file);
 				const before = previous ? undo(entry.file, entry.before.text, previous) : entry.before.text;
-				const backup = this.backupFor(entry.file);
-				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup: previous?.backup ?? backup });
+				const backup = previous ? previous.backup : entry.before.text !== null ? this.backupFor(entry.file) : undefined;
+				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup });
 				updated = true;
 			}
 			if (updated) this.text(this.stateFile, json([...this.history]));
 		}
 		return [...this.files.values()].filter(entry => entry.before.text !== entry.after).map(entry => ({
 			...entry,
-			backup: this.backupDir && entry.file !== this.stateFile ? this.backupFor(entry.file) : null,
+			backup: this.backupDir && entry.file !== this.stateFile && entry.before.text !== null ? this.backupFor(entry.file) : null,
 		}));
 	}
 
@@ -178,7 +214,7 @@ export function applyFiles(entries) {
 	try {
 		for (const { file, before, backup } of entries) {
 			if (readText(file) !== before.text) throw new Error(`${file} changed while planning the install; run the command again`);
-			if (backup && before.text !== null) {
+			if (backup) {
 				mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
 				writeFileSync(backup, before.text, { flag: "wx", mode: 0o600 });
 				backupPaths.add(path.dirname(backup));
@@ -199,7 +235,10 @@ export function applyFiles(entries) {
 				problems.push(rollbackError.message);
 			}
 		}
-		if (problems.length) throw new Error(`${error.message}; rollback failed: ${problems.join("; ")}; backups: ${[...backupPaths].join(", ")}`, { cause: error });
+		if (problems.length) {
+			const backups = backupPaths.size ? `; backups: ${[...backupPaths].join(", ")}` : "";
+			throw new Error(`${error.message}; rollback failed: ${problems.join("; ")}${backups}`, { cause: error });
+		}
 		throw error;
 	}
 	return backupPaths;

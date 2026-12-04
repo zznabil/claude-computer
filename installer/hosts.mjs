@@ -87,9 +87,14 @@ export function sharedPackages(plan, ctx) {
 	for (const [file, text] of ctx.ompFiles) plan.text(path.join(ompPackage(ctx), file), text);
 	const open = opencodePackage(ctx);
 	plan.text(path.join(open, "package.json"), json({
-		...manifest(ctx), private: true, type: "module", exports: "./index.js",
+		// Older V1 versions load the package root as a function.
+		// Newer V1 and V2 select the server entry.
+		...manifest(ctx), private: true, type: "module", main: "./index.js",
+		exports: { ".": "./index.js", "./server": "./server.js" },
 	}));
-	plan.text(path.join(open, "index.js"), readFileSync(path.join(ctx.source, "installer", "opencode.js"), "utf8"));
+	for (const file of ["index.js", "server.js"]) {
+		plan.text(path.join(open, file), readFileSync(path.join(ctx.source, "installer", "opencode", file), "utf8"));
+	}
 }
 
 export function preparePackages(ctx) {

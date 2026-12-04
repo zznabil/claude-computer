@@ -279,6 +279,61 @@ test("Hermes uninstall retains unrelated YAML changes and a footer after an unte
 	assert.equal(read(file), `${original.replace("unrelated: original", "unrelated: changed")}\n${footer}`);
 });
 
+test("uninstall keeps MCP servers and comments added to new host configs", t => {
+	const { configs, invoke } = scratch(t);
+	const hosts = ["omp", "opencode", "hermes"];
+	assert.ok(!invoke(["install", ...hosts]).some(line => line.startsWith("Backup:")));
+	const { omp, opencode, hermes } = configs;
+	const sibling = { command: "unrelated" };
+	const remote = { type: "remote", url: "http://127.0.0.1:9" };
+	const note = "// Keep the local JSONC comment.";
+	const ompText = `${note}\r\n${win(JSON.stringify({ mcpServers: { ...parse(omp.file).mcpServers, sibling } }, null, 2))}\r\n`;
+	const open = parse(opencode.file);
+	const openText = `${note}\r\n${win(JSON.stringify({ ...open, mcp: { ...open.mcp, sibling: remote } }, null, 2))}\r\n`;
+	const yamlSibling = "  # Keep the local YAML comment.\n  sibling:\n    command: unrelated # Keep the inline comment.\n";
+	const hermesText = win(read(hermes.file).replace("\nplugins:", `\n${yamlSibling}plugins:`) + "# Keep the footer.\n");
+	for (const [file, text] of [[omp.file, ompText], [opencode.file, openText], [hermes.file, hermesText]]) write(file, text);
+
+	const output = hosts.flatMap(host => invoke(["uninstall", host]));
+	assert.deepEqual(parse(omp.file), { mcpServers: { sibling } });
+	assert.deepEqual(parse(opencode.file), { mcp: { sibling: remote } });
+	for (const file of [omp.file, opencode.file]) assert.ok(read(file).startsWith(`${note}\r\n`));
+	assert.equal(read(hermes.file), win(`mcp_servers:\n${yamlSibling}# Keep the footer.\n`));
+	const backups = output.filter(line => line.startsWith("Backup: ")).flatMap(line => {
+		const dir = line.slice("Backup: ".length);
+		return readdirSync(dir).map(file => read(path.join(dir, file)));
+	});
+	for (const text of [ompText, openText, hermesText]) assert.ok(backups.includes(text));
+});
+
+for (const existing of [false, true]) test(`uninstall protects overlapping edits ${existing ? "with" : "without"} an original backup`, t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.omp;
+	const original = '{ "mcpServers": { "paotui": { "command": "OLD" } } }\n';
+	if (existing) write(file, original);
+	const output = invoke(["install", "omp"]);
+	const installed = read(file);
+	const edited = installed.replace(JSON.stringify(process.execPath), '"MODIFIED"');
+	write(file, edited);
+	assert.throws(() => invoke(["uninstall", "omp"]), error => {
+		assert.match(error.message, /changes overlap paotui's edits/);
+		if (existing) {
+			const backup = /backup in (.+)$/.exec(error.message)?.[1];
+			assert.equal(path.dirname(backup), output.find(line => line.startsWith("Backup: ")).slice("Backup: ".length));
+			assert.equal(read(backup), original);
+		} else {
+			assert.doesNotMatch(error.message, /backup/i);
+			assert.match(error.message, /remove paotui's entries from this file and retry/);
+		}
+		return true;
+	});
+	assert.equal(read(file), edited);
+	write(file, installed);
+	invoke(["uninstall", "omp"]);
+	assert.equal(existsSync(file), existing);
+	if (existing) assert.equal(read(file), original);
+});
+
 for (const first of ["A", "B"]) test(`OMP keeps the shared store after owner ${first} uninstalls`, t => {
 	const { env, configs, temp, launcher, invoke } = scratch(t);
 	const { plugins } = configs.omp;

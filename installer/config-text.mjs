@@ -122,7 +122,6 @@ function appendYamlBlock(text, range, indent, fragment) {
 }
 
 function changeYaml(text, keys, value, op) {
-	text = text.replaceAll("\r\n", "\n");
 	const doc = parseYaml(text);
 	let node = doc.contents;
 	if (node === null) {
@@ -153,7 +152,12 @@ function changeYaml(text, keys, value, op) {
 				const spans = node.items.map(pair => [pair.key.range[0], (pair.value ?? pair.key).range[1]]);
 				return flowRemove(text, node.range[1] - 1, spans, node.items.indexOf(pair), hashComment);
 			}
-			return replace(text, pair.key.range[0], (item ?? pair.key).range[1], "");
+			const end = (item ?? pair.key).range[1];
+			const nextLine = endOfLine(text, end);
+			if (/^[\t \r\n]*$/.test(text.slice(end, nextLine))) {
+				return replace(text, lineStart(text, pair.key.range[0]), nextLine, "");
+			}
+			return replace(text, pair.key.range[0], end, "");
 		}
 		if (op === "remove") {
 			if (!isSeq(item)) return text;
