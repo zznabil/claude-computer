@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// Plain JavaScript implements OpenCode 2's plugin contract; no SDK install is needed.
+const rules = new URL("../../../rules/AGENTS.md", import.meta.url);
+
+// The same local package serves both OpenCode plugin contracts without an SDK.
 export default {
 	id: "paotui",
 	async setup(ctx) {
-		const rules = new URL("../../../rules/AGENTS.md", import.meta.url);
 		const content = readFileSync(rules, "utf8");
 		const registration = await ctx.skill.transform(editor => editor.add({
 			id: "paotui",
@@ -15,5 +16,13 @@ export default {
 			content,
 		}));
 		return () => registration.dispose();
+	},
+	async server() {
+		const content = readFileSync(rules, "utf8");
+		return {
+			"experimental.chat.system.transform"(_input, output) {
+				output.system.push(content);
+			},
+		};
 	},
 };

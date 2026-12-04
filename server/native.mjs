@@ -10,7 +10,8 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { dataDir, SETTINGS } from "./config.mjs";
+import { SETTINGS } from "./config.mjs";
+import { dataDir } from "./settings.mjs";
 import { findBundledAddon } from "./platform.mjs";
 
 export const NATIVE_VERSION = "19.3.0";

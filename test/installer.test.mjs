@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -15,7 +15,10 @@ const write = (file, text) => {
 	mkdirSync(path.dirname(file), { recursive: true });
 	writeFileSync(file, text);
 };
-const parse = (file, format = "json") => readConfig(format, read(file));
+const parse = (file, format = "json") => {
+	const value = readConfig(format, read(file));
+	return format === "json" ? JSON.parse(JSON.stringify(value)) : value;
+};
 const win = text => text.replaceAll("\n", "\r\n");
 
 function scratch(t) {
@@ -52,9 +55,9 @@ function fixtureConfigs(configs) {
 		[agy.file, '{"mcpServers":{"paotui":{"command":"old"},"review":{"command":"keep"}}}\n'],
 		[path.join(agy.dir, "plugins", "paotui", "plugin.json"), '{"name":"paotui","version":"0.1.0","disabled":true}\n'],
 		[codex.file, win('# Codex fixture\nmodel = "old-model" # preserve this line\n\n[mcp_servers.paotui]\nurl = "http://127.0.0.1:9" # old endpoint\n\n[plugins."computer-use@openai-bundled"]\nenabled = true # keep toggle comment\n\n[plugins."unified-computer-use@openai-bundled"]\nenabled = false\n')],
-		[omp.file, '{"mcpServers":{"paotui":{"command":"old"}},"disabledServers":["paotui","keep"]}\n'],
+		[omp.file, '{"mcpServers":{"paotui":{"type":"http","url":"http://127.0.0.1:9","headers":{"X-Fixture":"old-remote"},"timeout":44000}},"disabledServers":["paotui","keep"]}\n'],
 		[path.join(omp.dir, "config.yml"), win('# OMP settings\ncomputer:\n    enabled: true  # preserve toggle indent\n    maxWidth: 1200\n')],
-		[opencode.file, '{\n\t// Keep OpenCode comments and tabs.\n\t"model":"old-model",\n\t"mcp": {"servers": {}},\n}\n'],
+		[opencode.file, '{\n\t// Keep OpenCode comments and tabs.\n\t"model":"old-model",\n\t"mcp": {"servers": {"paotui":{"type":"remote","url":"http://127.0.0.1:9","oauth":false,"timeout":{"catalog":45000}}}},\n}\n'],
 		[hermes.file, win('# Hermes settings\nagent:\n  disabled_toolsets: ["image_gen"] # keep flow style\nplugins:\n  enabled: ["other"]\n  disabled: ["paotui", "later"]\nmcp_servers:\n  paotui:\n    url: "http://127.0.0.1:9" # old endpoint\n')],
 	]);
 }
@@ -116,8 +119,11 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 	assert.match(read(ompSettings), /\n {4}enabled: false  # preserve toggle indent\n/);
 	assert.doesNotMatch(read(ompSettings), /\r/);
 	assert.deepEqual(parse(omp.file).disabledServers, ["keep"]);
+	const ompServer = parse(omp.file).mcpServers.paotui;
+	assert.deepEqual(ompServer, { type: "stdio", command: process.execPath, args: [launcher], timeout: 44000 });
 	assert.deepEqual(readdirSync(path.join(omp.plugins, "node_modules", "paotui", "rules")).sort(), ["prefer-paotui.md", "screenshots-last.md", "takeover-proof.md"]);
 	assert.deepEqual(parse(opencode.file).plugins, [pathToFileURL(path.join(root, "packages", "opencode", "paotui")).href]);
+	assert.deepEqual(parse(opencode.file).mcp.servers.paotui, { type: "local", command, timeout: { catalog: 45000 } });
 	assert.match(read(opencode.file), /\t\/\/ Keep OpenCode comments and tabs\.\n\t"model":"old-model",/);
 	const hermesConfig = parse(hermes.file, "yaml");
 	assert.equal(hermesConfig.mcp_servers.paotui.url, undefined);
@@ -170,4 +176,149 @@ test("installer detects Windows command aliases and leaves unselected hosts alon
 	assert.match(invoke(["install"])[0], /^opencode: installed/);
 	assert.ok(existsSync(configs.opencode.file));
 	for (const [host, config] of Object.entries(configs)) if (host !== "opencode") assert.ok(!existsSync(config.dir));
+});
+
+test("install retains OMP environment, working directory and client timeout", t => {
+	const { configs, launcher, temp, invoke } = scratch(t);
+	const { file } = configs.omp;
+	const before = {
+		type: "stdio", command: "node", args: ["old.mjs"], env: { PAOTUI_TAKEOVER: "refuse", PAOTUI_MAX_WIDTH: "811" },
+		cwd: temp, timeout: 41000, requestIdFormat: "string", instructions: false,
+	};
+	const original = `{"mcpServers":{"paotui":${JSON.stringify(before)}}}\n`;
+	write(file, original);
+	invoke(["install", "omp"]);
+	assert.deepEqual(parse(file).mcpServers.paotui, { ...before, command: process.execPath, args: [launcher] });
+	invoke(["uninstall", "omp"]);
+	assert.equal(read(file), original);
+});
+
+for (const version of [1, 2]) test(`OpenCode ${version} keeps its configuration shape, options and unrelated entries`, t => {
+	const { configs, launcher, root, temp, invoke } = scratch(t);
+	const { file } = configs.opencode;
+	const server = {
+		type: "local", command: ["node", "old.mjs"], environment: { PAOTUI_TAKEOVER: "refuse", PAOTUI_MAX_WIDTH: "822" },
+		cwd: temp, codemode: false,
+		...(version === 1 ? { enabled: false, timeout: 42000 } : { disabled: true, timeout: { startup: 30000, execution: 42000 } }),
+	};
+	const other = { type: "remote", url: "http://127.0.0.1:9" };
+	const pluginKey = version === 1 ? "plugin" : "plugins";
+	const config = { [pluginKey]: ["file:///unrelated-plugin.js"], mcp: {
+		review: other,
+		...(version === 1 ? { paotui: server } : { servers: { paotui: server } }),
+	} };
+	const original = `// Keep this comment.\n${JSON.stringify(config, null, "\t")}\n`;
+	write(file, original);
+	invoke(["install", "opencode"]);
+	const after = parse(file);
+	const enabled = version === 1 ? { enabled: true } : { disabled: false };
+	assert.deepEqual(version === 1 ? after.mcp.paotui : after.mcp.servers.paotui,
+		{ ...server, command: [process.execPath, launcher], ...enabled });
+	if (version === 1) assert.equal(after.mcp.servers, undefined);
+	assert.deepEqual(after.mcp.review, other);
+	assert.deepEqual(after[pluginKey], [...config[pluginKey], pathToFileURL(path.join(root, "packages", "opencode", "paotui")).href]);
+	assert.match(read(file), /^\/\/ Keep this comment\./);
+	invoke(["uninstall", "opencode"]);
+	assert.equal(read(file), original);
+});
+
+test("install keeps effective cache and plugin settings without copying other files", t => {
+	const { env, root, configs, invoke } = scratch(t);
+	const cache = path.join(env.HOME, ".cache", "paotui");
+	const oldCache = '{"takeover":"refuse","max_width":777,"unrecognised":"fixture only"}\n';
+	const plugin = path.join(configs.claude.dir, "plugins", "data", "paotui-paotui", "settings.json");
+	write(path.join(cache, "settings.json"), oldCache);
+	write(path.join(cache, "auth-fixture.json"), '{"fixture":true}\n');
+	write(path.join(env.HOME, ".cache", "claude-computer", "settings.json"), '{"takeover":"prefer"}\n');
+	write(plugin, '{"max_height":666}\n');
+	invoke(["install", "claude", "hermes"]);
+	const data = path.join(root, "data", "settings.json");
+	assert.deepEqual(JSON.parse(read(data)), { takeover: "refuse", max_width: 777, max_height: 666 });
+	assert.deepEqual(readdirSync(path.dirname(data)), ["settings.json"]);
+	assert.equal(read(path.join(cache, "settings.json")), oldCache);
+	const manifest = path.join(configs.claude.dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	assert.equal(parse(manifest).mcpServers.paotui.env?.PAOTUI_TAKEOVER, undefined);
+	write(data, '{"takeover":"refuse","max_width":778,"max_height":666}\n');
+	invoke(["install", "claude", "hermes"]);
+	invoke(["uninstall", "hermes"]);
+	assert.equal(JSON.parse(read(data)).max_width, 778);
+});
+
+test("install refuses conflicting settings before changing either host or the release", t => {
+	const { env, temp, root, launcher, configs, invoke } = scratch(t);
+	const oldData = path.join(temp, "Other Data");
+	const cache = path.join(env.HOME, ".cache", "claude-computer", "settings.json");
+	const oldOmp = JSON.stringify({ mcpServers: { paotui: { command: "node", env: { PAOTUI_DATA_DIR: oldData } } } });
+	const oldHermes = "# Hermes\nmcp_servers: {}\n";
+	write(cache, '{"takeover":"refuse"}\n');
+	write(path.join(oldData, "settings.json"), '{"takeover":"prefer"}\n');
+	write(configs.omp.file, oldOmp);
+	write(configs.hermes.file, oldHermes);
+	assert.throws(() => invoke(["install", "omp", "hermes", "--exclusive"]), error =>
+		error.message.includes("Conflicting paotui setting 'takeover'") && error.message.includes(cache) &&
+		error.message.includes(oldData) && error.message.includes("rerun install"));
+	assert.equal(read(configs.omp.file), oldOmp);
+	assert.equal(read(configs.hermes.file), oldHermes);
+	for (const file of [launcher, path.join(root, "data"), path.join(root, "backups"), configs.omp.plugins]) {
+		assert.ok(!existsSync(file), file);
+	}
+	write(path.join(oldData, "settings.json"), '{"takeover":"refuse","ax_timeout_ms":1200}\n');
+	invoke(["install", "omp", "hermes"]);
+	assert.deepEqual(JSON.parse(read(path.join(root, "data", "settings.json"))), { takeover: "refuse", ax_timeout_ms: 1200 });
+});
+
+test("Hermes uninstall retains unrelated YAML changes and a footer after an unterminated original line", t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	const original = "# Hermes\nunrelated: original\nmcp_servers:\n  paotui:\n    url: http://127.0.0.1:9";
+	write(file, win(original));
+	invoke(["install", "hermes", "--exclusive"]);
+	const footer = "# Unrelated settings added after installation.\n";
+	write(file, read(file).replace("unrelated: original", "unrelated: changed") + footer);
+	invoke(["uninstall", "hermes"]);
+	assert.equal(read(file), `${original.replace("unrelated: original", "unrelated: changed")}\n${footer}`);
+});
+
+for (const first of ["A", "B"]) test(`OMP keeps the shared store after owner ${first} uninstalls`, t => {
+	const { env, configs, temp, launcher, invoke } = scratch(t);
+	const { plugins } = configs.omp;
+	const manifest = path.join(plugins, "package.json");
+	const oldManifest = '{"dependencies":{"unrelated":"1.0.0"}}\n';
+	write(manifest, oldManifest);
+	const names = ["A", "B"];
+	for (const name of names) {
+		env.PI_CODING_AGENT_DIR = path.join(temp, name);
+		invoke(["install", "omp"]);
+	}
+	const last = names.find(name => name !== first);
+	env.PI_CODING_AGENT_DIR = path.join(temp, first);
+	invoke(["uninstall", "omp"]);
+	const server = path.join(temp, last, "mcp.json");
+	assert.deepEqual(parse(server).mcpServers.paotui.args, [launcher]);
+	assert.equal(parse(path.join(plugins, "node_modules", "paotui", "package.json")).name, "paotui");
+	assert.ok(existsSync(path.join(plugins, "node_modules", "paotui", "rules", "takeover-proof.md")));
+	assert.ok(!existsSync(path.join(temp, first, "mcp.json")));
+	env.PI_CODING_AGENT_DIR = path.join(temp, last);
+	invoke(["uninstall", "omp"]);
+	assert.equal(read(manifest), oldManifest);
+	assert.ok(!existsSync(path.join(plugins, "node_modules", "paotui", "package.json")));
+	assert.ok(!existsSync(server));
+});
+
+test("OpenCode uninstall recognises an explicit alias of the implicit config", t => {
+	const { env, configs, temp, invoke } = scratch(t);
+	const { dir, file } = configs.opencode;
+	delete env.OPENCODE_CONFIG_DIR;
+	const original = '// Keep this comment.\n{"mcp":{"review":{"type":"remote","url":"http://127.0.0.1:9"}}}\n';
+	write(file, original);
+	const alias = path.join(temp, "Config Alias");
+	symlinkSync(dir, alias, "junction");
+	invoke(["install", "opencode"]);
+	env.OPENCODE_CONFIG = path.join(alias, path.basename(file));
+	assert.match(invoke(["uninstall", "opencode"])[0], /uninstalled; restored managed edits/);
+	assert.equal(read(file), original);
+	invoke(["install", "opencode"]);
+	delete env.OPENCODE_CONFIG;
+	assert.match(invoke(["uninstall", "opencode"])[0], /uninstalled; restored managed edits/);
+	assert.equal(read(file), original);
 });

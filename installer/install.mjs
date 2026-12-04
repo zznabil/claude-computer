@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBundledAddon, unsupportedHost } from "../server/platform.mjs";
 import { applyFiles, FilePlan, json, keyFor } from "./files.mjs";
-import { configRoots, hostWriters, isInstalled, preparePackages, sharedPackages } from "./hosts.mjs";
+import { configRoots, hostWriters, isInstalled, preparePackages, sharedPackages, writeOmpStore } from "./hosts.mjs";
+import { collectSettings, migrateSettings } from "./settings.mjs";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const hosts = Object.keys(hostWriters);
@@ -74,6 +75,19 @@ function stageAddon(root, source, leaf, pin) {
 	return relative;
 }
 
+function planOmpStore(shared, config, owner, ctx, backups, removing) {
+	const dir = path.join(ctx.root, "hosts", `omp-store-${keyFor(config.plugins)}`);
+	const registrations = path.join(dir, "registrations.json");
+	const owners = new Set(shared.value(registrations, "json").owners ?? []);
+	if (removing && !owners.delete(owner)) return [];
+	if (!removing) owners.add(owner);
+	shared.text(registrations, owners.size ? json({ owners: [...owners] }) : null);
+	if (removing && owners.size) return [];
+	const plan = new FilePlan(path.join(dir, "files.json"), path.join(backups, "omp"));
+	if (!removing) writeOmpStore(plan, config.plugins, ctx);
+	return plan.finish(removing);
+}
+
 export function run(args, { env = process.env, log = console.log, source = packageRoot } = {}) {
 	const pkg = JSON.parse(readFileSync(path.join(source, "package.json"), "utf8"));
 	const { version } = pkg;
@@ -103,6 +117,10 @@ export function run(args, { env = process.env, log = console.log, source = packa
 		const timestamp = `${new Date().toISOString().replaceAll(":", "-")}-${randomUUID().slice(0, 8)}`;
 		const backups = path.join(root, "backups", timestamp);
 		const shared = new FilePlan(null, null);
+		const migration = new FilePlan(null, path.join(backups, "settings"));
+		const settings = path.join(root, "data", "settings.json");
+		const hasSharedSettings = !removing && existsSync(settings);
+		const sources = new Set();
 		const guidance = removing ? null : readFileSync(path.join(source, "rules", "AGENTS.md"), "utf8").replaceAll("\r\n", "\n");
 		const context = { root, source, version, guidance, node: process.execPath, launcher: path.join(root, "launch.mjs") };
 		if (!removing) preparePackages(context);
@@ -110,9 +128,16 @@ export function run(args, { env = process.env, log = console.log, source = packa
 			const config = configs[host];
 			const scope = path.join(root, "hosts", `${host}-${keyFor(config.anchor)}.json`);
 			const plan = new FilePlan(scope, path.join(backups, host));
-			const exclusiveNotes = removing ? [] : hostWriters[host](plan, config, context, exclusive);
-			return { host, exclusiveNotes, entries: plan.finish(removing) };
+			const hostContext = !removing && (!hasSharedSettings || !plan.history.size) ? {
+				...context,
+				collectSettings: (overrides, file) => collectSettings(sources, env, home, overrides, file),
+			} : context;
+			const exclusiveNotes = removing ? [] : hostWriters[host](plan, config, hostContext, exclusive);
+			const entries = plan.finish(removing);
+			if (host === "omp") entries.push(...planOmpStore(shared, config, path.basename(scope), context, backups, removing));
+			return { host, exclusiveNotes, entries };
 		});
+		migrateSettings(migration, settings, sources);
 		if (!removing) {
 			const leaf = `@oh-my-pi/pi-natives-win32-${process.arch}`;
 			const addon = stageAddon(root, source, leaf, pkg.optionalDependencies[leaf]);
@@ -120,7 +145,7 @@ export function run(args, { env = process.env, log = console.log, source = packa
 			sharedPackages(shared, context);
 			shared.text(context.launcher, `import { fileURLToPath } from "node:url";\nprocess.env.PAOTUI_DATA_DIR = fileURLToPath(new URL("./data/", import.meta.url));\nprocess.env.PAOTUI_NATIVE_FILE = fileURLToPath(new URL("./${addon}", import.meta.url));\nawait import(${JSON.stringify(`./versions/${release}/server/index.mjs`)});\n`);
 		}
-		const saved = applyFiles([...shared.finish(), ...plans.flatMap(plan => plan.entries)]);
+		const saved = applyFiles([...migration.finish(), ...shared.finish(), ...plans.flatMap(plan => plan.entries)]);
 		for (const { host, exclusiveNotes, entries } of plans) {
 			log(`${host}: ${removing ? entries.length ? "uninstalled; restored managed edits" : "no managed installation found" : entries.length ? "installed" : "already configured"}`);
 			for (const note of exclusiveNotes) log(`  ${note}`);

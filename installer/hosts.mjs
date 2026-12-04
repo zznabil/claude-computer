@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { json } from "./files.mjs";
+import { settingSpecs } from "../server/settings.mjs";
+import { json, physicalPath } from "./files.mjs";
 
 const description = "Inspect and act on desktop windows with paotui. Read before using desktop tools.";
 const codexMarket = "paotui-local";
@@ -26,16 +27,18 @@ export function configRoots(env, home) {
 	const ompProfile = profile && profile !== "default" ? path.join(ompBase, "profiles", profile) : ompBase;
 	const omp = ompProfile !== ompBase ? path.join(ompProfile, "agent") : path.resolve(env.PI_CODING_AGENT_DIR || path.join(ompBase, "agent"));
 	const opencode = path.resolve(env.OPENCODE_CONFIG_DIR || path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "opencode"));
-	const opencodeFile = env.OPENCODE_CONFIG ? path.resolve(env.OPENCODE_CONFIG) : firstFile(path.join(opencode, "opencode.jsonc"), path.join(opencode, "opencode.json"));
+	const opencodeFile = physicalPath(path.resolve(env.OPENCODE_CONFIG ||
+		firstFile(path.join(opencode, "opencode.jsonc"), path.join(opencode, "opencode.json"))));
 	const local = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
 	const hermesDefault = path.join(local, `hermes${env.HERMES_DATA_DIR_SUFFIX ?? ""}`);
 	const hermes = path.resolve(env.HERMES_HOME || hermesDefault);
 	return {
 		claude: { dir: claude, anchor: claude, file: path.join(env.CLAUDE_CONFIG_DIR ? claude : home, ".claude.json") },
-		agy: { dir: agy, anchor: agy, file: path.join(agy, "mcp_config.json") },
+		agy: { dir: agy, anchor: agy, file: path.join(agy, "mcp_config.json"),
+			data: path.resolve(env.GEMINI_CLI_HOME || home, ".gemini", "antigravity-cli", "plugin_data", "paotui") },
 		codex: { dir: codex, anchor: codex, file: path.join(codex, "config.toml") },
-		omp: { dir: omp, anchor: omp, file: path.join(omp, "mcp.json"), plugins: path.join(ompProfile, "plugins") },
-		opencode: { dir: opencode, anchor: env.OPENCODE_CONFIG ? opencodeFile : opencode, file: opencodeFile },
+		omp: { dir: omp, anchor: physicalPath(omp), file: path.join(omp, "mcp.json"), plugins: physicalPath(path.join(ompProfile, "plugins")) },
+		opencode: { dir: opencode, anchor: opencodeFile, file: opencodeFile },
 		hermes: { dir: hermes, anchor: hermes, file: path.join(hermes, "config.yaml") },
 	};
 }
@@ -49,6 +52,8 @@ export function isInstalled(name, config, env) {
 }
 
 const stdio = ctx => ({ command: ctx.node, args: [ctx.launcher] });
+const stdioFields = (server, ctx) => Object.entries(stdio(ctx)).map(([key, value]) => put([...server, key], value));
+const dropFields = (server, existing, ...keys) => keys.filter(key => Object.hasOwn(existing, key)).map(key => del([...server, key]));
 const manifest = ctx => ({ name: "paotui", version: ctx.version, description });
 const marketRoot = ctx => path.join(ctx.root, "packages", "codex");
 const ompPackage = ctx => path.join(ctx.root, "packages", "omp", "paotui");
@@ -91,35 +96,94 @@ export function preparePackages(ctx) {
 	ctx.ompFiles = ompPackageFiles(ctx);
 }
 
+export function writeOmpStore(plan, plugins, ctx) {
+	const link = path.relative(plugins, ompPackage(ctx)).replaceAll("\\", "/");
+	plan.config(path.join(plugins, "package.json"), "json", [put(["dependencies", "paotui"], `file:${link}`)]);
+	for (const [name, text] of ctx.ompFiles) plan.text(path.join(plugins, "node_modules", "paotui", name), text);
+}
+
+function paotuiEnv(...sources) {
+	const env = {};
+	for (const source of sources) for (const key of Object.keys(settingSpecs)) {
+		const suffix = key.toUpperCase();
+		for (const name of [`PAOTUI_${suffix}`, `COMPUTER_${suffix}`]) {
+			if (typeof source?.[name] === "string") env[name] = source[name];
+		}
+	}
+	return env;
+}
+
+const legacyOpenCodeServer = server => server?.type === "local" || server?.type === "remote" || typeof server?.enabled === "boolean";
+
+function openCodeServerPath(config) {
+	const mcp = config.mcp ?? {};
+	const native = Object.hasOwn(mcp, "servers") && !legacyOpenCodeServer(mcp.servers);
+	if (native && mcp.servers?.paotui !== undefined) return ["mcp", "servers", "paotui"];
+	if (Object.hasOwn(mcp, "paotui")) return ["mcp", "paotui"];
+	// A clean config uses the shape understood by both versions. Retain
+	// the shape of an existing collection, including a mixed V2 config.
+	return native || !Object.values(mcp).some(legacyOpenCodeServer) && config.plugins !== undefined
+		? ["mcp", "servers", "paotui"] : ["mcp", "paotui"];
+}
+
 const unsupported = exclusive => exclusive ? ["No built-in desktop toolset toggle for this host"] : [];
 const toggle = (key, already) => `${already ? "Already disabled" : "Disabled"}: ${key}`;
 
 export const hostWriters = {
 	claude(plan, { dir, file }, ctx, exclusive) {
 		const plugin = path.join(dir, "skills", "paotui");
-		const original = JSON.parse(readFileSync(path.join(ctx.source, ".claude-plugin", "plugin.json"), "utf8"));
-		const { icon, ...claude } = original;
-		claude.mcpServers.paotui = { ...claude.mcpServers.paotui, ...stdio(ctx) };
-		plan.text(path.join(plugin, ".claude-plugin", "plugin.json"), json(claude));
+		const manifestPath = path.join(plugin, ".claude-plugin", "plugin.json");
+		const { icon, userConfig, ...claude } = JSON.parse(readFileSync(path.join(ctx.source, ".claude-plugin", "plugin.json"), "utf8"));
+		const settings = path.join(dir, "settings.json");
+		const user = plan.value(settings, "json");
+		const direct = plan.value(file, "json").mcpServers?.paotui;
+		const existing = plan.value(manifestPath, "json").mcpServers?.paotui;
+		const env = paotuiEnv(direct?.env, existing?.env);
+		const legacyEnabled = user.enabledPlugins?.["paotui@paotui"] === true;
+		for (const key of Object.keys(userConfig)) {
+			const name = `PAOTUI_${key.toUpperCase()}`;
+			if (env[name] === claude.mcpServers.paotui.env[name]) delete env[name];
+			const saved = user.pluginConfigs?.["paotui@skills-dir"]?.options?.[key] ??
+				(legacyEnabled ? user.pluginConfigs?.["paotui@paotui"]?.options?.[key] : undefined);
+			if (typeof saved === "string" || typeof saved === "number") env[name] = String(saved);
+		}
+		if (direct !== undefined || !legacyEnabled && !existing) ctx.collectSettings?.(direct?.env, file);
+		const data = path.join(dir, "plugins", "data");
+		if (legacyEnabled || !existing && user.enabledPlugins?.["paotui@paotui"] !== false) {
+			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-paotui") }, settings);
+		}
+		if (existing && user.enabledPlugins?.["paotui@skills-dir"] !== false) {
+			ctx.collectSettings?.({ CLAUDE_PLUGIN_DATA: path.join(data, "paotui-skills-dir"), ...existing.env }, settings);
+		}
+		claude.mcpServers.paotui = { ...stdio(ctx), ...(Object.keys(env).length ? { env } : {}) };
+		plan.text(manifestPath, json(claude));
 		plan.text(path.join(plugin, "skills", "paotui", "SKILL.md"), skill(ctx.guidance));
 		plan.text(path.join(dir, "rules", "paotui.md"), ctx.guidance);
-		const settings = path.join(dir, "settings.json");
-		const enabled = plan.value(settings, "json").enabledPlugins;
 		const changes = [put(["enabledPlugins", "paotui@skills-dir"], true)];
-		if (enabled?.["paotui@paotui"] === true) changes.push(put(["enabledPlugins", "paotui@paotui"], false));
+		if (legacyEnabled) changes.push(put(["enabledPlugins", "paotui@paotui"], false));
 		plan.config(settings, "json", changes);
-		if (Object.hasOwn(plan.value(file, "json").mcpServers ?? {}, "paotui")) plan.config(file, "json", [del(["mcpServers", "paotui"])]);
+		if (direct !== undefined) plan.config(file, "json", [del(["mcpServers", "paotui"])]);
 		return unsupported(exclusive);
 	},
 
-	agy(plan, { dir, file }, ctx, exclusive) {
+	agy(plan, { dir, file, data }, ctx, exclusive) {
 		const plugin = path.join(dir, "plugins", "paotui");
 		const original = JSON.parse(readFileSync(path.join(ctx.source, "plugin.json"), "utf8"));
 		const { logo, disabled, ...agy } = original;
 		plan.text(path.join(plugin, "plugin.json"), json(agy));
-		plan.config(path.join(plugin, "mcp_config.json"), "json", [put(["mcpServers", "paotui"], stdio(ctx))]);
+		const mcp = path.join(plugin, "mcp_config.json");
+		const server = ["mcpServers", "paotui"];
+		const direct = plan.value(file, "json").mcpServers?.paotui;
+		const existing = plan.value(mcp, "json").mcpServers?.paotui ?? {};
+		const changes = [...stdioFields(server, ctx), ...dropFields(server, existing, "type", "url", "headers")];
+		for (const [key, value] of Object.entries(paotuiEnv(direct?.env))) {
+			if (!Object.hasOwn(existing.env ?? {}, key)) changes.push(put([...server, "env", key], value));
+		}
+		ctx.collectSettings?.(direct?.env, file);
+		ctx.collectSettings?.({ PLUGIN_DATA: data, ...existing.env }, mcp);
+		plan.config(mcp, "json", changes);
 		plan.text(path.join(plugin, "rules", "AGENTS.md"), ctx.guidance);
-		if (Object.hasOwn(plan.value(file, "json").mcpServers ?? {}, "paotui")) plan.config(file, "json", [del(["mcpServers", "paotui"])]);
+		if (direct !== undefined) plan.config(file, "json", [del(server)]);
 		return unsupported(exclusive);
 	},
 
@@ -129,6 +193,7 @@ export const hostWriters = {
 		codexPackage(plan, path.join(dir, "plugins", "cache", codexMarket, "paotui", ctx.version), ctx);
 		const config = plan.value(file, "toml");
 		const server = ["mcp_servers", "paotui"];
+		ctx.collectSettings?.(config.mcp_servers?.paotui?.env, file);
 		const changes = [
 			put([...server, "command"], ctx.node), put([...server, "args"], [ctx.launcher]), put([...server, "enabled"], true),
 			put(["marketplaces", codexMarket, "source_type"], "local"), put(["marketplaces", codexMarket, "source"], marketRoot(ctx)),
@@ -142,12 +207,17 @@ export const hostWriters = {
 		return exclusive ? codexComputer.map(id => toggle(id, config.plugins?.[id]?.enabled === false)) : [];
 	},
 
-	omp(plan, { dir, file, plugins }, ctx, exclusive) {
+	omp(plan, { dir, file }, ctx, exclusive) {
 		const server = ["mcpServers", "paotui"];
-		plan.config(file, "json", [put(server, { type: "stdio", ...stdio(ctx) }), remove(["disabledServers"], "paotui")]);
-		const link = path.relative(plugins, ompPackage(ctx)).replaceAll("\\", "/");
-		plan.config(path.join(plugins, "package.json"), "json", [put(["dependencies", "paotui"], `file:${link}`)]);
-		for (const [name, text] of ctx.ompFiles) plan.text(path.join(plugins, "node_modules", "paotui", name), text);
+		const existing = plan.value(file, "json").mcpServers?.paotui ?? {};
+		ctx.collectSettings?.(existing.env, file);
+		const changes = [
+			put([...server, "type"], "stdio"), ...stdioFields(server, ctx),
+			...dropFields(server, existing, "url", "headers", "auth", "oauth"),
+			remove(["disabledServers"], "paotui"),
+		];
+		if (existing.enabled === false) changes.push(put([...server, "enabled"], true));
+		plan.config(file, "json", changes);
 		if (!exclusive) return [];
 		const yaml = firstFile(path.join(dir, "config.yml"), path.join(dir, "config.yaml"));
 		const settings = path.join(dir, "settings.json");
@@ -160,13 +230,20 @@ export const hostWriters = {
 
 	opencode(plan, { file }, ctx, exclusive) {
 		const config = plan.value(file, "json");
-		if (config.plugin || config.mcp && Object.values(config.mcp).some(server => server?.type === "local" || server?.type === "remote")) {
-			throw new Error(`${file}: migrate this OpenCode 1.x config to OpenCode 2.x before installing`);
-		}
-		plan.config(file, "json", [
-			put(["mcp", "servers", "paotui"], { type: "local", command: [ctx.node, ctx.launcher] }),
-			add(["plugins"], pathToFileURL(opencodePackage(ctx)).href),
-		]);
+		const server = openCodeServerPath(config);
+		const existing = server.reduce((value, key) => value?.[key], config) ?? {};
+		const legacy = server.length === 2;
+		const plugins = config.plugins !== undefined || config.plugin === undefined && !legacy ? "plugins" : "plugin";
+		ctx.collectSettings?.(existing.environment, file);
+		const changes = [
+			put([...server, "type"], "local"),
+			put([...server, "command"], [ctx.node, ctx.launcher]),
+			...dropFields(server, existing, "url", "headers", "oauth"),
+			add([plugins], pathToFileURL(opencodePackage(ctx)).href),
+		];
+		if (legacy && existing.enabled === false) changes.push(put([...server, "enabled"], true));
+		if (!legacy && existing.disabled === true) changes.push(put([...server, "disabled"], false));
+		plan.config(file, "json", changes);
 		return unsupported(exclusive);
 	},
 
@@ -177,6 +254,7 @@ export const hostWriters = {
 		plan.text(path.join(plugin, "skills", "paotui", "SKILL.md"), skill(ctx.guidance));
 		const config = plan.value(file, "yaml");
 		const server = ["mcp_servers", "paotui"];
+		ctx.collectSettings?.(config.mcp_servers?.paotui?.env, file);
 		const changes = [
 			put([...server, "command"], ctx.node), put([...server, "args"], [ctx.launcher]), put([...server, "enabled"], true),
 			add(["plugins", "enabled"], "paotui"), remove(["plugins", "disabled"], "paotui"),

@@ -28,7 +28,7 @@ Run `npm install` first if you use a checkout. Name hosts to install only for th
 | Antigravity CLI (`agy`) | User plugin with MCP server and rules | Not applicable |
 | Codex (`codex`) | Local marketplace plugin, skill and TOML MCP registration | Both OpenAI-bundled computer-use plugins |
 | oh-my-pi (`omp`) | User plugin with skill and three TTSR rules, plus MCP registration | `computer.enabled` |
-| OpenCode 2 (`opencode`) | Local server plugin with skill and JSONC MCP registration | Not applicable |
+| OpenCode 1 and 2 (`opencode`) | Local plugin with guidance and JSONC MCP registration | Not applicable |
 | Hermes (`hermes`) | User plugin with skill and YAML MCP registration | `computer_use` on all platforms |
 
 ```powershell
@@ -37,6 +37,8 @@ npx --offline paotui uninstall omp
 ```
 
 Run `install --all` from a newer archive to upgrade all hosts, then restart their sessions. Every host launches the same server and uses the same native addon and data folder under `%LOCALAPPDATA%\paotui`.
+
+On first install, paotui carries forward settings from its previous data folders. If two files disagree on a setting, align that setting in the named files and rerun install. The installer leaves the previous files in place.
 
 Uninstall restores only that host's managed edits, including its `--exclusive` settings. Timestamped backups stay under `%LOCALAPPDATA%\paotui\backups`. If an edit overlaps a later change you made, uninstall leaves the file in place and points to the backup.
 

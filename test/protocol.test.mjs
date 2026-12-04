@@ -334,7 +334,7 @@ function loadConfig(env) {
 	const base = { ...process.env };
 	for (const k of Object.keys(base)) if (/^(CLAUDE_PLUGIN_|PLUGIN_|COMPUTER_|PAOTUI_)/.test(k)) delete base[k];
 	const r = spawnSync(process.execPath, ["--input-type=module", "-e",
-		`const m = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "config.mjs")).href)}); console.log(JSON.stringify({ host: m.HOST, dataDir: m.dataDir(), settings: m.SETTINGS, sources: m.SETTING_SOURCES, settingsFile: m.SETTINGS_FILE }));`,
+		`const m = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "config.mjs")).href)}); const { dataDir } = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "settings.mjs")).href)}); console.log(JSON.stringify({ host: m.HOST, dataDir: dataDir(), settings: m.SETTINGS, sources: m.SETTING_SOURCES, settingsFile: m.SETTINGS_FILE }));`,
 	], { env: { ...base, ...env }, encoding: "utf8" });
 	assert.equal(r.status, 0, r.stderr);
 	return JSON.parse(r.stdout);

@@ -1,11 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { diff3Merge } from "node-diff3";
+import { diff3Merge, diffIndices } from "node-diff3";
 import { editConfig, readConfig } from "./config-text.mjs";
 
 export const json = value => `${JSON.stringify(value, null, 2)}\n`;
 export const keyFor = value => createHash("sha256").update(value).digest("hex").slice(0, 24);
+
+export function physicalPath(file) {
+	try {
+		return realpathSync.native(file);
+	} catch (error) {
+		const parent = path.dirname(file);
+		if (error.code !== "ENOENT" || parent === file) throw error;
+		return path.join(physicalPath(parent), path.basename(file));
+	}
+}
 
 function fileAt(file) {
 	try {
@@ -38,6 +48,26 @@ function writeAtomic(file, text, mode = 0o600) {
 }
 
 const lines = text => text?.match(/[^\n]*\n|[^\n]+/g) ?? [];
+
+function mergeAdjacent(a, base, b) {
+	// diff3 treats edits that meet at a line boundary as overlapping. Keep
+	// neighbouring edits separate before considering a character-level merge.
+	const edits = [...diffIndices(base, a), ...diffIndices(base, b)]
+		.sort((x, y) => x.buffer1[0] - y.buffer1[0] || x.buffer1[1] - y.buffer1[1]);
+	const result = [];
+	let offset = 0;
+	let insertion = -1;
+	for (const { buffer1: [start, length], buffer2Content } of edits) {
+		if (start < offset || !length && start === insertion) return null;
+		if (!length) insertion = start;
+		while (offset < start) result.push(base[offset++]);
+		for (const line of buffer2Content) result.push(line);
+		offset += length;
+	}
+	while (offset < base.length) result.push(base[offset++]);
+	return result;
+}
+
 function undo(file, current, history) {
 	if (current === history.after) return history.before;
 	if (current === history.before || current === null) return current;
@@ -51,13 +81,21 @@ function undo(file, current, history) {
 			result.push(...chunk.ok);
 			continue;
 		}
-		// Inline JSONC and TOML can hold several independent settings on one line.
 		const { a, o, b } = chunk.conflict;
+		const adjacent = mergeAdjacent(a, o, b);
+		if (adjacent) {
+			result.push(...adjacent);
+			continue;
+		}
+		// Inline JSONC and TOML can hold several independent settings on one line.
 		const chars = diff3Merge(a.join("").split(""), o.join("").split(""), b.join("").split(""));
 		if (chars.some(part => part.conflict)) throw new Error(`${file}: changes overlap paotui's edits; compare with the backup in ${history.backup}`);
 		result.push(chars.flatMap(part => part.ok).join(""));
 	}
-	const restored = result.join("");
+	// A restored last line may not have had a terminator before the user
+	// appended more lines (for example, a YAML footer comment).
+	const restored = result.map((line, i) =>
+		i + 1 < result.length && line && !line.endsWith("\n") ? `${line}\n` : line).join("");
 	if (restored === "" && history.before === null) return null;
 	if (history.format) readConfig(history.format, restored);
 	return restored;

@@ -1,8 +1,8 @@
 ---
 name: screenshots-last
 description: Use a screenshot only when accessibility lacks the needed detail.
-condition: '"target"\s*:'
-scope: tool:mcp__paotui_screenshot,tool:mcp__paotui_observe
+condition: '^\s*\{[\s\S]*"target"\s*:|\bmcp__paotui__?(?:screenshot|observe)\b'
+scope: tool:mcp__paotui_screenshot,tool:mcp__paotui_observe,tool:bash,tool:eval
 ---
 
 **TL;DR:** Prefer an accessibility read unless the task needs information available only in pixels.
