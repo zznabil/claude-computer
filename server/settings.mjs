@@ -4,6 +4,10 @@ import path from "node:path";
 
 export const isConfigured = value => typeof value === "string" && value.trim() !== "" && !/\$\{[^}]*\}/.test(value);
 export const claudeOptionEnv = key => `PAOTUI_CLAUDE_OPTION_${key.toUpperCase()}`;
+export const claudeInheritedTag = "paotui:inherited:";
+export const claudeOptionTag = "paotui:option:";
+export const settingEnvNames = key => [`PAOTUI_${key.toUpperCase()}`, `COMPUTER_${key.toUpperCase()}`];
+export const claudeInheritedBinding = name => `${claudeInheritedTag}\${${name}:-unset}`;
 
 export function dataDir(env = process.env, home = os.homedir()) {
 	for (const key of ["PAOTUI_DATA_DIR", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA"]) {
@@ -42,3 +46,35 @@ export const settingSpecs = {
 	ax_timeout_ms: [positive, 30000],
 	install_timeout_ms: [positive, 600000],
 };
+
+export function resolveSetting(key, env, file) {
+	const [parse, fallback] = settingSpecs[key];
+	const [name, legacy] = settingEnvNames(key);
+	const option = claudeOptionEnv(key);
+	const fromEnv = (name, raw) => {
+		const value = isConfigured(raw) ? parse(raw) : undefined;
+		if (value !== undefined) return { value, source: `env ${name}` };
+	};
+	const rawOption = env[option];
+	const taggedOption = rawOption?.startsWith(claudeOptionTag);
+	const inherited = env[name]?.startsWith(claudeInheritedTag);
+	const inheritedLegacy = env[legacy]?.startsWith(claudeInheritedTag);
+	let configured;
+	if (taggedOption || inherited || inheritedLegacy) {
+		// Claude expands the inherited bindings before applying the manifest
+		// environment. A literal replacing one of them has no inherited tag.
+		configured = (!inherited ? fromEnv(name, env[name]) : undefined)
+			?? (!inheritedLegacy ? fromEnv(legacy, env[legacy]) : undefined)
+			?? fromEnv(option, taggedOption ? rawOption.slice(claudeOptionTag.length) : rawOption)
+			?? (inherited ? fromEnv(name, env[name].slice(claudeInheritedTag.length)) : undefined)
+			?? (inheritedLegacy ? fromEnv(legacy, env[legacy].slice(claudeInheritedTag.length)) : undefined);
+	} else {
+		// Updating another host can advance the shared launcher before Claude's
+		// manifest is upgraded. Keep the earlier untagged option precedence.
+		const selected = isConfigured(env[name]) ? name : legacy;
+		configured = fromEnv(option, rawOption) ?? fromEnv(selected, env[selected]);
+	}
+	if (configured) return configured;
+	const value = file[key] === undefined ? undefined : parse(String(file[key]));
+	return value === undefined ? { value: fallback, source: "default" } : { value, source: "file" };
+}

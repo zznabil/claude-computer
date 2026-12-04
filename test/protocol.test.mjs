@@ -372,6 +372,34 @@ test("config: host, data dir and settings precedence", () => {
 	}
 });
 
+test("config: installed Claude distinguishes manifest values from inherited settings", () => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-config-claude-"));
+	try {
+		writeFileSync(path.join(dir, "settings.json"), '{"takeover":"fallback","max_width":733}');
+		const env = {
+			CLAUDE_PLUGIN_ROOT: root, PAOTUI_DATA_DIR: dir,
+			PAOTUI_TAKEOVER: "paotui:inherited:refuse", COMPUTER_TAKEOVER: "paotui:inherited:unset",
+			PAOTUI_CLAUDE_OPTION_TAKEOVER: "paotui:option:prefer",
+			PAOTUI_MAX_WIDTH: "paotui:inherited:unset", COMPUTER_MAX_WIDTH: "paotui:inherited:unset",
+			PAOTUI_CLAUDE_OPTION_MAX_WIDTH: "paotui:option:-1",
+		};
+		const values = input => {
+			const { settings, sources } = loadConfig(input);
+			return [settings.takeover, settings.max_width, sources.takeover];
+		};
+		assert.deepEqual(values(env), ["prefer", 733, "env PAOTUI_CLAUDE_OPTION_TAKEOVER"]);
+		assert.deepEqual(values({ ...env, COMPUTER_TAKEOVER: "refuse" }), ["refuse", 733, "env COMPUTER_TAKEOVER"]);
+		assert.deepEqual(values({ ...env, PAOTUI_TAKEOVER: "refuse" }), ["refuse", 733, "env PAOTUI_TAKEOVER"]);
+		assert.deepEqual(values({ ...env, PAOTUI_CLAUDE_OPTION_TAKEOVER: "paotui:option:saved" }), ["refuse", 733, "env PAOTUI_TAKEOVER"]);
+		// Another host can update the shared runtime before the old manifest.
+		assert.deepEqual(values({
+			PAOTUI_DATA_DIR: dir, PAOTUI_TAKEOVER: "refuse", PAOTUI_CLAUDE_OPTION_TAKEOVER: "prefer",
+		}), ["prefer", 733, "env PAOTUI_CLAUDE_OPTION_TAKEOVER"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("config: image max edge is opt-in, with environment precedence and integer validation", () => {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-edge-"));
 	const file = path.join(dir, "settings.json");

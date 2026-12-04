@@ -42,7 +42,7 @@ npx --offline paotui uninstall omp
 
 Install and upgrade leave disabled servers disabled. If `--exclusive` refuses a disabled server, rerun without `--exclusive` to keep its existing tool access.
 
-The installer carries forward Claude Code plugin settings without enabling a disabled plugin. Uninstall returns the replacement’s current enablement to the legacy plugin.
+The installer carries forward Claude Code plugin settings without enabling a disabled plugin. If both identities are disabled, the replacement stays disabled and the old preference no longer blocks it.
 
 After adoption, use `claude plugin enable paotui@skills-dir` to enable the replacement.
 
@@ -53,6 +53,8 @@ Adoption keeps the active plugin’s options. If neither plugin is active and th
 Restart Claude Code after changing plugin options. Explicit MCP environment overrides take precedence. Otherwise, an unset option uses inherited environment values, then shared paotui settings.
 
 In Claude’s plugin configuration, set any numeric option to `-1` to clear its override. Select `saved` to clear the takeover override.
+
+Uninstall carries current enablement and effective reset settings back to the legacy plugin when it restores that plugin. Uninstall refuses an MCP override it cannot preserve.
 
 If Hermes reports a shared YAML value it cannot safely edit, expand the indicated alias or merge into explicit values and retry.
 
