@@ -16,6 +16,7 @@ import { loadNative } from "./native.mjs";
 /** Sessions in one process with this key share their physical-Escape count. */
 const ESCAPE_KEY = `paotui-${process.pid}`;
 const WORKER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "session-worker.mjs");
+const TAKEOVER_REQUIRED = "Unsupported desktop addon: paotui requires Windows takeover support. Reinstall paotui with its pinned desktop addon.";
 
 let native;
 let mocked = false;
@@ -65,8 +66,13 @@ export function createWorkerSession() {
 			if (!msg || typeof msg !== "object") return;
 			if (msg.meta) Object.assign(state, msg.meta);
 			if (msg.type === "log") log(msg.message);
-			else if (msg.type === "ready") resolve();
-			else if (msg.type === "reply") {
+			else if (msg.type === "ready") {
+				if (state.capabilities?.takeover === true) resolve();
+				else {
+					reject(new Error(TAKEOVER_REQUIRED));
+					child.kill();
+				}
+			} else if (msg.type === "reply") {
 				const entry = pending.get(msg.id);
 				if (!entry) return;
 				pending.delete(msg.id);
@@ -147,9 +153,15 @@ export function createWorkerSession() {
 export async function getSession(kind, runMs) {
 	await getNative();
 	if (!live[kind]) {
-		live[kind] = kind === "main" && !mocked
-			? createWorkerSession()
-			: new native.DesktopSession({ escapeStopKey: ESCAPE_KEY });
+		if (kind === "main" && !mocked) live[kind] = createWorkerSession();
+		else {
+			const s = new native.DesktopSession({ escapeStopKey: ESCAPE_KEY });
+			if (s.capabilities?.takeover !== true) {
+				await s.close();
+				throw new Error(TAKEOVER_REQUIRED);
+			}
+			live[kind] = s;
+		}
 	}
 	const s = live[kind];
 	if (s.ready) {

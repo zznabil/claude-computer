@@ -20,7 +20,7 @@ const AX_MS = Math.min(SETTINGS.ax_timeout_ms, CALL_MS);
 /** Calls that wait on another app's UI Automation provider: a shorter deadline, because a hung one never returns. */
 const AX_BOUND = new Set([
 	"ax_tree", "observe", "ax_find", "ax_element", "ax_element_at", "ax_focused", "menu_items",
-	"element_press", "element_set_value", "element_focus", "element_select_text", "menu_select",
+	"element_press", "element_set_value", "element_focus", "menu_select",
 ]);
 /** Stateless reads: their own session, outside the call queue, so nothing stuck delays them. */
 const UNQUEUED = new Set(["capabilities", "list_displays", "list_windows", "list_applications", "clipboard_read", "reset_session"]);
@@ -52,7 +52,6 @@ const POINTER = {
 	button: str('"left" (default), "right" or "middle".'),
 	count: int("Click count, e.g. 2 for a double click."),
 	modifiers: strs('Modifier keys held during the click, e.g. ["shift"].'),
-	menu: strs('Menu item path to choose in the menu this click opens, e.g. ["Add to", "Fonts"].'),
 	takeover: TAKEOVER_OPT,
 };
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -145,10 +144,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
  * wait: the action was delivered, and the blocked worker is abandoned.
  * Resolves to the report lines.
  */
-function watchAction(ctx, s, label, targetId, action, retryGuard = true, prepare) {
+function watchAction(ctx, s, label, targetId, action, prepare) {
 	// Activation is outside the watch. Each native attempt takes a fresh baseline.
-	const run = () => watchNativeAction(ctx, s, label, targetId, action, prepare);
-	return retryGuard ? guardedAx(ctx, s, run) : run();
+	return guardedAx(ctx, s, () => watchNativeAction(ctx, s, label, targetId, action, prepare));
 }
 
 async function watchNativeAction(ctx, s, label, targetId, action, prepare) {
@@ -217,54 +215,9 @@ function refuse(call, effect, route = "Use a window target, an element action, o
 	);
 }
 
-// Refuse rules ported from omp worker.ts (refuseForeground / refuseMenu / refuseControlMenu /
-// refusePointerMenu / refuseMenuPress). Menu rules apply on macOS only, as in omp.
-const MENU_ROUTE = "Use menu_select on the window's menu bar, or an element action such as element_press, instead.";
-const MENU_CONTROL_ROLES = ["AXPopUpButton", "AXMenuButton"];
-const MENU_CONTROL_ROUTE =
-	"Its options are chosen only through that menu: use menu_select if the menu bar has the same command, or tell the user the step needs their screen.";
-const quartz = s => s.capabilities.backend === "quartz";
-
-/** Under "refuse" on macOS, a call that opens a menu is refused: an open menu takes the user's keyboard. */
-function refuseMenu(s, call, menu, route = MENU_ROUTE) {
-	if (TAKEOVER !== "refuse" || !quartz(s)) return;
-	refuse(call, `open ${menu}, which takes the user's keyboard while it is open`, route);
-}
-
-/** refuseMenu for an element call on a popup button or menu button. */
-function refuseControlMenu(s, call, role) {
-	if (MENU_CONTROL_ROLES.includes(role)) refuseMenu(s, `${call} on an ${role}`, "its menu", MENU_CONTROL_ROUTE);
-}
-
-/** refuseMenu for pointer input: right button, left with Control, a left press on a menu control, or a menu path. */
-function refusePointerMenu(s, method, { button, modifiers, keys, menu }, role) {
-	const pressed = typeof button === "string" ? button.trim().toLowerCase() : "left";
-	const control = [modifiers, keys].some(
-		list =>
-			Array.isArray(list) &&
-			list.some(e => typeof e === "string" && e.split("+").some(k => ["ctrl", "control"].includes(k.trim().toLowerCase()))),
-	);
-	if (pressed === "right") refuseMenu(s, `${method} with button: "right"`, "a context menu");
-	else if (pressed === "left" && control) refuseMenu(s, `${method} with Control held`, "a context menu");
-	else if (pressed === "left" && role !== undefined) refuseControlMenu(s, method, role);
-	if (menu !== undefined) refuseMenu(s, `${method} with menu`, "a menu");
-}
-
-/** Under "refuse" on macOS, native refuses a click/drag that lands on a menu control (only native knows what a pixel hits). */
-function refuseMenuPress(s, opts) {
-	if (TAKEOVER === "refuse" && quartz(s)) opts.refuseMenu = true;
-}
-
-/** The element's native role, read only when a macOS refuse rule needs it. */
-async function roleFor(s, ref) {
-	return TAKEOVER === "refuse" && quartz(s) ? (await s.axNode(ref)).nativeRole : undefined;
-}
-
-/** omp's nativeActionKey: the action name lower-cased with an "ax" prefix, as macOS native resolves it. */
+/** Match the Windows action aliases for guards without changing the native action. */
 function actionKey(action) {
-	const name = action.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "").replace(/[A-Z]/g, c => c.toLowerCase());
-	if (name === "show_menu") return "axshowmenu";
-	return name.startsWith("ax") ? name : `ax${name}`;
+	return action.trim().toLowerCase().replace(/^ax/, "");
 }
 
 /** omp's valueText: a number that cannot be written exactly as plain decimal text is refused. */
@@ -338,8 +291,8 @@ const WPF_CLICK_REFUSED = /^BackgroundUnavailable: window (\d+)(?: \([^\r\n]*\))
 const FOREGROUND_ONLY_INPUT = /\b(?:Chrome_WidgetWin(?:_\d+)?|Chromium|WebView2)\b|Gecko element needs system keystrokes|focusing it would bring the window to the front/i;
 /** Pauses before each retry of a refused activation; two retries. */
 const ACTIVATE_RETRY_MS = [250, 750];
-const plainPrimaryClick = ({ button = "left", count = 1, modifiers, menu }) =>
-	button === "left" && count === 1 && !modifiers?.length && menu === undefined;
+const plainPrimaryClick = ({ button = "left", count = 1, modifiers }) =>
+	button === "left" && count === 1 && !modifiers?.length;
 const WAIT_FOR_ENABLED = " The target element is disabled. Wait for it to become enabled.";
 
 function containsPoint(window, { x, y }) {
@@ -388,7 +341,7 @@ async function wpfNonInvokableRecovery(s, args, hit, target) {
 		if (parent?.ref && parent.enabled && parent.actions?.includes("press"))
 			return `${reason} Use element_press on its clickable ancestor ${parent.ref}.`;
 	}
-	if (TAKEOVER !== "refuse" && s.capabilities.takeover) return `${reason} Retry the click with takeover: true.`;
+	if (TAKEOVER !== "refuse") return `${reason} Retry the click with takeover: true.`;
 	return `${reason} Ask the user to click manually in the target window.`;
 }
 
@@ -479,7 +432,7 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 		if (opts.takeover === true) refuse(`${method} with takeover: true`, "take the user's keyboard and pointer");
 		if (screen) refuse(`${method} on ${target}`, "drive the user's real pointer and keyboard");
 	}
-	const prefer = !screen && opts.takeover === undefined && TAKEOVER === "prefer" && s.capabilities.takeover;
+	const prefer = !screen && opts.takeover === undefined && TAKEOVER === "prefer";
 	const notes = [];
 	const watch = target !== "element" && !screen ? await windowWatch(ctx, target) : undefined;
 	let result;
@@ -529,7 +482,7 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 		const msg = error?.message ?? String(error);
 		const axGuard = AX_FOREGROUND_REFUSED.test(msg);
 		// A foreground-only AX guard confirms the current step sent nothing.
-		if (axGuard && (opts.takeover !== undefined || TAKEOVER !== "fallback" || !s.capabilities.takeover)) {
+		if (axGuard && (opts.takeover !== undefined || TAKEOVER !== "fallback")) {
 			if (opts.takeover === false && !backgroundReason && !screen) throw await axForegroundRefusal(ctx, msg, true);
 			throw error;
 		}
@@ -538,10 +491,10 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 			throw new Error(`${msg}. Takeover could not start because ${backgroundReason}; this action has no background route.${await foregroundUnblock(ctx, windowId)}`);
 		}
 		const wpfRefusal = WPF_CLICK_REFUSED.exec(msg);
-		if (msg.startsWith(BG) && (wpfRefusal || FOREGROUND_ONLY_INPUT.test(msg)) && (opts.takeover === false || TAKEOVER === "refuse" || !s.capabilities.takeover)) {
+		if (msg.startsWith(BG) && (wpfRefusal || FOREGROUND_ONLY_INPUT.test(msg)) && (opts.takeover === false || TAKEOVER === "refuse")) {
 			const windowId = wpfRefusal?.[1] ?? /\bwindow (\d+)\b/.exec(msg)?.[1];
 			const mode = opts.takeover === false ? "This call selected background-only input."
-				: TAKEOVER === "refuse" ? 'The plugin\'s takeover setting is "refuse".' : "This backend has no takeover.";
+				: 'The plugin\'s takeover setting is "refuse".';
 			const recovery = await foregroundUnblock(ctx, windowId, wpfRefusal
 				? { wpfClick: { session: s, args: clickArgs } }
 				: { manual: true });
@@ -572,7 +525,6 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 		}
 		if (TAKEOVER === "refuse")
 			throw new Error(`${msg}; the plugin's takeover setting is "refuse", so no takeover happened`);
-		if (!s.capabilities.takeover) throw new Error(`${msg}; this backend has no takeover, so no takeover happened`);
 		const why = axGuard ? (method === "click" || method === "element_click"
 			? "the background click's accessibility action requires the foreground" : "the accessibility action requires the foreground")
 			: msg.slice(BG.length).replace(/(?:;|,? so) (?:nothing|no input) was sent$/, "");
@@ -612,8 +564,6 @@ async function input(ctx, s, method, target, opts, send, clickArgs) {
 	if (opened.length)
 		notes.push(`it opened ${describeOpened(opened)}${opened.some(w => w.focused) ? "" : " (not in front now)"}. Act on that window id and do not repeat the input.`);
 	if (result?.unconfirmed) notes.push(`text was sent but not confirmed read: ${result.unconfirmed}`);
-	const selection = result && "text" in result && "start" in result ? result : result?.selection;
-	if (selection) notes.push(`selection: ${JSON.stringify(selection)}`);
 	return [text([`${method}: sent`, ...notes].join("\n") + "\nVerify the effect with screenshot changes: true or ax_tree.")];
 }
 
@@ -688,10 +638,7 @@ async function framePoints(s, ctx, a, points, window) {
 const LOCKED_TEXT = /\(the screen is locked\)/;
 
 /** What a capture of a locked session shows; the Windows causes follow oh-my-pi's computer-screen-state note. */
-const LOCKED_NOTE =
-	process.platform === "win32"
-		? "screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt. This frame does not show the app's current state; captures and input cannot confirm anything until someone unlocks or reconnects the session, or closes the secure desktop."
-		: "screenLocked: the user session is locked/unavailable; this frame may be the lock screen or stale";
+const LOCKED_NOTE = "screenLocked: Windows reports a locked or disconnected session, or a secure desktop such as the UAC prompt. This frame does not show the app's current state; captures and input cannot confirm anything until someone unlocks or reconnects the session, or closes the secure desktop.";
 
 
 function intersectRects(a, b) {
@@ -709,7 +656,6 @@ const UNCOVER_CLICK = "InputFailed: no checked pointer point reaches the Chromiu
 const CHROMIUM_HIT_SETTLE_MS = 50;
 const PASSIVE_HIT_ROLES = new Set(["statictext", "image", "icon"]);
 const axAttribute = (attributes, name) => attributes.find(([key]) => key === name)?.[1];
-const windowsAxAttributes = (s, ref) => s.capabilities.backend === "win32" ? s.axAttributes(ref) : [];
 const isGecko = attributes => axAttribute(attributes, "FrameworkId") === "STRING(Gecko)";
 const GECKO_DISABLED = "InputFailed: the Gecko element is disabled. Wait for it to become enabled.";
 const CHROMIUM_VALUE_DISABLED = "InputFailed: the Chromium element is disabled. Wait for it to become enabled.";
@@ -878,7 +824,7 @@ async function guardedAx(ctx, s, action) {
 	try {
 		return await action();
 	} catch (error) {
-		if (TAKEOVER === "refuse" || !s.capabilities.takeover) throw error;
+		if (TAKEOVER === "refuse") throw error;
 		const target = AX_FOREGROUND_REFUSED.exec(error?.message ?? "")?.[1];
 		if (!target) throw error;
 		const probe = await getProbe(ctx);
@@ -1103,12 +1049,12 @@ async function setBrowserValue(ctx, s, ref, value, attributes, engine) {
 
 async function typeInGecko(ctx, s, ref, value, attributes, opts) {
 	await enabledBrowserNode(s, ref, attributes, GECKO_DISABLED);
-	const canTakeOver = TAKEOVER !== "refuse" && opts.takeover !== false && s.capabilities.takeover;
+	const canTakeOver = TAKEOVER !== "refuse" && opts.takeover !== false;
 	if (canTakeOver && axAttribute(attributes, "IsKeyboardFocusable") !== "BOOL(true)")
 		throw new Error("InputFailed: this Gecko element cannot be confirmed keyboard-focusable. Find the intended editable field with ax_find and retry element_type on that ref.");
 	const browser = await browserWindow(ctx, s, ref, attributes);
 	return input(ctx, s, "element_type", "element", opts, async send => {
-		if (send.takeover !== true || !s.capabilities.takeover)
+		if (send.takeover !== true)
 			throw new Error(`${BG}${browser.target ? `window ${browser.target}'s` : "the"} Gecko element needs system keystrokes; nothing was sent`);
 		return withExactWindow(ctx, s, "the Gecko element's window", browser, true, async (target, win) => {
 			const refusal = "InputFailed: Gecko did not focus the requested element. Ask the user to type into the intended field manually.";
@@ -1527,7 +1473,7 @@ const TOOLS = [
 	tool("capabilities", "Computer capabilities", "Backend, permissions, display count, lock state, takeover setting, and running server and tool schema versions.", obj({}), RO, async (a, ctx) => {
 		const s = await getProbe(ctx);
 		const stops = (peekSession("main") ?? s).escapeStops;
-		return [json({ ...s.capabilities, screenState: s.screenState, serverVersion: VERSION, toolSchemaVersion: TOOL_SCHEMA_VERSION, takeoverSetting: TAKEOVER, escapeStops: stops, host: HOST, dataDir: dataDir(), settings: SETTINGS, settingSources: SETTING_SOURCES, settingsFile: SETTINGS_FILE, platform: `${process.platform}-${process.arch}` })];
+		return [json({ ...s.capabilities, screenState: s.screenState, serverVersion: VERSION, toolSchemaVersion: TOOL_SCHEMA_VERSION, takeoverSetting: TAKEOVER, escapeStops: stops, host: HOST, dataDir: dataDir(), settings: SETTINGS, settingSources: SETTING_SOURCES, settingsFile: SETTINGS_FILE, platform: `win32-${process.arch}` })];
 	}),
 	tool("list_displays", "List displays", "Monitors with global logical geometry and pixel size.", obj({}), RO, async (a, ctx) => [json(await (await getProbe(ctx)).listDisplays())]),
 	tool(
@@ -1706,7 +1652,7 @@ const TOOLS = [
 	tool(
 		"menu_items",
 		"List menu items",
-		"Native menu-bar items of a window; with path, that menu's items (depth-first, full paths). Not read-only: on macOS reading a menu first makes its window key in its app (omp classifies it as exec).",
+		"Native menu-bar items of a window; with path, that menu's items (depth-first, full paths).",
 		obj({ target: TARGET, path: strs('Menu path, e.g. ["File"].') }, ["target"]),
 		{ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		async (a, ctx) => [json(await (await getSession(ctx)).menuItems(a.target, a.path))],
@@ -1751,9 +1697,7 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
-			refusePointerMenu(s, "click", o);
-			refuseMenuPress(s, o);
+			const o = pick(a, ["button", "count", "modifiers", "takeover"]);
 			const [p] = await framePoints(s, ctx, a, [a]);
 			return input(ctx, s, "click", a.target, o, opts => s.click(a.target, p.x, p.y, opts), a);
 		},
@@ -1790,8 +1734,6 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const o = pick(a, ["button", "modifiers", "keys", "takeover"]);
-			refusePointerMenu(s, "drag", o);
-			refuseMenuPress(s, o);
 			const path = await framePoints(s, ctx, a, a.path);
 			return input(ctx, s, "drag", a.target, o, opts => s.drag(a.target, path, opts));
 		},
@@ -1864,8 +1806,6 @@ const TOOLS = [
 			const duration = holdSeconds(a.duration);
 			const s = await getSession(ctx);
 			const o = { duration, ...pick(a, ["button", "keys", "takeover"]) };
-			refusePointerMenu(s, "hold_mouse", o);
-			refuseMenuPress(s, o);
 			const [p] = await framePoints(s, ctx, a, [a]);
 			return input(ctx, s, "hold_mouse", a.target, o, opts => s.holdMouse(a.target, p.x, p.y, opts));
 		},
@@ -1873,8 +1813,8 @@ const TOOLS = [
 	tool(
 		"element_press",
 		"Press element",
-		'Perform an accessibility action on an element: default "press"; others from ax_element actions (e.g. "showMenu", "increment"). With menu, choose that item path in the menu the action opens. When a Windows control requires the foreground, the server takes over if its setting allows.',
-		obj({ ref: REF, action: str('Action name (default "press").'), menu: strs("Menu item path to choose.") }, ["ref"]),
+		'Perform an accessibility action on an element: default "press"; see ax_element for other actions. When a control requires the foreground, the server takes over if its setting allows.',
+		obj({ ref: REF, action: str('Action name (default "press").') }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
@@ -1882,31 +1822,20 @@ const TOOLS = [
 			const action = a.action ?? "press";
 			if (!action.trim()) throw new Error("InvalidArguments: action must be non-empty; nothing was sent");
 			const key = actionKey(action);
-			const call = `element_press(${JSON.stringify(action)})`;
-			if (TAKEOVER === "refuse") {
-				if (key === "axraise")
-					refuse(call, "bring the window's application to the front", "Background input reaches covered windows, so no raise is needed.");
-				if (quartz(s)) {
-					if (key === "axopen")
-						refuse(call, "bring the window's application to the front, as it can on an Open panel item", "Use element_press on a button that does the same, or tell the user the step needs their screen.");
-					if (key === "axshowmenu") refuseMenu(s, call, "a context menu");
-					if (a.menu !== undefined) refuseMenu(s, `${call} with menu`, "a menu");
-					if (key === "axpress") refuseControlMenu(s, call, await roleFor(s, a.ref));
-				}
-			}
-			const attributes = await windowsAxAttributes(s, a.ref);
+			if (TAKEOVER === "refuse" && key === "raise")
+				refuse(`element_press(${JSON.stringify(action)})`, "bring the window's application to the front", "Background input reaches covered windows, so no raise is needed.");
+			const attributes = await s.axAttributes(a.ref);
 			const gecko = isGecko(attributes);
 			let browser;
 			if (gecko) {
 				const node = await enabledBrowserNode(s, a.ref, attributes, GECKO_DISABLED);
-				if (key === "axpress" || key === "axinvoke") await requireGeckoActivationTarget(s, node, attributes);
+				if (key === "press" || key === "invoke") await requireGeckoActivationTarget(s, node, attributes);
 				browser = await browserWindow(ctx, s, a.ref, attributes);
 			}
 			const target = gecko ? browser.target : refTargets.get(a.ref);
-			// Win32 19.3.0 does not support an AX press with a menu path. Never replay a combined opener and menu selection.
 			const prepare = browser && (windows => requireGeckoForeground(browser, "press", windows));
-			const lines = await watchAction(ctx, s, `${a.action ?? "press"} performed on ${a.ref}`, target,
-				() => s.axPerform(a.ref, action, a.menu), a.menu === undefined, prepare);
+			const lines = await watchAction(ctx, s, `${action} performed on ${a.ref}`, target,
+				() => s.axPerform(a.ref, action), prepare);
 			if (!lines.includes(RECYCLED)) lines.push("Verify with a fresh read.");
 			return [text(lines.join("\n"))];
 		},
@@ -1922,15 +1851,11 @@ const TOOLS = [
 			ctx.valueWriteSession = s;
 			checkValueWriteStop(ctx, s);
 			const value = valueText(a.value);
-			const attributes = await windowsAxAttributes(s, a.ref);
+			const attributes = await s.axAttributes(a.ref);
 			checkValueWriteStop(ctx, s);
 			if (isGecko(attributes)) return setBrowserValue(ctx, s, a.ref, value, attributes, "Gecko");
 			if (axAttribute(attributes, "FrameworkId") === "STRING(Chrome)")
 				return setBrowserValue(ctx, s, a.ref, value, attributes, "Chromium");
-			// Native chooses a popup's option by opening its menu.
-			const role = await roleFor(s, a.ref);
-			checkValueWriteStop(ctx, s);
-			if (role === "AXPopUpButton") refuseControlMenu(s, "element_set_value", role);
 			try {
 				await writeAxValue(ctx, s, a.ref, value);
 				return [text(`value set on ${a.ref}; verify with ax_element`)];
@@ -1939,7 +1864,7 @@ const TOOLS = [
 				if (INPUT_STOP.test(why)) throw error;
 				checkValueWriteStop(ctx, s);
 				if (!SET_VALUE_RETRY.test(why)) throw error;
-				const all = quartz(s) ? ["cmd", "a"] : ["ctrl", "a"];
+				const all = ["ctrl", "a"];
 				// Click the field, then send keystrokes to its window: AX insertion is the write that did not stick.
 				const win = refTargets.get(a.ref);
 				let [sent] = win
@@ -1951,7 +1876,7 @@ const TOOLS = [
 					: await input(ctx, s, "element_set_value", "element", {}, stepped(ctx, [opts => s.axKeyChord(a.ref, all, opts), opts => s.axType(a.ref, value, opts)]));
 				let now = (await s.axNode(a.ref))?.value;
 				// Classic Win32 RefEdit/Edit controls (e.g. Excel Data Validation Source) ignore Ctrl+A and append; select with End -> Shift+Home -> Backspace.
-				if (!same(now, value) && win && !quartz(s)) {
+				if (!same(now, value) && win) {
 					[sent] = await input(ctx, s, "element_set_value", win, {}, stepped(ctx, [
 						opts => s.keyChord(win, ["end"], opts),
 						opts => s.keyChord(win, ["shift", "home"], opts),
@@ -1972,13 +1897,13 @@ const TOOLS = [
 	tool(
 		"element_focus",
 		"Focus element",
-		"Give an element keyboard focus. Off macOS this can bring its window forward.",
+		"Give an element keyboard focus. This can bring its window forward.",
 		obj({ ref: REF }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			checkEscape(s);
-			if (TAKEOVER === "refuse" && process.platform !== "darwin") refuse("element_focus", "bring the element's window forward");
+			if (TAKEOVER === "refuse") refuse("element_focus", "bring the element's window forward");
 			await s.axFocus(a.ref);
 			const node = await s.axNode(a.ref);
 			if (node?.focused !== true)
@@ -1996,12 +1921,10 @@ const TOOLS = [
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
-			const o = pick(a, ["button", "count", "modifiers", "menu", "takeover"]);
+			const o = pick(a, ["button", "count", "modifiers", "takeover"]);
 			checkEscape(s);
-			refusePointerMenu(s, "element_click", o, await roleFor(s, a.ref));
-			refuseMenuPress(s, o);
 			const explicitRefusal = o.takeover === true && TAKEOVER === "refuse";
-			const attributes = await windowsAxAttributes(s, a.ref);
+			const attributes = await s.axAttributes(a.ref);
 			const chromium = axAttribute(attributes, "FrameworkId") === "STRING(Chrome)";
 			const gecko = isGecko(attributes);
 			const geckoNode = gecko ? await enabledBrowserNode(s, a.ref, attributes, GECKO_DISABLED) : undefined;
@@ -2023,10 +1946,8 @@ const TOOLS = [
 				const browser = await browserWindow(ctx, s, a.ref, attributes);
 				const { target } = browser;
 				return input(ctx, s, "element_click", "element", o, opts => {
-					if (gecko && opts.takeover === true && !s.capabilities.takeover)
-						throw new Error("BackgroundUnavailable: this backend has no takeover. Ask the user to perform the click manually.");
 					// Windows can accept a posted pointer message without delivering it to Chromium.
-					if (chromium && (opts.takeover !== true || !s.capabilities.takeover)) {
+					if (chromium && opts.takeover !== true) {
 						const owner = target ? `window ${target}'s` : "the";
 						throw new Error(`${BG}${owner} Chromium element requires system pointer input; no input was sent`);
 					}
@@ -2053,7 +1974,7 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			const options = pick(a, ["takeover"]);
-			const attributes = await windowsAxAttributes(s, a.ref);
+			const attributes = await s.axAttributes(a.ref);
 			if (isGecko(attributes)) return typeInGecko(ctx, s, a.ref, a.text, attributes, options);
 			return input(ctx, s, "element_type", "element", options, opts => s.axType(a.ref, a.text, opts));
 		},
@@ -2067,18 +1988,6 @@ const TOOLS = [
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			return input(ctx, s, "element_press_keys", "element", pick(a, ["takeover"]), opts => s.axKeyChord(a.ref, chord(a.keys), opts));
-		},
-	),
-	tool(
-		"element_select_text",
-		"Select text in element",
-		"Select text inside an element's value (or place a caret) without focus change or keystrokes; returns the selection read back. macOS backend.",
-		obj({ ref: REF, text: str("Text to select."), prefix: str("Text directly before."), suffix: str("Text directly after."), select: str('"text" (default), "start" or "end".') }, ["ref", "text"]),
-		ACT,
-		async (a, ctx) => {
-			const s = await getSession(ctx);
-			checkEscape(s);
-			return [json(await s.axSelectText(a.ref, a.text, pick(a, ["prefix", "suffix", "select"])))];
 		},
 	),
 	tool(
@@ -2121,23 +2030,17 @@ const TOOLS = [
 	tool(
 		"open_application",
 		"Open application",
-		"Launch an application by id/path/unique name from list_applications (behind the user's app unless activate). On macOS it also opens a file, folder or URL (in its default app, or app), or with reveal shows it selected in Finder, and returns the window; other platforms throw Unsupported for URLs, app and reveal.",
-		obj(
-			{
-				id: str("Application id, path or exact name; on macOS also a file, folder or URL."),
-				activate: bool("Bring it to the front (default false)."),
-				app: str("macOS: application to open the item with."),
-				reveal: bool("macOS: show the item selected in Finder, which comes to the front."),
-			},
-			["id"],
-		),
+		"Launch an application by id, path or unique name from list_applications (behind the user's app unless activate).",
+		obj({
+			id: str("Application id, path or exact name."),
+			activate: bool("Bring it to the front (default false)."),
+		}, ["id"]),
 		ACT,
 		async (a, ctx) => {
 			const s = await getSession(ctx);
 			checkEscape(s);
 			if (a.activate && TAKEOVER === "refuse") refuse("open_application with activate", "bring the app forward");
-			if (a.reveal && TAKEOVER === "refuse") refuse("open_application with reveal", "bring Finder forward");
-			return [json(await s.openApplication(a.id, pick(a, ["activate", "app", "reveal"])))];
+			return [json(await s.openApplication(a.id, pick(a, ["activate"])))];
 		},
 	),
 	tool(

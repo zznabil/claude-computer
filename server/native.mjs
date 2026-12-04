@@ -1,6 +1,6 @@
 // Locates (and on first use installs) the prebuilt oh-my-pi desktop addon.
 //
-// The addon is the published `@oh-my-pi/pi-natives-<platform>-<arch>` leaf
+// The addon is the published `@oh-my-pi/pi-natives-win32-<arch>` leaf
 // package (MIT, https://github.com/can1357/oh-my-pi). Its own JS loader in
 // `@oh-my-pi/pi-natives` needs Bun (`import.meta.dir`), so this file loads
 // the N-API `.node` file directly, which works in Node.js.
@@ -13,15 +13,14 @@ import { fileURLToPath } from "node:url";
 import { dataDir, SETTINGS } from "./config.mjs";
 
 export const NATIVE_VERSION = "19.3.0";
-export const LEAF = `@oh-my-pi/pi-natives-${process.platform}-${process.arch}`;
-const SUPPORTED = new Set(["win32-x64", "win32-arm64", "darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64"]);
+const LEAF = `@oh-my-pi/pi-natives-win32-${process.arch}`;
 
 /** Desktop methods this server calls; an addon without them is the wrong ABI. */
 const REQUIRED = [
 	"listDisplays", "listWindows", "listApplications", "openApplication", "capture", "captureRegion", "observe",
 	"click", "moveMouse", "drag", "scroll", "typeText", "keyChord", "raiseWindow", "menuItems", "menuSelect",
 	"axSnapshot", "axQuery", "axNode", "axAttributes", "axChildren", "axParent", "axElementAt", "axFocused",
-	"axPerform", "axSetValue", "axSelectText", "axFocus", "axClick", "axType", "axKeyChord",
+	"axPerform", "axSetValue", "axFocus", "axClick", "axType", "axKeyChord",
 	"setRunDeadline", "cancel", "close",
 ];
 /** Getters read on the session. */
@@ -56,19 +55,17 @@ function npmInstall(dir, log) {
 		path.join(dir, "package.json"),
 		JSON.stringify({ name: "paotui-deps", private: true, dependencies: { [LEAF]: NATIVE_VERSION } }, null, 2),
 	);
-	log(`installing ${LEAF}@${NATIVE_VERSION} into ${dir} (one-time; about 130-300 MB unpacked)`);
+	log(`installing ${LEAF}@${NATIVE_VERSION} into ${dir} (one-time; about 130–155 MB unpacked)`);
 	// npm is npm.cmd on Windows, which needs cmd.exe; a fixed command string avoids
 	// spawn's args-with-shell path (DEP0190). stdout carries the MCP protocol, so npm
 	// output goes to stderr only.
-	const win = process.platform === "win32";
-	const child = win
-		? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `npm ${NPM_ARGS}`], { cwd: dir, stdio: ["ignore", process.stderr, process.stderr], windowsHide: true })
-		: spawn("npm", NPM_ARGS.split(" "), { cwd: dir, stdio: ["ignore", process.stderr, process.stderr] });
+	const child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `npm ${NPM_ARGS}`], {
+		cwd: dir, stdio: ["ignore", process.stderr, process.stderr], windowsHide: true,
+	});
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => {
 			log(`npm install exceeded ${INSTALL_MS} ms; killing it`);
-			if (win && child.pid) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-			else child.kill("SIGKILL");
+			if (child.pid) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
 			reject(new Error(`InstallTimeout: npm install of ${LEAF}@${NATIVE_VERSION} took longer than ${INSTALL_MS} ms in ${dir}; check the network and retry`));
 		}, INSTALL_MS);
 		child.on("error", error => {
@@ -87,8 +84,6 @@ let loading;
 /** Resolve the native addon module, installing it into the data dir when absent. */
 export function loadNative(log = () => {}) {
 	loading ??= (async () => {
-		const tag = `${process.platform}-${process.arch}`;
-		if (!SUPPORTED.has(tag)) throw new Error(`Unsupported: no prebuilt oh-my-pi desktop addon for ${tag}`);
 		let file = findAddon(pluginRoot) ?? findAddon(dataDir());
 		if (!file) {
 			await npmInstall(dataDir(), log);

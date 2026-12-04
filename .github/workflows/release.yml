@@ -16,7 +16,7 @@ defaults:
 jobs:
   validate:
     name: Build and validate release archives
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,34 +34,45 @@ jobs:
           fi
           node scripts/check-manifests.mjs --tag "$tag"
           echo "PAOTUI_RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-      - name: Build plugin archives
+      - name: Build Windows plugin archives
         run: |
           version="${PAOTUI_RELEASE_TAG#v}"
-          mkdir dist
-          git archive --format=zip --prefix=paotui/ -o "dist/paotui-$version.zip" HEAD
-          git archive --format=tar.gz --prefix=paotui/ -o "dist/paotui-$version.tar.gz" HEAD
-          (cd dist && sha256sum "paotui-$version.tar.gz" "paotui-$version.zip" > SHA256SUMS)
+          mkdir -p dist stage
+          git archive --format=tar --prefix=paotui/ HEAD | tar -xf - -C stage
+          node -p 'Object.entries(require("./package.json").optionalDependencies).map(([n, v]) => `${n}@${v}`).join("\n")' > addons.txt
+          while IFS= read -r spec; do
+            dest="stage/paotui/node_modules/${spec%@*}"
+            mkdir -p "$dest"
+            archive="$(npm pack --ignore-scripts --silent "$spec")"
+            tar -xzf "$archive" -C "$dest" --strip-components=1
+            rm "$archive"
+          done < addons.txt
+          # Windows ships bsdtar, which can write ZIP files as well as tarballs.
+          bsdtar="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"
+          "$bsdtar" -acf "dist/paotui-$version.zip" -C stage paotui
+          "$bsdtar" -czf "dist/paotui-$version.tar.gz" -C stage paotui
+          # Keep the existing two-space SHA256SUMS format while hashing in binary mode.
+          (cd dist && sha256sum --binary "paotui-$version.tar.gz" "paotui-$version.zip" | sed 's/ \*/  /' > SHA256SUMS)
       - name: Check the built archive checksums
         working-directory: dist
-        run: bash ../.github/scripts/check-release-checksums.sh "${PAOTUI_RELEASE_TAG#v}"
+        run: node ../.github/scripts/check-release-checksums.mjs "${PAOTUI_RELEASE_TAG#v}"
       - name: Set up pinned Antigravity CLI
         env:
-          # Linux x64 build and checksum from Google's Antigravity CLI manifest.
-          AGY_BUILD: 1.5.23-4790387785728000
-          AGY_SHA512: cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397
+          AGY_VERSION: 1.5.23
+          # Digest from Google's Windows x64 release asset on GitHub.
+          AGY_SHA256: f5980634f1ffcc7aa34866be57464ba2e5541a3540320b24d45175f869957b15
         run: |
           agy_dir="$RUNNER_TEMP/agy"
           mkdir "$agy_dir"
-          agy_archive="$agy_dir/agy.tar.gz"
-          curl -fsSL --retry 3 "https://storage.googleapis.com/antigravity-public/antigravity-cli/$AGY_BUILD/linux-x64/cli_linux_x64.tar.gz" -o "$agy_archive"
-          printf '%s  %s\n' "$AGY_SHA512" "$agy_archive" | sha512sum --check
-          tar -xzf "$agy_archive" -C "$agy_dir" antigravity
-          mv "$agy_dir/antigravity" "$agy_dir/agy"
-          chmod +x "$agy_dir/agy"
-          agy_version="$("$agy_dir/agy" --version)"
+          agy_archive="$agy_dir/agy.zip"
+          curl -fsSL --retry 3 "https://github.com/google-antigravity/antigravity-cli/releases/download/$AGY_VERSION/agy_cli_windows_x64.zip" -o "$agy_archive"
+          printf '%s  %s\n' "$AGY_SHA256" "$agy_archive" | sha256sum --check
+          unzip -q "$agy_archive" antigravity.exe -d "$agy_dir"
+          mv "$agy_dir/antigravity.exe" "$agy_dir/agy.exe"
+          agy_version="$("$agy_dir/agy.exe" --version)"
           echo "Antigravity CLI $agy_version"
-          test "$agy_version" = "${AGY_BUILD%%-*}"
-          echo "$agy_dir" >> "$GITHUB_PATH"
+          test "$agy_version" = "$AGY_VERSION"
+          cygpath -w "$agy_dir" >> "$GITHUB_PATH"
       - name: Validate the plugin in both release archives
         run: |
           version="${PAOTUI_RELEASE_TAG#v}"
@@ -71,7 +82,7 @@ jobs:
           diff -rq pkg/zip/paotui pkg/tar/paotui
           for package in pkg/{zip,tar}/paotui; do
             echo "Validating $package"
-            node "$package/scripts/check-manifests.mjs" --tag "$PAOTUI_RELEASE_TAG"
+            node "$package/scripts/check-manifests.mjs" --tag "$PAOTUI_RELEASE_TAG" --bundled
             npx --yes @anthropic-ai/claude-code@2.1.332 plugin validate --strict "$package"
             agy plugin validate --strict "$package"
           done
@@ -90,7 +101,7 @@ jobs:
     name: Publish release
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: validate
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 5
     permissions:
       contents: write
@@ -98,13 +109,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: paotui-release
           path: dist/
       - name: Check the staged archive checksums
         working-directory: dist
-        run: bash ../.github/scripts/check-release-checksums.sh "${GITHUB_REF_NAME#v}"
+        run: node ../.github/scripts/check-release-checksums.mjs "${GITHUB_REF_NAME#v}"
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

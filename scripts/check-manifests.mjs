@@ -1,7 +1,7 @@
 // Static checks of the plugin manifests for Claude Code and Antigravity (agy).
 // CI runs these checks alongside the hosts' own validators.
-// Usage: node scripts/check-manifests.mjs [--tag vX.Y.Z]
-import { existsSync, readFileSync, statSync } from "node:fs";
+// Usage: node scripts/check-manifests.mjs [--tag vX.Y.Z] [--bundled]
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,6 +26,35 @@ const tagAt = process.argv.indexOf("--tag");
 if (tagAt > 0) {
 	const tag = process.argv[tagAt + 1] ?? "";
 	if (tag !== `v${pkg.version}`) fail(`tag ${tag} != v${pkg.version} (package.json and plugin manifests)`);
+}
+
+// Windows packages: both supported Node architectures use the same archives.
+const arches = ["x64", "arm64"];
+const addonNames = arches.map(arch => `pi-natives-win32-${arch}`);
+const deps = pkg.optionalDependencies ?? {};
+const exactEntries = (items, expected) =>
+	Array.isArray(items) && items.length === expected.length && expected.every(item => items.includes(item));
+if (!exactEntries(pkg.os, ["win32"]) || !exactEntries(pkg.cpu, arches))
+	fail("package.json must target Windows x64 and Arm64 only");
+if (!exactEntries(Object.keys(deps), addonNames.map(name => `@oh-my-pi/${name}`)) ||
+	!Object.values(deps).every(version => semver.test(version)))
+	fail("package.json must pin exactly the Windows x64 and Arm64 addons");
+
+if (process.argv.includes("--bundled")) {
+	const scope = "node_modules/@oh-my-pi";
+	const entries = dir => readdirSync(path.join(root, dir));
+	if (!exists(scope) || !exactEntries(entries("node_modules"), ["@oh-my-pi"]) || !exactEntries(entries(scope), addonNames)) {
+		fail("release archive must bundle only the two Windows addons");
+	} else {
+		for (const [index, name] of addonNames.entries()) {
+			const dir = `${scope}/${name}`;
+			const manifest = exists(`${dir}/package.json`) && read(`${dir}/package.json`);
+			if (!manifest || manifest.name !== `@oh-my-pi/${name}` || manifest.version !== deps[manifest.name] ||
+				!exactEntries(manifest.os, ["win32"]) || !exactEntries(manifest.cpu, [arches[index]]) ||
+				!entries(dir).some(file => file.endsWith(".node")))
+				fail(`release archive is missing the pinned Windows ${arches[index]} addon at ${dir}`);
+		}
+	}
 }
 
 // Claude Code plugin + marketplace.
@@ -61,12 +90,13 @@ else if (statSync(path.join(root, "rules/AGENTS.md")).size > 24000) fail("rules/
 // Shared files.
 const serverModules = [
 	"ax-frames", "ax-glyphs", "blank", "config", "delta", "image-cost",
-	"index", "mcp", "native", "session", "session-worker", "tools", "windows",
+	"index", "mcp", "native", "session", "session-worker", "tools", "windows", "win32-value",
 ];
 for (const moduleName of serverModules) {
 	const file = `server/${moduleName}.mjs`;
 	if (!statSync(path.join(root, file), { throwIfNoEntry: false })?.isFile()) fail(`${file} missing`);
 }
+if (!exists("server/win32-value-watch.ps1")) fail("server/win32-value-watch.ps1 missing");
 const png = readFileSync(path.join(root, "assets/icon.png"));
 const [w, h] = [png.readUInt32BE(16), png.readUInt32BE(20)];
 if (png.toString("ascii", 1, 4) !== "PNG" || w !== h || w < 512 || w > 2048) fail(`assets/icon.png must be a square PNG of 512-2048 px (got ${w}x${h})`);

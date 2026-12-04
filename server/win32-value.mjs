@@ -14,7 +14,7 @@ const runtimeIdText = (window, id) =>
 
 /** Compare the current unprotected ValuePattern. An unavailable read is distinct from a mismatch. */
 async function compareWin32Value(window, id, expected, timeout) {
-	if (process.platform !== "win32" || timeout <= 0) return;
+	if (timeout <= 0) return;
 	const runtime = runtimeIdText(window, id);
 	if (!runtime) return;
 	const command = `
@@ -45,7 +45,7 @@ if ($value -is [string]) {
 
 /** Watch Chromium value changes and check renderer responsiveness before confirming a write. */
 function watchWin32Value(window, id, expected, timeout) {
-	if (process.platform !== "win32" || timeout <= 0) return;
+	if (timeout <= 0) return;
 	const runtime = runtimeIdText(window, id);
 	if (!runtime) return;
 	const child = spawn(powershell(), ["-NoProfile", "-Mta", "-NonInteractive", "-Command", valueWatchScript], {

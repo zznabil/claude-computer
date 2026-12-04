@@ -8,7 +8,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-C98A2B?labelColor=23140D" alt="License: MIT"></a>
 </p>
 
-**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time and uses real pointer and keyboard input by default. See [When paotui interrupts](#when-paotui-interrupts). One dependency-free Node.js MCP server backed by [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Rust desktop addon — lists windows, takes screenshots, reads OS accessibility trees, sends input and accesses the clipboard on Windows, macOS and Linux.
+**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) is desktop computer use for **Claude Code** and **Antigravity (`agy`)**. It runs the agent's errands inside one window at a time and uses real pointer and keyboard input by default. See [When paotui interrupts](#when-paotui-interrupts).
+
+**Requires Windows build 22000 or later** (including Windows 11 and Windows Server 2025) with x64 or Arm64 Node.js. The MCP server uses [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Windows addon to list windows, take screenshots, inspect accessibility trees, send input and access the clipboard.
 
 ## Quick start
 
@@ -27,7 +29,7 @@ agy plugin install https://github.com/zznabil/paotui
 
 Pin a release with `agy plugin install https://github.com/zznabil/paotui/tree/v0.4.0`. agy also installs a local folder (a clone, or the extracted release zip): `agy plugin install ./paotui`. It does not install a `.zip` file directly.
 
-On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0` (exact pin, `--ignore-scripts`, ~130–300 MB unpacked) into the host's plugin data folder. Then just ask:
+Release archives include the Windows x64 and Arm64 addons. For a repository install, the server downloads `@oh-my-pi/pi-natives-win32-<arch>@19.3.0` on first use (exact pin, `--ignore-scripts`, about 130–155 MB unpacked). Then just ask:
 
 - *"List my open windows."*
 - *"Take a screenshot of the Notepad window and tell me what it says."*
@@ -42,14 +44,14 @@ On first use the server downloads `@oh-my-pi/pi-natives-<platform>-<arch>@19.3.0
 
 **You** (your screen, pointer and keyboard):
 - **Takeover**: `prefer` tries real pointer and keyboard input first. If Windows refuses activation before sending input or has no foreground window to restore, it tries the background once. If the app cannot act in the background and Windows refused activation, it retries takeover after 250 ms and 750 ms. `fallback` tries background input first. Both modes also take over for foreground-only accessibility actions. Takeover brings the target forward and tries to hand focus back. Keys you type meanwhile can land in the wrong window.
-- **Front-window calls**: `desktop` and `display:*` targets drive your real pointer and keyboard. `raise_window`, `open_application` with `activate` or `reveal`, raise actions and `element_focus` (off macOS) bring windows forward. On macOS, reading a menu makes its window key.
+- **Front-window calls**: `desktop` and `display:*` targets drive your real pointer and keyboard. `raise_window`, `open_application` with `activate`, raise actions and `element_focus` bring windows forward.
 - **What the app does**: a press or keystroke can open dialogs, menus or new windows on your screen, as it would for you. `hold_keys` and `hold_mouse` hold input for up to 100 s.
-- **Requests to you**: the agent may ask you to unlock the screen, close a system picker that holds the foreground, approve OS permissions (macOS Screen Recording and Accessibility, Wayland RemoteDesktop) or approve tool calls.
+- **Requests to you**: the agent may ask you to unlock the screen, close a system picker that holds the foreground or approve tool calls.
 
 **The agent** (its calls fail, stop or wait):
 - **Escape**: a physical Escape during a takeover stops it, even one you press for your own reasons. The next input call returns `UserStopped`, and the agent must stop and report.
 - **Refusals**: with `takeover: refuse`, calls that need takeover fail. If Windows blocks activation for a foreground-only action, it may need the user to bring the target forward. Locked sessions, UAC prompts and elevated windows block input.
-- **Waits and resets**: calls run one at a time. The first call waits for the one-time addon download (130–300 MB). A UI Automation call that hangs times out (`ax_timeout_ms`, 30 s), and the new session drops element refs and screenshot frames, so the agent must read them again.
+- **Waits and resets**: calls run one at a time. A repository install waits for the one-time addon download. A UI Automation call that hangs times out (`ax_timeout_ms`, 30 s). The replacement session drops element refs and screenshot frames, so the agent must read them again.
 
 ## Screenshot cost
 
@@ -72,7 +74,7 @@ Each image has a short `Caption:` line in a text block. Full screenshot and `obs
 ## Safety boundary
 
 <p align="center">
-  <img src="assets/safety-boundary.svg" alt="Safety boundary: untrusted screen content never authorises actions; 12 read-only inspection tools vs 21 action tools" width="100%">
+  <img src="assets/safety-boundary.svg" alt="Safety boundary: untrusted screen content never authorises actions; inspection tools versus action tools" width="100%">
 </p>
 
 > [!WARNING]
@@ -81,14 +83,14 @@ Each image has a short `Caption:` line in a text block. Full screenshot and `obs
 ---
 
 <details>
-<summary><strong>All 33 tools &amp; coordinate rules</strong></summary>
+<summary><strong>Tool catalogue &amp; coordinate rules</strong></summary>
 
 | Kind | Tools |
 | --- | --- |
 | Inspect (12 read-only) | `capabilities`, `list_displays`, `list_windows` (`wait` polls up to 10 s for a window that is still opening), `list_applications`, `screenshot` (zoom or changes), `observe` (screenshot + tree), `ax_tree`, `ax_find`, `ax_element`, `ax_element_at`, `ax_focused`, `clipboard_read` |
-| Act on elements (7) | `element_press` (default press, any named AX action, optional `menu` path), `element_set_value`, `element_focus`, `element_click`, `element_type`, `element_press_keys`, `element_select_text` |
+| Act on elements (6) | `element_press` (default press or a named AX action), `element_set_value`, `element_focus`, `element_click`, `element_type`, `element_press_keys` |
 | Native input (8) | `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `press_keys`, `hold_keys` (keys held 0–100 s, then released), `hold_mouse` (button held 0–100 s, then released) |
-| Other actions (6) | `menu_items` *(not read-only: makes window key on macOS)*, `menu_select`, `raise_window`, `open_application`, `clipboard_write`, `reset_session` |
+| Other actions (6) | `menu_items`, `menu_select`, `raise_window`, `open_application`, `clipboard_write`, `reset_session` |
 
 - **Targets**: a window `id` from `list_windows`, `"desktop"`, or `"display:<id>"`, `"display:active"`, `"display:all"`.
 - **Verify changes** with `screenshot { target, changes: true }` after a full screenshot of that target. It returns only the changed crop with its x,y offset, or no image if unchanged. A missing baseline, different size or scale, or large change returns a new full screenshot.
@@ -101,7 +103,7 @@ Each image has a short `Caption:` line in a text block. Full screenshot and `obs
 <details>
 <summary><strong>Approvals &amp; read-only allow-lists (Claude Code &amp; Antigravity)</strong></summary>
 
-Every tool carries MCP annotations: **12** inspection tools set `readOnlyHint: true`, **19** other tools set `readOnlyHint: false` (input/mutation tools also set `destructiveHint: true`).
+Every tool carries MCP annotations: **12** inspection tools set `readOnlyHint: true`. Other tools set `readOnlyHint: false`, and input and mutation tools also set `destructiveHint: true`.
 
 **Claude Code** — In **plan mode**, read-only tools run without prompting (tested with Claude Code 2.1.332). To auto-allow the 12 inspection tools in default mode while keeping prompts for input, add to `~/.claude/settings.json` or `.claude/settings.json`:
 
@@ -163,11 +165,11 @@ Leave out `clipboard_read` and `screenshot` if you want a prompt before reading 
 { "takeover": "refuse", "max_width": 1366, "max_height": 768 }
 ```
 
-To update in `agy`, close running `agy` sessions first on Windows (so the open server doesn't block renaming the folder), then re-run `agy plugin install`. Remove with `agy plugin uninstall paotui`.
+To update in `agy`, close running `agy` sessions first so the open server does not block renaming the folder. Then re-run `agy plugin install`. Remove with `agy plugin uninstall paotui`.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `takeover` | `prefer` | `prefer`: send real input first where supported; try background input if Windows refuses activation or has no foreground window to restore. `fallback`: try background input first, then take over if the background route is unavailable. Both take over when an accessibility action requires the foreground. `refuse`: never take over; refuses `takeover: true`, desktop/display input, `raise_window`, raise AX actions, `open_application` with `activate`/`reveal`, off-macOS `element_focus`, and (macOS) menu-opening calls. On tools with a `takeover` option, `false` requests background-only input for window targets. Desktop/display targets still send real input. |
+| `takeover` | `prefer` | `prefer`: send real input first; try background input if Windows refuses activation or has no foreground window to restore. `fallback`: try background input first, then take over if that route is unavailable. Both take over for foreground-only accessibility actions. `refuse`: never take over. It refuses `takeover: true`, desktop/display input, `raise_window`, raise AX actions, `open_application` with `activate`, and `element_focus`. On tools with a `takeover` option, `false` requests background-only input for window targets. |
 | `max_width` / `max_height` | `1366` / `768` | Maximum screenshot dimensions sent to the agent; input coordinates follow the delivered image. |
 | `image_max_edge` | `0` (off) | Env `PAOTUI_IMAGE_MAX_EDGE`. Caps either side of a delivered image, including explicit screenshot dimensions. AX pages reflow to fit, or return text when the cap is too small. |
 | `call_timeout_ms` | `120000` | Env: `PAOTUI_CALL_TIMEOUT_MS`. Cancels calls past deadline (`Timeout`). |
@@ -178,20 +180,18 @@ To update in `agy`, close running `agy` sessions first on Windows (so the open s
 </details>
 
 <details>
-<summary><strong>Platform limits, OS permissions &amp; Windows foreground lock</strong></summary>
+<summary><strong>Windows 11 limits &amp; foreground lock</strong></summary>
 
 - **Windows**: Chromium (including Brave and WebView2), Electron, XAML/WinUI hosts (e.g. modern Notepad) and terminal hosts can ignore posted input. Use takeover for these apps. Chromium and WebView2 can also require the foreground for accessibility actions; `prefer` and `fallback` bring the target forward and retry when the addon confirms it sent nothing. Takeover needs a foreground window to hand focus back to and can fail when Windows blocks activation (`ForegroundLockTimeout`). A refusal identifies the foreground holder when available. An `element_press` or `menu_select` that opens a modal dialog returns once the dialog appears and names it (Win32 Invoke would block until the dialog closes). A keystroke that opens a dialog of the target app counts as sent, and the reply names the dialog. `element_set_value` falls back to clicking the field, select-all and typed keystrokes on classic Win32 edit and combo boxes that ignore the accessibility write. Some apps (Excel's fill handle, many canvases) ignore background drags: verify the drag, then rerun once with `takeover: true` if nothing changed. Native limits the server cannot fix are listed in [docs/upstream-notes.md](docs/upstream-notes.md). Elevated/UAC/locked screens block input. `list_windows` returns `[]` when no top-level window is open and prefers exact app names over substrings.
-- **macOS**: grant **Screen Recording** and **Accessibility** to the terminal/IDE running Claude Code or `agy`, then restart it. `element_select_text`, `open_application` with `app`/`reveal`, and window return on open are macOS-only.
-- **Linux**: X11 requires RandR/XTEST and AT-SPI. Wayland lacks per-window background input and `raise_window`, needs the ScreenCast portal + `libpipewire-0.3`, and requests RemoteDesktop permission. The new takeover default has only been tested live on Windows, not macOS or Linux.
 - **Session &amp; scope**: one tool call runs at a time; element refs and screenshot frames live per server process (`reset_session` or restart drops them); graceful close runs on host disconnect / `SIGINT` / `SIGTERM`.
-- **Intentionally omitted from omp**: task-scoped `control.acquire`, the `computer.run` JS runner, the `computer.display` setting (pick a `display:<id>` target per call instead) and macOS `bringToCurrentSpace`.
+- **Intentionally omitted from omp**: task-scoped `control.acquire`, the `computer.run` JavaScript runner and the `computer.display` setting (pick a `display:<id>` target per call instead).
 
 </details>
 
 <details>
 <summary><strong>Architecture, credits (oh-my-pi) &amp; local development</strong></summary>
 
-- **Why reuse the omp addon**: omp's desktop backend is a large Rust codebase (Win32/macOS/X11/Wayland capture, input, UIA/AX/AT-SPI) shipped prebuilt for 6 platforms under MIT (`@oh-my-pi/pi-natives` 19.3.0). `server/native.mjs` loads the `.node` binary directly in plain Node.js without Bun, while `server/mcp.mjs` answers `initialize` immediately even during first-run download.
+- **Why reuse the omp addon**: the Windows backend handles capture, input and UI Automation. `server/native.mjs` loads the prebuilt binary in Node.js. The server answers `initialize` without waiting for the addon download.
 - **Credits**: Native backend, tool design, input policy, and safety guidance from [oh-my-pi](https://github.com/can1357/oh-my-pi) by Can Bölük, Mario Zechner and Stencil Labs, Inc. (MIT — see [NOTICE](NOTICE)). omp's computer use began in commit [`b9504f65e7`](https://github.com/can1357/oh-my-pi/commit/b9504f65e7bc471bd79ee218f7fb2d6c74ab44e2) ("feat: add native Codex computer use", 2026-07-23) and became a general tool in `681d7daf65` (2026-07-24).
 - **License**: MIT — see [LICENSE](LICENSE).
 - **Updating the addon**: the pin is exact and updated by hand. `node scripts/check-addon-drift.mjs` lists every place that names it and compares with npm; a weekly workflow opens an issue on drift. To bump: change all of those places to the new version, run `npm test` and `node test/live-hold.mjs`, then release.

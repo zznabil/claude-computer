@@ -1,5 +1,7 @@
 # Upstream notes
 
+paotui supports Windows 11 only (build 22000 or later).
+
 Defects in the oh-my-pi desktop addon (`@oh-my-pi/pi-natives` 19.2.1; the 19.3.0 release notes list no fix for them) that this server can only mitigate. Each entry gives the repro, what the server does about it, and what a native fix would look like. Found while driving Excel for Microsoft 365 on Windows 11 (build 26300).
 
 ## Windows: a UI Automation call blocks the session's only worker (#3)
