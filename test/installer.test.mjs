@@ -279,6 +279,57 @@ test("Hermes uninstall retains unrelated YAML changes and a footer after an unte
 	assert.equal(read(file), `${original.replace("unrelated: original", "unrelated: changed")}\n${footer}`);
 });
 
+test("Hermes uninstall keeps siblings added to a formerly null MCP mapping", t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	const original = "# User config\nmcp_servers: # Originally empty.\nmodel: example\n";
+	const sibling = '  unrelated: {command: "node", args: ["--version"]} # Keep the sibling.\n';
+	write(file, original);
+	invoke(["install", "hermes", "--exclusive"]);
+	const installed = read(file);
+	const managed = parse(file, "yaml").mcp_servers.paotui;
+	const edited = installed.replace(/^mcp_servers: .*\n/m,
+		`mcp_servers: # Originally empty.\n  paotui: ${JSON.stringify(managed)}\n${sibling}`);
+	assert.notEqual(edited, installed);
+	const overlap = edited.replace('"enabled":true', '"enabled":false');
+	assert.notEqual(overlap, edited);
+	write(file, overlap);
+	assert.throws(() => invoke(["uninstall", "hermes"]), /changes overlap paotui's edits at mcp_servers\.paotui/);
+	assert.equal(read(file), overlap);
+	write(file, edited);
+	invoke(["uninstall", "hermes"]);
+	assert.deepEqual(parse(file, "yaml"), { mcp_servers: { unrelated: { command: "node", args: ["--version"] } }, model: "example" });
+	assert.equal(read(file), original.replace("model: example", `${sibling}model: example`));
+});
+
+test("Hermes uninstall removes only its member from a formerly scalar toolset list", t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	write(file, "agent: {disabled_toolsets: web} # Keep the original note.\n");
+	invoke(["install", "hermes", "--exclusive"]);
+	const installed = read(file);
+	const edited = installed.replace(/(\["web",\s*"computer_use")\]/,
+		'$1,\n  "image_gen" # Keep the added toolset note.\n  ]');
+	assert.notEqual(edited, installed);
+	write(file, win(edited));
+	invoke(["uninstall", "hermes"]);
+	assert.deepEqual(parse(file, "yaml"), { agent: { disabled_toolsets: ["web", "image_gen"] } });
+	assert.ok(read(file).includes('"image_gen" # Keep the added toolset note.\r\n'));
+	assert.ok(read(file).includes("# Keep the original note.\r\n"));
+});
+
+test("Hermes uninstall restores original YAML forms when only a footer is added", t => {
+	const { configs, invoke } = scratch(t);
+	const { file } = configs.hermes;
+	const original = "mcp_servers:\nagent:\n  disabled_toolsets: 'web, terminal' # Keep the toolset note.\n";
+	const footer = "# Keep the later footer.\n";
+	write(file, original);
+	invoke(["install", "hermes", "--exclusive"]);
+	write(file, read(file) + footer);
+	invoke(["uninstall", "hermes"]);
+	assert.equal(read(file), original + footer);
+});
+
 test("uninstall keeps MCP servers and comments added to new host configs", t => {
 	const { configs, invoke } = scratch(t);
 	const hosts = ["omp", "opencode", "hermes"];

@@ -124,6 +124,8 @@ function appendYamlBlock(text, range, indent, fragment) {
 	return replace(text, at, at, (at > 0 && text[at - 1] !== "\n" ? nl : "") + lines);
 }
 
+export const yamlListMembers = text => text.split(",").map(name => name.trim()).filter(Boolean);
+
 function changeYaml(text, keys, value, op, at) {
 	const doc = parseYaml(text);
 	let node = doc.contents;
@@ -149,6 +151,16 @@ function changeYaml(text, keys, value, op, at) {
 		if (i < keys.length - 1 && item?.value !== null && item !== null) {
 			node = item;
 			continue;
+		}
+		if (op === "restore-form") {
+			// Install promotes an empty value or a comma-separated scalar to a
+			// flow collection. Restore its old form only when nothing else remains.
+			if (!item?.flow || item.anchor || item.tag) return text;
+			const members = value === null ? [] : yamlListMembers(value);
+			if (item.items.length !== members.length ||
+				members.length && (!isSeq(item) || !item.items.every((entry, i) => entry?.value === members[i]))) return text;
+			const [start, end] = item.range;
+			return configComments("yaml", text.slice(start, end)).length ? text : replace(text, start, end, JSON.stringify(value));
 		}
 		if (op === "prune" && item?.value !== null && item !== null &&
 			(item.items?.length !== 0 || text.slice(item.range[0], item.range[1]).search(hashComment) >= 0)) return text;
@@ -194,7 +206,7 @@ function changeYaml(text, keys, value, op, at) {
 			return appendYamlBlock(text, item.items.at(-1).range, column(text, item.range[0]), stringify([value]));
 		}
 		if (op === "add" && typeof item.value !== "string") throw new Error(`Expected a sequence at ${keys.join(".")}`);
-		const old = op === "add" ? item.value.split(",").map(name => name.trim()).filter(Boolean) : item.toJSON();
+		const old = op === "add" ? yamlListMembers(item.value) : item.toJSON();
 		if (op === "add" && old.includes(value) || op === "set" && isDeepStrictEqual(old, value)) return text;
 		return replace(text, item.range[0], item.range[1], JSON.stringify(op === "add" ? [...old, value] : value));
 	}

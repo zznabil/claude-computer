@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, w
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { diff3Merge, diffIndices } from "node-diff3";
-import { configComments, editConfig, readConfig } from "./config-text.mjs";
+import { configComments, editConfig, readConfig, yamlListMembers } from "./config-text.mjs";
 
 export const json = value => `${JSON.stringify(value, null, 2)}\n`;
 export const keyFor = value => createHash("sha256").update(value).digest("hex").slice(0, 24);
@@ -114,22 +114,26 @@ function undoMembership(before, after, current, keys, changes) {
 	return true;
 }
 
-function configInverse(before, after, current, keys, changes) {
+function configInverse(format, before, after, current, keys, changes) {
 	if (isDeepStrictEqual(before, after) || isDeepStrictEqual(before, current)) return;
 	const added = before === undefined;
+	const wasEmpty = added || format === "yaml" && before === null;
 	const registration = registrations.some(path => path.length === keys.length && path.every((key, i) => key === keys[i]));
-	if (isMapping(after) && isMapping(current) && (isMapping(before) || added && !registration)) {
+	if (isMapping(after) && isMapping(current) && (isMapping(before) || wasEmpty && !registration)) {
 		for (const key of new Set([...Object.keys(before ?? {}), ...Object.keys(after)])) {
-			const overlap = configInverse(own(before, key), own(after, key), own(current, key), [...keys, key], changes);
+			const overlap = configInverse(format, own(before, key), own(after, key), own(current, key), [...keys, key], changes);
 			if (overlap) return overlap;
 		}
-		if (added) changes.push([keys, undefined, "prune"]);
+		if (wasEmpty) changes.push([keys, before, added ? "prune" : "restore-form"]);
 		return;
 	}
-	if ((added || Array.isArray(before)) && Array.isArray(after) && Array.isArray(current) &&
-		undoMembership(before ?? [], after, current, keys, changes)) {
-		if (added) changes.push([keys, undefined, "prune"]);
-		return;
+	if (Array.isArray(after) && Array.isArray(current)) {
+		const scalar = format === "yaml" && typeof before === "string";
+		const originalMembers = Array.isArray(before) ? before : wasEmpty ? [] : scalar ? yamlListMembers(before) : undefined;
+		if (originalMembers && undoMembership(originalMembers, after, current, keys, changes)) {
+			if (wasEmpty || scalar) changes.push([keys, before, added ? "prune" : "restore-form"]);
+			return;
+		}
 	}
 	if (!isDeepStrictEqual(after, current)) return keys.join(".");
 	changes.push([keys, before, added ? "delete" : "set"]);
@@ -204,7 +208,7 @@ function undo(file, current, history) {
 	}
 
 	const changes = [];
-	const overlap = configInverse(original, installed, live, [], changes);
+	const overlap = configInverse(format, original, installed, live, [], changes);
 	if (overlap) throw overlappingEdit(file, history, overlap);
 	if (!changes.length) return current;
 	const restored = editConfig(format, current, changes);
