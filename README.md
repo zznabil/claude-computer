@@ -23,8 +23,6 @@ From the `paotui` folder in a [release archive](https://github.com/zznabil/paotu
 
 ```powershell
 npx --offline paotui install --all
-npx --offline paotui install codex omp hermes --exclusive
-npx --offline paotui uninstall omp
 ```
 
 The archive includes the addon. `--all` selects detected hosts; it skips Claude Code when `claude` is not on `PATH`.
@@ -42,6 +40,12 @@ The archive includes the addon. `--all` selects detected hosts; it skips Claude 
 
 Installer-managed hosts share `%LOCALAPPDATA%\paotui`. It keeps disabled servers disabled and leaves unrelated settings alone.
 
+**Optional: Install with exclusive settings.** This disables the other desktop tools listed above for Codex, oh-my-pi and Hermes.
+
+```powershell
+npx --offline paotui install codex omp hermes --exclusive
+```
+
 ## Updates and removal
 
 | Situation | What to do |
@@ -56,6 +60,12 @@ Installer-managed hosts share `%LOCALAPPDATA%\paotui`. It keeps disabled servers
 | Direct Antigravity plugin | Run `agy plugin install https://github.com/zznabil/paotui`. Before updating, close `agy` sessions and rerun the install. Remove with `agy plugin uninstall paotui`. |
 
 Backups remain under `%LOCALAPPDATA%\paotui\backups`. Direct repository plugins download the pinned addon on first use. If migrating from `computer@claude-computer`, remove it and update the allow-lists.
+
+**Optional: Uninstall from oh-my-pi only.**
+
+```powershell
+npx --offline paotui uninstall omp
+```
 
 ## Tool workflow
 
