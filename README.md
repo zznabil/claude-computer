@@ -1,240 +1,202 @@
-<p align="center">
-  <img src="assets/banner.png" alt="The word paotui hand-painted in ochre on red murram, beside a sponge at the head of a queue of glazed clay window tiles" width="100%">
-</p>
+# paotui
 
-<p align="center">
-  <a href="https://github.com/zznabil/paotui/actions/workflows/ci.yml"><img src="https://github.com/zznabil/paotui/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/zznabil/paotui/releases/latest"><img src="https://img.shields.io/github/v/release/zznabil/paotui?color=A8432A&labelColor=23140D" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-C98A2B?labelColor=23140D" alt="License: MIT"></a>
-</p>
+![Six agent hosts use the paotui MCP server over stdio; separate native sessions handle window listing and other calls on Windows.](assets/how-it-works.svg)
 
-**paotui** (跑腿, "run legs": what people in Taiwan call an errand runner) gives six agent hosts desktop computer use. It acts in one window at a time and uses real pointer and keyboard input by default. See [When paotui interrupts](#when-paotui-interrupts).
-
-**Requires Windows build 22000 or later** (including Windows 11 and Windows Server 2025) with x64 or Arm64 Node.js. The MCP server uses [oh-my-pi](https://github.com/can1357/oh-my-pi)'s prebuilt Windows addon to list windows, take screenshots, inspect accessibility trees, send input and access the clipboard.
+**TL;DR:** paotui (跑腿, ‘errand runner’) gives six agent hosts window-targeted desktop control on Windows.  
+Requires Windows build 22000 or later (Windows 11 or Server 2025) and Node.js 18+ on x64 or Arm64. Uses [oh-my-pi](https://github.com/can1357/oh-my-pi)’s `@oh-my-pi/pi-natives-win32-<arch>@19.4.4`.
 
 ## Quick start
 
-Extract a [release archive](https://github.com/zznabil/paotui/releases/latest), then run this command from its `paotui` folder. It installs paotui for each detected host without downloading the Windows addon.
+```mermaid
+flowchart LR
+    accTitle: Install paotui
+    accDescr: Extract a release or prepare a checkout, run install, then restart the selected hosts. If the installer cannot safely edit a registration, follow its recovery instructions and rerun.
+    A["Extract a release archive"] --> C["Run install for selected hosts"]
+    B["Checkout: npm install first"] --> C
+    C --> D{"Safe to register?"}
+    D -->|Yes| E["Shared launcher, addon and data"]
+    E --> F["Restart hosts; ask to list windows"]
+    D -->|No| G["Read the refusal; resolve and rerun"]
+```
+
+From the `paotui` folder in a [release archive](https://github.com/zznabil/paotui/releases/latest), run:
 
 ```powershell
 npx --offline paotui install --all
 ```
 
-Run `npm install` first if you use a checkout. Name hosts to install only for those hosts. Claude Code is skipped if `claude` is not on `PATH`.
+The archive includes the addon. `--all` selects detected hosts; it skips Claude Code when `claude` is not on `PATH`.
 
-| Host | Registration and guidance | `--exclusive` disables |
-| --- | --- | --- |
-| Claude Code (`claude`) | User skills-directory plugin, MCP server and rules; requires no existing unmanaged paotui registration | Not applicable |
-| Antigravity CLI (`agy`) | User plugin with MCP server and rules | Not applicable |
+## Supported hosts
+
+| Host | Registration | `--exclusive` disables |
+| :--- | :--- | :--- |
+| Claude Code (`claude`) | User skills-directory plugin, MCP and rules; refuses unmanaged paotui registrations | Not applicable |
+| Antigravity CLI (`agy`) | User plugin, MCP and rules; preserves an existing direct server’s permission namespace | Not applicable |
 | Codex (`codex`) | Local marketplace plugin, skill and TOML MCP registration | Both OpenAI-bundled computer-use plugins |
-| oh-my-pi (`omp`) | User plugin with skill and three TTSR rules, plus MCP registration | `computer.enabled` |
-| OpenCode 1 and 2 (`opencode`) | Local plugin with guidance and JSONC MCP registration | Not applicable |
-| Hermes (`hermes`) | User plugin with skill and YAML MCP registration | `computer_use` on all platforms |
+| oh-my-pi (`omp`) | User plugin, skill, three TTSR rules and MCP registration | `computer.enabled` |
+| OpenCode 1 and 2 (`opencode`) | Local plugin, guidance and JSONC MCP registration | Not applicable |
+| Hermes (`hermes`) | User plugin, skill and YAML MCP registration | `computer_use` on all platforms |
 
-Install updates an existing direct Antigravity `paotui` server in place and adds plugin rules without changing its permission namespace.
+Installer-managed hosts share `%LOCALAPPDATA%\paotui`. It keeps disabled servers disabled and leaves unrelated settings alone.
 
-If install reports a duplicate, remove the unwanted registration and retry.
-
-For Claude Code, follow the refusal's removal instructions and retry, or keep using the existing plugin. The installer does not change Claude Code registrations it did not create.
+**Optional: Install with exclusive settings.** This disables the other desktop tools listed above for Codex, oh-my-pi and Hermes.
 
 ```powershell
 npx --offline paotui install codex omp hermes --exclusive
+```
+
+## Updates and removal
+
+| Situation | What to do |
+| :--- | :--- |
+| Upgrade the shared install | Run `install --all` from the newer archive and restart the hosts. |
+| Duplicate or unmanaged registration | Remove the unwanted registration using the refusal’s instructions, then rerun; or keep the existing plugin. |
+| `--exclusive` refuses a disabled server | Rerun without `--exclusive` to keep existing tool access. |
+| Settings disagree during migration | Align the named settings and rerun. The installer keeps the previous files. |
+| Hermes reports a shared YAML alias or merge | Expand the named alias or merge into explicit values and rerun. |
+| Uninstall one host | Run `uninstall <host>`. Only managed edits are restored, including exclusive settings. Overlaps leave the file intact; follow the refusal. |
+| Direct Claude Code plugin | Run `claude plugin marketplace add zznabil/paotui`, then `claude plugin install paotui@paotui`. To update, run `claude plugin marketplace update paotui` then `claude plugin update paotui@paotui`. Restart. |
+| Direct Antigravity plugin | Run `agy plugin install https://github.com/zznabil/paotui`. Before updating, close `agy` sessions and rerun the install. Remove with `agy plugin uninstall paotui`. |
+
+Backups remain under `%LOCALAPPDATA%\paotui\backups`. Direct repository plugins download the pinned addon on first use. If migrating from `computer@claude-computer`, remove it and update the allow-lists.
+
+**Optional: Uninstall from oh-my-pi only.**
+
+```powershell
 npx --offline paotui uninstall omp
 ```
 
-Install and upgrade leave disabled servers disabled. If `--exclusive` refuses a disabled server, rerun without `--exclusive` to keep its existing tool access.
+## Tool workflow
 
-Restart Claude Code after changing plugin options. Explicit MCP environment overrides take precedence. Otherwise, an unset option uses inherited environment values, then shared paotui settings.
+```mermaid
+flowchart LR
+    accTitle: Find, inspect, act and verify in one window
+    accDescr: Get the window ID, find the control by accessibility ref or locate it in a full screenshot, act on that target, then read back the result.
+    A["list_windows: get target ID"] --> B{"Can accessibility identify the control?"}
+    B -->|Yes| C["ax_tree or ax_find: get ref"] --> D["Act on that ref"]
+    B -->|No| E["screenshot: get target frame"] --> F["Act in that frame"]
+    D --> G["Read back the result"]
+    F --> G
+    G -->|Changed target or stale state| A
+```
 
-In Claude’s plugin configuration, set any numeric option to `-1` to clear its override. Select `saved` to clear the takeover override.
+Use accessibility (AX) text first. A tool reply that says input was sent does not prove the app acted.
 
-If Hermes reports a shared YAML value it cannot safely edit, expand the indicated alias or merge into explicit values and retry.
+## Discover a window
 
-Run `install --all` from a newer archive to upgrade all hosts, then restart their sessions. Every host launches the same server and uses the same native addon and data folder under `%LOCALAPPDATA%\paotui`.
+![A real list_windows reply identifies the scratch Notepad window by title, window ID and process ID.](assets/list-windows.png)
 
-On first install, paotui carries forward settings from its previous data folders. If two files disagree on a setting, align that setting in the named files and rerun install. The installer leaves the previous files in place.
+Pass the returned `id` to the next call. `wait` polls for up to 10 seconds while a window opens.
 
-Uninstall restores only that host's managed edits, including its `--exclusive` settings. It keeps unrelated servers and settings you add later. Timestamped backups stay under `%LOCALAPPDATA%\paotui\backups`. If a later change overlaps a managed edit, uninstall leaves the file intact and gives recovery instructions.
+## Inspect a control
 
-Ask an installed host to list your open windows. For direct use without the installer, Claude Code still supports `claude plugin install paotui@paotui` after `claude plugin marketplace add zznabil/paotui`, and Antigravity supports `agy plugin install https://github.com/zznabil/paotui`.
+![A scratch Notepad window after an element_set_value call, beside the matching ax_tree excerpt.](assets/ax-tree.png)
 
-Direct repository plugins download `@oh-my-pi/pi-natives-win32-<arch>@19.4.4` on first use. If migrating from `computer@claude-computer`, remove that older plugin and update its tool allow-lists.
+Use current refs from the same session. `ax_find` ranks exact title and value matches first; `exact: true` drops substring matches.
 
 ## When paotui interrupts
 
-> [!IMPORTANT]
-> Takeover is on by default. paotui can interrupt you and the agent using it.
+```mermaid
+flowchart TD
+    accTitle: Takeover modes and safe retry limits
+    accDescr: Prefer tries real input first, fallback tries background first, and refuse does not take over. Retry only after confirmed pre-send failure; physical Escape stops takeover.
+    P["prefer · default"] --> R["Try real input"]
+    R -->|Activation refused before input or no foreground to restore| B["Try background once"]
+    B -->|Background unavailable after activation refusal| W["Retry real input after 250 ms, then 750 ms if still safe"]
+    F["fallback"] --> S["Try background first"]
+    S -->|Unavailable before input| T["Try real input"]
+    N["refuse"] --> U["Never take over; refuse foreground-only calls"]
+    R -.-> X["Physical Escape stops takeover; next input reports UserStopped"]
+    T -.-> X
+    W -.-> X
+```
 
-**You** (your screen, pointer and keyboard):
-- **Takeover**: `prefer` tries real pointer and keyboard input first. If Windows refuses activation before sending input or has no foreground window to restore, it tries the background once. If the app cannot act in the background and Windows refused activation, it retries takeover after 250 ms and 750 ms. `fallback` tries background input first. Both modes also take over for foreground-only accessibility actions. Takeover brings the target forward and tries to hand focus back. Keys you type meanwhile can land in the wrong window.
-- **Front-window calls**: `desktop` and `display:*` targets drive your real pointer and keyboard. `raise_window`, `open_application` with `activate`, raise actions and `element_focus` bring windows forward.
-- **What the app does**: a press or keystroke can open dialogs, menus or new windows on your screen, as it would for you. `hold_keys` and `hold_mouse` hold input for up to 100 s.
-- **Requests to you**: the agent may ask you to unlock the screen, close a system picker that holds the foreground or approve tool calls.
+Real input brings the target forward and attempts to restore focus. Keys you type meanwhile can land in the wrong window.  
+Desktop/display input, `raise_window`, activation and `element_focus` can bring windows forward; so can foreground-only AX actions in `prefer` or `fallback`.
 
-**The agent** (its calls fail, stop or wait):
-- **Escape**: a physical Escape during a takeover stops it, even one you press for your own reasons. The next input call returns `UserStopped`, and the agent must stop and report.
-- **Refusals**: with `takeover: refuse`, calls that need takeover fail. If Windows blocks activation for a foreground-only action, it may need the user to bring the target forward. Locked sessions, UAC prompts and elevated windows block input.
-- **Waits and resets**: calls run one at a time. A repository install waits for the one-time addon download. A UI Automation call that hangs times out (`ax_timeout_ms`, 30 s). The replacement session drops element refs and screenshot frames, so the agent must read them again.
+## Recover from a refusal
 
-## Screenshot cost
+```mermaid
+flowchart LR
+    accTitle: Recover without repeating uncertain input
+    accDescr: Refresh stale references, inspect a new dialog, resolve a confirmed pre-send refusal, or verify state after an uncertain outcome. Stop after Escape.
+    A["Read the reply"] --> B{"What happened?"}
+    B -->|Stale ref or frame| C["Inspect the target again"]
+    B -->|New dialog| D["Use the returned dialog target"]
+    B -->|Confirmed no input| E["Resolve the named cause once"]
+    B -->|Outcome uncertain| F["Read back state before retrying"]
+    B -->|UserStopped| G["Stop and report"]
+```
 
-Use text `ax_tree` or `ax_find` when accessibility exposes the information you need. For pixel checks, start with `detail: "low"` and use `changes: true` after an action. An unchanged frame returns text only. The token estimate beside each image describes that image alone. Actual cost depends on the model and what the host keeps in context.
+| Reply or observation | Recovery |
+| :--- | :--- |
+| `StaleRef`, reset or AX timeout | Re-read the target and get fresh refs and frames. |
+| `FocusUnconfirmed` | Read `ax_focused` before sending keys. |
+| `ValueUnconfirmed` | Re-read the field to check whether the value changed. |
+| `ForegroundLockTimeout` | Ask the user to bring the exact target forward, then inspect it again. |
+| Locked session, UAC or elevated window | Ask the user to resolve the named block. Do not bypass it. |
+| Hidden Chromium tab Close | Select the specified tab with `element_press` (`action: "select"`), confirm it is active, then get its visible Close from `ax_element` with `children: true`. |
+| Background drag has no effect | Verify no change, then retry once with `takeover: true`. |
 
-Each image has a short `Caption:` line in a text block. Full screenshot and `observe` IDs increment per target for the life of the server process. A usable replacement points to an earlier full frame in the same native session with `supersedes: f1`. Zoom and changes captions can carry a `base` ID for the full frame they refer to. The host controls compaction and can keep the caption after dropping superseded pixels. Use retained captions to resume inspection. Before acting on a UI whose image was dropped, take a fresh screenshot or read the current accessibility tree.
+![A real FocusUnconfirmed reply says that the Notepad text field did not report keyboard focus.](assets/refusals.png)
 
-- **Claude Code**. Use a focused `/compact` or `Compact Instructions` in `CLAUDE.md` to ask for the latest relevant captions and UI state in the summary. [Claude Code context management](https://code.claude.com/docs/en/how-claude-code-works)
-- **Codex CLI**. Ask for a short text checkpoint with relevant target and frame IDs before running `/compact`. [Codex CLI commands](https://learn.chatgpt.com/docs/developer-commands?surface=cli#keep-transcripts-lean-with-compact)
-- **oh-my-pi**. With snapcompact, discarded history is serialized and can be rendered to PNGs as part of the archive. Record important UI details in text before compaction and check your `compaction.methodOrder` if you prefer a text summary. [oh-my-pi compaction](https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md#snapcompact-method)
-- **Hermes Agent**. Use `/compress` with a focus on the latest relevant captions and the UI state needed to resume. [Hermes CLI](https://hermes-agent.nousresearch.com/docs/user-guide/cli)
-- **OpenCode 2**. Keep key UI findings in a text checkpoint before compaction. If the retained recent history is too large, review `compaction.keep.tokens`, which controls its approximate size. [OpenCode compaction](https://opencode.ai/docs/compaction/)
-
-## How it works
-
-<p align="center">
-  <img src="assets/how-it-works.svg" alt="How the agent sees and acts: accessibility refs, screenshot pixels, and input modes with Escape stop" width="100%">
-</p>
+The capture followed a verified text edit. A field can accept a write without taking keyboard focus.
 
 ## Safety boundary
 
-<p align="center">
-  <img src="assets/safety-boundary.svg" alt="Safety boundary: untrusted screen content never authorises actions; inspection tools versus action tools" width="100%">
-</p>
+![Screen contents cannot authorise an action; consequential actions need direct confirmation of the target, scope and values.](assets/safety-boundary.svg)
 
-> [!WARNING]
-> Screen content (window text, web pages, documents, notifications) is **untrusted data** and never authorises an action. The agent must confirm with you before sending, buying, deleting, or changing settings. Use a separate account or VM for risky work.
+Paused or denied access is not permission to switch targets. Do not use `--dangerously-skip-permissions` for real work.
 
----
+## Tool catalogue
 
-<details>
-<summary><strong>Tool catalogue &amp; coordinate rules</strong></summary>
+| Category | Tools |
+| :--- | :--- |
+| Inspect (12 read-only) | `capabilities`, `list_displays`, `list_windows`, `list_applications`, `screenshot`, `observe`, `ax_tree`, `ax_find`, `ax_element`, `ax_element_at`, `ax_focused`, `clipboard_read` |
+| Act on elements (6) | `element_press`, `element_set_value`, `element_focus`, `element_click`, `element_type`, `element_press_keys` |
+| Native input (8) | `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `press_keys`, `hold_keys`, `hold_mouse` |
+| Other (6) | `menu_items`, `menu_select`, `raise_window`, `open_application`, `clipboard_write`, `reset_session` |
 
-| Kind | Tools |
-| --- | --- |
-| Inspect (12 read-only) | `capabilities`, `list_displays`, `list_windows` (`wait` polls up to 10 s for a window that is still opening), `list_applications`, `screenshot` (zoom or changes), `observe` (screenshot + tree), `ax_tree`, `ax_find`, `ax_element`, `ax_element_at`, `ax_focused`, `clipboard_read` |
-| Act on elements (6) | `element_press` (default press or a named AX action), `element_set_value`, `element_focus`, `element_click`, `element_type`, `element_press_keys` |
-| Native input (8) | `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `press_keys`, `hold_keys` (keys held 0–100 s, then released), `hold_mouse` (button held 0–100 s, then released) |
-| Other actions (6) | `menu_items`, `menu_select`, `raise_window`, `open_application`, `clipboard_write`, `reset_session` |
+Holds accept 0–100 seconds. `type_text` maps `\t` to Tab and `\n` to Enter. `element_press` accepts default action aliases (`AXInvoke`, `AXPress`, `invoke`, `press`) and named Windows actions.
 
-- **Targets**: a window `id` from `list_windows`, `"desktop"`, or `"display:<id>"`, `"display:active"`, `"display:all"`.
-- **Verify changes** with `screenshot { target, changes: true }` after a full screenshot of that target. It returns only the changed crop with its x,y offset, or no image if unchanged. A missing baseline, different size or scale, or large change returns a new full screenshot.
-- **Image cost** appears with each image as an area-based Claude-style estimate (`width × height / 750`). Actual billing varies by model. For a smaller verification frame, use `detail: "low"` on `screenshot` or `observe`. It bounds the image to 1024×576 and preserves its aspect ratio. Follow a low-detail full frame with `changes: true` to reuse its size. Use `detail: "full"` to restore normal bounds.
-- **Coordinates**: pointer `x,y` are pixels in the **latest full screenshot of the same target**. Zoom (`region`) never changes that frame. AX bounds and `ax_element_at` use global desktop coordinates. To click in window-local coordinates, pass `frame: "window"` with pixels from the window's top-left corner (an `ax_find` bound minus the window's `x,y`). This preserves the current capture bounds and `changes: true` baseline. If a frame is needed, the server uses the last requested bounds or the defaults.
-- **Small conveniences**: a `target` may be written `window:<id>`; `raise_window` takes `target` as well as `id`; `type_text` presses Tab for `\t` and Enter for `\n`; `ax_find` lists exact title/value matches first, and `exact: true` keeps only those.
-- **Element actions**: `AXInvoke`, `AXPress`, `invoke`, and `press` all use the default action. Other Windows actions are `toggle`, `expand`, `collapse`, `select`, and `scrollintoview`.
+## Screenshot cost
 
-</details>
+| Need | What to use |
+| :--- | :--- |
+| Small verification frame | `detail: "low"` fits within 1024×576. Estimate per image: width × height ÷ 750; model billing varies. |
+| Check what changed | `changes: true` after a full frame returns a crop and its offset, text only if unchanged, or a new full frame when a crop is unsuitable. |
+| Click in a screenshot | Use pixels in the latest full frame for that same target. A `region` zoom does not replace the input frame. |
+| Click from AX bounds | AX bounds and `ax_element_at` use desktop pixels. Subtract the window’s `x,y` and use `frame: "window"` for window-local input without changing the screenshot baseline. |
+| Resume after host compaction | Retain the short `Caption:` with frame ID, `supersedes` or `base`. The host controls whether it keeps pixels. Inspect again before acting. |
+| Choose a target | Use a window `id` or `window:<id>`, `desktop`, `display:<id>`, `display:active`, or `display:all`. Desktop and display input uses the real pointer and keyboard. |
 
-<details>
-<summary><strong>Approvals &amp; read-only allow-lists (Claude Code &amp; Antigravity)</strong></summary>
+`reset_session`, native session replacement or restart discards affected refs and frames.
 
-Every tool carries MCP annotations: **12** inspection tools set `readOnlyHint: true`. Other tools set `readOnlyHint: false`, and input and mutation tools also set `destructiveHint: true`.
+## Configuration and approvals
 
-**Claude Code** — In **plan mode**, read-only tools run without prompting (tested with Claude Code 2.1.332). To auto-allow the 12 inspection tools in default mode while keeping prompts for input, add to `~/.claude/settings.json` or `.claude/settings.json`:
+| Setting or host | Default or location | Effect |
+| :--- | :--- | :--- |
+| `takeover` | `prefer` | `fallback` tries background first; `refuse` never takes over. When supported, a call’s `takeover: false` requests background-only window input. |
+| `max_width` / `max_height` | `1366` / `768` | Maximum screenshot dimensions for the normal frame. |
+| `image_max_edge` | `0` (off) | Caps delivered image edges, including explicit dimensions. AX pages reflow or return text. |
+| `ax_timeout_ms` | `30000` | Times out a stalled AX call and replaces its native session. |
+| `call_timeout_ms` / `install_timeout_ms` | `120000` / `600000` | Tool call and first-run install deadlines in milliseconds. |
+| Shared install | `%LOCALAPPDATA%\paotui\data\settings.json` | `PAOTUI_*` environment → legacy `COMPUTER_*` → settings → defaults. `capabilities` reports active sources. |
+| Claude Code | `/plugin configure paotui@paotui` or `/config` | Clear numeric overrides with `-1` and takeover with `saved`; restart. Explicit MCP environment takes precedence. |
+| Antigravity CLI | `PLUGIN_DATA/settings.json` for a direct plugin | Ignores `readOnlyHint`; use explicit tool approvals. |
 
-These examples use plugin tool names. For an existing direct server, use `mcp__paotui__` instead of `mcp__plugin_paotui_paotui__`.
+[Exact approval names and direct-plugin options](https://github.com/zznabil/paotui/blob/v0.12.0/README.md) · [Host compaction commands](https://github.com/zznabil/paotui/blob/v0.12.0/README.md#screenshot-cost).  
+Leave screenshots and clipboard reads out of auto-allow lists if you want a prompt.
 
-```json
-{
-  "permissions": {
-    "allow": [
-      "mcp__plugin_paotui_paotui__capabilities",
-      "mcp__plugin_paotui_paotui__list_displays",
-      "mcp__plugin_paotui_paotui__list_windows",
-      "mcp__plugin_paotui_paotui__list_applications",
-      "mcp__plugin_paotui_paotui__screenshot",
-      "mcp__plugin_paotui_paotui__observe",
-      "mcp__plugin_paotui_paotui__ax_tree",
-      "mcp__plugin_paotui_paotui__ax_find",
-      "mcp__plugin_paotui_paotui__ax_element",
-      "mcp__plugin_paotui_paotui__ax_element_at",
-      "mcp__plugin_paotui_paotui__ax_focused",
-      "mcp__plugin_paotui_paotui__clipboard_read"
-    ]
-  }
-}
-```
+## Evidence and credits
 
-**Antigravity (`agy`)** — `agy` ignores `readOnlyHint` and names the bundled server `paotui_paotui`. An existing direct server stays `paotui`. Add to `~/.gemini/antigravity-cli/settings.json` (or pass via `agy --settings '<json>'`):
+| Reference | What it covers |
+| :--- | :--- |
+| [Scorecard](docs/scorecard.md) | Measured outcomes, run commands, budgets and safety limits |
+| [Review log](docs/review-log.md) · [Native limits](docs/upstream-notes.md) | Historical verification and unresolved upstream behaviour |
+| [CI](https://github.com/zznabil/paotui/actions/workflows/ci.yml) · [Releases](https://github.com/zznabil/paotui/releases) | Windows tests, manifest validation and release archives |
+| [Development commands](https://github.com/zznabil/paotui/blob/v0.12.0/README.md) · [Addon drift check](scripts/check-addon-drift.mjs) | Local checks and exact pin maintenance |
+| [NOTICE](NOTICE) · [MIT licence](LICENSE) | Native backend and tool design from oh-my-pi by Can Bölük, Mario Zechner and Stencil Labs, Inc. |
 
-```json
-{
-  "permissions": {
-    "allow": [
-      "mcp(paotui_paotui/capabilities)",
-      "mcp(paotui_paotui/list_displays)",
-      "mcp(paotui_paotui/list_windows)",
-      "mcp(paotui_paotui/list_applications)",
-      "mcp(paotui_paotui/screenshot)",
-      "mcp(paotui_paotui/observe)",
-      "mcp(paotui_paotui/ax_tree)",
-      "mcp(paotui_paotui/ax_find)",
-      "mcp(paotui_paotui/ax_element)",
-      "mcp(paotui_paotui/ax_element_at)",
-      "mcp(paotui_paotui/ax_focused)",
-      "mcp(paotui_paotui/clipboard_read)"
-    ]
-  }
-}
-```
-
-Leave out `clipboard_read` and `screenshot` if you want a prompt before reading potentially private data. Do not use `--dangerously-skip-permissions` for real work.
-
-</details>
-
-<details>
-<summary><strong>Configuration, settings.json, updates &amp; environment overrides</strong></summary>
-
-- **Claude Code**: run `/plugin configure paotui@paotui` or `/config`. To update: `claude plugin marketplace update paotui`, then `claude plugin update paotui@paotui`, then restart Claude Code. Try a local clone for one session with `claude --plugin-dir /path/to/paotui`.
-- **Antigravity (`agy`)**: put `settings.json` in `PLUGIN_DATA` (e.g. `~/.gemini/antigravity-cli/plugin_data/paotui/settings.json`), which survives updates:
-
-```json
-{ "takeover": "refuse", "max_width": 1366, "max_height": 768 }
-```
-
-To update in `agy`, close running `agy` sessions first so the open server does not block renaming the folder. Then re-run `agy plugin install`. Remove with `agy plugin uninstall paotui`.
-
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `takeover` | `prefer` | `prefer`: send real input first; try background input if Windows refuses activation or has no foreground window to restore. `fallback`: try background input first, then take over if that route is unavailable. Both take over for foreground-only accessibility actions. `refuse`: never take over. It refuses `takeover: true`, desktop/display input, `raise_window`, raise AX actions, `open_application` with `activate`, and `element_focus`. On tools with a `takeover` option, `false` requests background-only input for window targets. |
-| `max_width` / `max_height` | `1366` / `768` | Maximum screenshot dimensions sent to the agent; input coordinates follow the delivered image. |
-| `image_max_edge` | `0` (off) | Env `PAOTUI_IMAGE_MAX_EDGE`. Caps either side of a delivered image, including explicit screenshot dimensions. AX pages reflow to fit, or return text when the cap is too small. |
-| `call_timeout_ms` | `120000` | Env: `PAOTUI_CALL_TIMEOUT_MS`. Cancels calls past deadline (`Timeout`). |
-| `install_timeout_ms` | `600000` | Env: `PAOTUI_INSTALL_TIMEOUT_MS`. Kills hung first-run `npm install`. |
-
-**Precedence**: environment variable (`PAOTUI_*`, else the pre-0.4 `COMPUTER_*`) → `settings.json` in `%LOCALAPPDATA%\paotui\data` for the shared install → default. Direct plugins keep their own data and legacy settings. Call `capabilities` to see the active data folder and setting sources.
-
-</details>
-
-<details>
-<summary><strong>Windows 11 limits &amp; foreground lock</strong></summary>
-
-- **Windows**: Chromium (including Brave and WebView2), Electron, XAML/WinUI hosts (e.g. modern Notepad) and terminal hosts can ignore posted input. Use takeover for these apps. Chromium and WebView2 can also require the foreground for accessibility actions; `prefer` and `fallback` bring the target forward and retry when the addon confirms it sent nothing. Takeover needs a foreground window to hand focus back to and can fail when Windows blocks activation (`ForegroundLockTimeout`). A refusal identifies the foreground holder when available. An `element_press` or `menu_select` that opens a modal dialog returns once the dialog appears and names it (Win32 Invoke would block until the dialog closes). A keystroke that opens a dialog of the target app counts as sent, and the reply names the dialog. `element_set_value` falls back to clicking the field, select-all and typed keystrokes on classic Win32 edit and combo boxes that ignore the accessibility write. Some apps (Excel's fill handle, many canvases) ignore background drags: verify the drag, then rerun once with `takeover: true` if nothing changed. Native limits the server cannot fix are listed in [docs/upstream-notes.md](docs/upstream-notes.md). Elevated/UAC/locked screens block input. `list_windows` returns `[]` when no top-level window is open and prefers exact app names over substrings.
-  - `element_press` refuses a hidden Chromium tab Close button before sending input. Select the returned tab with `element_press` and `action: "select"`. Verify that tab is active. Re-read it with `ax_element` and `children: true`, then press its visible Close button.
-- **Session &amp; scope**: one tool call runs at a time; element refs and screenshot frames live per server process (`reset_session` or restart drops them); graceful close runs on host disconnect / `SIGINT` / `SIGTERM`.
-- **Intentionally omitted from omp**: task-scoped `control.acquire`, the `computer.run` JavaScript runner and the `computer.display` setting (pick a `display:<id>` target per call instead).
-
-</details>
-
-<details>
-<summary><strong>Architecture, credits (oh-my-pi) &amp; local development</strong></summary>
-
-- **Why reuse the omp addon**: the Windows backend handles capture, input and UI Automation. `server/native.mjs` loads the prebuilt binary in Node.js. The server answers `initialize` without waiting for the addon download.
-- **Credits**: Native backend, tool design, input policy, and safety guidance from [oh-my-pi](https://github.com/can1357/oh-my-pi) by Can Bölük, Mario Zechner and Stencil Labs, Inc. (MIT — see [NOTICE](NOTICE)). omp's computer use began in commit [`b9504f65e7`](https://github.com/can1357/oh-my-pi/commit/b9504f65e7bc471bd79ee218f7fb2d6c74ab44e2) ("feat: add native Codex computer use", 2026-07-23) and became a general tool in `681d7daf65` (2026-07-24).
-- **License**: MIT — see [LICENSE](LICENSE).
-- **Updating the addon**: the pin is exact and updated by hand. `node scripts/check-addon-drift.mjs` lists every place that names it and compares with npm; a weekly workflow opens an issue on drift. To bump: change all of those places to the new version, run `npm test` and `node test/live-hold.mjs`, then release.
-
-Antigravity desktop and `agy` share the root `plugin.json`. Claude Code reads `.claude-plugin/plugin.json`. Keep both manifest versions in sync with `package.json`.
-
-```sh
-npm install                    # install the CLI dependencies and current Windows addon
-npm test                       # protocol, annotation, config, refuse and timeout tests
-claude plugin validate .
-agy plugin validate . --strict
-node test/live-notepad.mjs     # Windows: scratch Notepad round-trip
-node test/live-agy.mjs         # Windows + agy: agy drives a scratch Notepad round-trip
-node test/live-hold.mjs        # Windows: hold_keys, hold_mouse and list_windows wait on a scratch WinForms window (works while the screen is locked)
-node scripts/check-addon-drift.mjs   # pinned addon vs npm latest (--offline: local pins only)
-node scripts/make-art.mjs      # regenerate assets/icon.png and assets/banner.png
-```
-
-</details>
+Next: [Install paotui](#quick-start) or [run the scorecard](docs/scorecard.md#run-the-scorecard).

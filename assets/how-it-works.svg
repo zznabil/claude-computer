@@ -1,107 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-label="How paotui works: accessibility refs, screenshot pixels, and takeover modes with Escape stop">
-  <defs>
-    <style>
-      .sans { font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; }
-      .mono { font-family: 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace; }
-    </style>
-  </defs>
-
-  <!-- Outer frame -->
-  <rect x="2" y="2" width="1196" height="436" fill="#EBCDB0" stroke="#23140D" stroke-width="4"/>
-
-  <!-- Top title bar -->
-  <rect x="2" y="2" width="1196" height="58" fill="#23140D" stroke="#23140D" stroke-width="4"/>
-  <text x="28" y="39" class="sans" font-size="22" font-weight="800" letter-spacing="0.5" fill="#EBCDB0">HOW THE AGENT SEES &amp; ACTS</text>
-  <text x="1172" y="38" text-anchor="end" class="mono" font-size="14" font-weight="700" fill="#C98A2B">list_windows → pick window id → choose a lane</text>
-
-  <!-- LANE 1: Accessibility Tree (Left, 410px) -->
-  <rect x="2" y="60" width="410" height="378" fill="#EBCDB0" stroke="#23140D" stroke-width="4"/>
-  <rect x="2" y="60" width="410" height="52" fill="#6B4A2B" stroke="#23140D" stroke-width="4"/>
-  <text x="22" y="93" class="sans" font-size="20" font-weight="800" fill="#EBCDB0">1 · ACCESSIBILITY REFS</text>
-  <rect x="292" y="72" width="104" height="28" fill="#F0D3A4" stroke="#23140D" stroke-width="2.5"/>
-  <text x="344" y="91" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#23140D">PREFERRED</text>
-
-  <!-- Mini AX tree box -->
-  <rect x="24" y="132" width="366" height="128" fill="#E6C29C" stroke="#23140D" stroke-width="3"/>
-  <text x="40" y="158" class="mono" font-size="13" font-weight="700" fill="#23140D">- window "Notes" [ref=e2]</text>
-  <text x="54" y="186" class="mono" font-size="13" font-weight="700" fill="#23140D">- textfield "Editor" [ref=e3]</text>
-  <text x="54" y="214" class="mono" font-size="13" font-weight="700" fill="#23140D">- button "Save"      [ref=e7]</text>
-  <text x="40" y="244" class="mono" font-size="12" font-weight="600" fill="#6B4A2B">ax_tree / ax_find → semantic controls</text>
-
-  <!-- Down arrow -->
-  <line x1="207" y1="260" x2="207" y2="290" stroke="#23140D" stroke-width="3.5"/>
-  <polygon points="207,296 199,284 215,284" fill="#23140D"/>
-
-  <!-- Action pills -->
-  <rect x="24" y="298" width="176" height="38" fill="#EBCDB0" stroke="#23140D" stroke-width="3"/>
-  <text x="112" y="322" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#23140D">element_press</text>
-  <rect x="214" y="298" width="176" height="38" fill="#EBCDB0" stroke="#23140D" stroke-width="3"/>
-  <text x="302" y="322" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#23140D">element_set_value</text>
-
-  <rect x="24" y="348" width="366" height="68" fill="#F0D3A4" stroke="#23140D" stroke-width="3"/>
-  <text x="40" y="376" class="sans" font-size="15" font-weight="700" fill="#23140D">Exact controls, zero coordinate math.</text>
-  <text x="40" y="400" class="sans" font-size="14" fill="#3A2618">Some controls need the foreground.</text>
-
-  <!-- LANE 2: Screenshot Pixels (Middle, 390px) -->
-  <rect x="412" y="60" width="390" height="378" fill="#EBCDB0" stroke="#23140D" stroke-width="4"/>
-  <rect x="412" y="60" width="390" height="52" fill="#C98A2B" stroke="#23140D" stroke-width="4"/>
-  <text x="432" y="93" class="sans" font-size="20" font-weight="800" fill="#23140D">2 · SCREENSHOT PIXELS</text>
-
-  <!-- Frame diagram showing full frame + zoom region -->
-  <rect x="434" y="132" width="346" height="128" fill="#3B2A20" stroke="#23140D" stroke-width="3"/>
-  <text x="448" y="156" class="mono" font-size="13" font-weight="700" fill="#F0D3A4">FULL FRAME (e.g. 1366 × 768)</text>
-  <!-- Zoom region inside full frame -->
-  <rect x="456" y="172" width="134" height="70" fill="#C98A2B" fill-opacity="0.28" stroke="#C98A2B" stroke-width="3" stroke-dasharray="6,4"/>
-  <text x="468" y="198" class="mono" font-size="12" font-weight="700" fill="#F0D3A4">region zoom</text>
-  <text x="468" y="218" class="mono" font-size="11" fill="#EBCDB0">detail view only</text>
-  <!-- Crosshair click point -->
-  <circle cx="678" cy="206" r="10" fill="#A8432A" stroke="#EBCDB0" stroke-width="2.5"/>
-  <text x="678" y="240" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#EBCDB0">(x, y) in full frame</text>
-
-  <!-- Down arrow -->
-  <line x1="607" y1="260" x2="607" y2="290" stroke="#23140D" stroke-width="3.5"/>
-  <polygon points="607,296 599,284 615,284" fill="#23140D"/>
-
-  <rect x="434" y="298" width="106" height="38" fill="#EBCDB0" stroke="#23140D" stroke-width="3"/>
-  <text x="487" y="322" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#23140D">click</text>
-  <rect x="554" y="298" width="106" height="38" fill="#EBCDB0" stroke="#23140D" stroke-width="3"/>
-  <text x="607" y="322" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#23140D">drag</text>
-  <rect x="674" y="298" width="106" height="38" fill="#EBCDB0" stroke="#23140D" stroke-width="3"/>
-  <text x="727" y="322" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#23140D">scroll</text>
-
-  <rect x="434" y="348" width="346" height="68" fill="#F0D3A4" stroke="#23140D" stroke-width="3"/>
-  <text x="450" y="376" class="sans" font-size="15" font-weight="700" fill="#23140D">For canvases and custom-drawn UI.</text>
-  <text x="450" y="400" class="sans" font-size="14" fill="#3A2618">Zoom never changes click coordinates.</text>
-
-  <!-- LANE 3: Input modes + Esc (Right, 396px) -->
-  <rect x="802" y="60" width="396" height="378" fill="#EBCDB0" stroke="#23140D" stroke-width="4"/>
-  <rect x="802" y="60" width="396" height="52" fill="#3B2A20" stroke="#23140D" stroke-width="4"/>
-  <text x="822" y="93" class="sans" font-size="20" font-weight="800" fill="#EBCDB0">3 · INPUT MODES</text>
-
-  <!-- Default -->
-  <rect x="824" y="132" width="352" height="56" fill="#E6C29C" stroke="#23140D" stroke-width="3"/>
-  <text x="840" y="156" class="sans" font-size="15" font-weight="800" fill="#23140D">prefer (default): real input first</text>
-  <text x="840" y="177" class="sans" font-size="13" fill="#2E1E14">Bring the target forward and try to hand focus back.</text>
-
-  <text x="824" y="212" class="sans" font-size="14" font-weight="700" fill="#23140D">Other modes</text>
-
-  <!-- Fallback vs Refuse -->
-  <rect x="824" y="226" width="168" height="106" fill="#F0D3A4" stroke="#23140D" stroke-width="3"/>
-  <text x="838" y="250" class="mono" font-size="14" font-weight="800" fill="#23140D">fallback</text>
-  <text x="838" y="272" class="sans" font-size="13" fill="#23140D">Background first.</text>
-  <text x="838" y="291" class="sans" font-size="13" fill="#23140D">Take over when input</text>
-  <text x="838" y="310" class="sans" font-size="13" fill="#23140D">needs the foreground.</text>
-
-  <rect x="1008" y="226" width="168" height="106" fill="#EDC1A8" stroke="#23140D" stroke-width="3"/>
-  <text x="1022" y="250" class="mono" font-size="14" font-weight="800" fill="#7A3B22">refuse</text>
-  <text x="1022" y="272" class="sans" font-size="13" fill="#23140D">No takeover.</text>
-  <text x="1022" y="291" class="sans" font-size="13" fill="#23140D">Foreground-only</text>
-  <text x="1022" y="310" class="sans" font-size="13" fill="#23140D">actions fail.</text>
-
-  <!-- Esc brake -->
-  <rect x="824" y="348" width="352" height="68" fill="#A8432A" stroke="#23140D" stroke-width="3"/>
-  <rect x="838" y="362" width="60" height="40" fill="#EBCDB0" stroke="#23140D" stroke-width="3"/>
-  <text x="868" y="388" text-anchor="middle" class="mono" font-size="16" font-weight="900" fill="#23140D">Esc</text>
-  <text x="912" y="378" class="sans" font-size="15" font-weight="800" fill="#EBCDB0">Physical Escape kills takeover</text>
-  <text x="912" y="399" class="mono" font-size="12" font-weight="700" fill="#F0D3A4">Next call returns UserStopped</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 244" width="900" height="244" role="img" aria-labelledby="title detail">
+  <title id="title">How paotui connects a host to a Windows window</title>
+  <desc id="detail">A host calls the Node.js MCP server over stdio. A probe session lists windows while the main session handles access, capture and input through the oh-my-pi native addon.</desc>
+  <style>
+    svg{--surface:#f6f8fa;--box:#fff;--edge:#8996a3;--fg:#1f2328;--muted:#4b5763;--accent:#075caa;font-family:system-ui,'Segoe UI',sans-serif;fill:var(--fg)}
+    @media(prefers-color-scheme:dark){svg{--surface:#161b22;--box:#0d1117;--edge:#768390;--fg:#f0f3f6;--muted:#a8b3bf;--accent:#79c0ff}}
+    .panel{fill:var(--surface);stroke:var(--edge)}.box{fill:var(--box);stroke:var(--edge)}.label{font-size:13px;letter-spacing:1px;font-weight:700;fill:var(--accent)}
+    .title{font-size:20px;font-weight:700}.text{font-size:15px;fill:var(--muted)}.detail{font-size:14px;fill:var(--muted)}.line{fill:none;stroke:var(--accent);stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}
+  </style>
+  <rect class="panel" x="1" y="1" width="898" height="242" rx="12"/>
+  <text class="label" x="24" y="33">ARCHITECTURE · ONE SELECTED WINDOW</text>
+  <rect class="box" x="24" y="56" width="218" height="126" rx="8"/>
+  <text class="title" x="40" y="90">Agent host</text>
+  <text class="text" x="40" y="119">Calls an MCP tool</text>
+  <text class="text" x="40" y="144">Receives text or pixels</text>
+  <path class="line" d="M250 119h41m-8-6 8 6-8 6"/>
+  <rect class="box" x="299" y="56" width="299" height="126" rx="8"/>
+  <text class="title" x="315" y="90">paotui · Node.js MCP</text>
+  <text class="text" x="315" y="119">Probe session: window listing</text>
+  <text class="text" x="315" y="144">Main session: AX, capture, input</text>
+  <path class="line" d="M606 119h41m-8-6 8 6-8 6"/>
+  <rect class="box" x="655" y="56" width="221" height="126" rx="8"/>
+  <text class="title" x="671" y="90">Windows</text>
+  <text class="text" x="671" y="119">oh-my-pi native addon</text>
+  <text class="text" x="671" y="144">Window and UI Automation</text>
+  <text class="detail" x="24" y="218">Host transport: stdio · Native interface: Node-API · Window targets come from list_windows</text>
 </svg>

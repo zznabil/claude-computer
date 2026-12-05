@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 278" width="900" height="278" role="img" aria-labelledby="title detail">
+  <title id="title">Legacy MCP scorecard calibration, 30 November 2026</title>
+  <desc id="detail">Script 4ea9836. On the 0–100 legacy composite, v0.3.2 scored 55.4, unchanged HEAD runs scored 95.8 and 96.5, and HEAD with the Tab fix removed scored 91.8.</desc>
+  <style>
+    svg{--surface:#f6f8fa;--edge:#8996a3;--fg:#1f2328;--muted:#4b5763;--accent:#0969da;--cal:#9b381c;font-family:system-ui,'Segoe UI',sans-serif;fill:var(--fg)}
+    @media(prefers-color-scheme:dark){svg{--surface:#161b22;--edge:#768390;--fg:#f0f3f6;--muted:#a8b3bf;--accent:#58a6ff;--cal:#f0af87}}
+    .panel{fill:var(--surface);stroke:var(--edge)}.title{font-size:20px;font-weight:700}.label{font-size:15px}.value{font-size:16px;font-weight:700}.axis{font-size:13px;fill:var(--muted)}
+    .grid{stroke:var(--edge);opacity:.45}.bar{fill:var(--accent)}.cal{fill:var(--cal)}
+  </style>
+  <rect class="panel" x="1" y="1" width="898" height="276" rx="12"/>
+  <text class="title" x="24" y="34">Legacy scorecard calibration</text>
+  <text class="axis" x="24" y="59">Same script: 4ea9836 · 30 November 2026 · composite score, 0–100</text>
+  <path class="grid" d="M275 72v155m130-155v155m130-155v155m130-155v155m130-155v155"/>
+  <text class="label" x="24" y="98">v0.3.2 baseline</text><rect class="bar" x="275" y="81" width="288.08" height="22" rx="4"/><text class="value" x="575" y="98">55.4</text>
+  <text class="label" x="24" y="135">HEAD run A</text><rect class="bar" x="275" y="118" width="498.16" height="22" rx="4"/><text class="value" x="785" y="135">95.8</text>
+  <text class="label" x="24" y="172">HEAD run B · no change</text><rect class="bar" x="275" y="155" width="501.80" height="22" rx="4"/><text class="value" x="789" y="172">96.5</text>
+  <text class="label" x="24" y="209">HEAD · Tab fix removed</text><rect class="cal" x="275" y="192" width="477.36" height="22" rx="4"/><text class="value" x="764" y="209">91.8</text>
+  <g class="axis" text-anchor="middle"><text x="275" y="250">0</text><text x="405" y="250">25</text><text x="535" y="250">50</text><text x="665" y="250">75</text><text x="795" y="250">100</text></g>
+</svg>
