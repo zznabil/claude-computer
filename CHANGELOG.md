@@ -4,17 +4,26 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-05
+
 ### Changed
 
-- **BREAKING:** paotui now requires Windows build 22000 or later. It no longer starts on macOS, Linux or earlier Windows versions. Both release archive formats bundle the Windows x64 and Arm64 addons. [Issue #68](https://github.com/zznabil/paotui/issues/68)
+- **BREAKING:** paotui now requires Windows 11 (build 22000 or later). It no longer starts on macOS, Linux or earlier Windows versions. Both release archive formats bundle the Windows x64 and Arm64 addons. [Issue #68](https://github.com/zznabil/paotui/issues/68), [PR #71](https://github.com/zznabil/paotui/pull/71)
   - `element_select_text` is no longer available.
   - `click`, `element_click` and `element_press` reject the `menu` option with `InvalidArguments`.
   - `open_application` rejects the `app` and `reveal` options with `InvalidArguments`.
-- Update the bundled Windows desktop addon to 19.4.4. [Issue #16](https://github.com/zznabil/paotui/issues/16)
+- The bundled Windows desktop addon is now 19.4.4. [Issue #16](https://github.com/zznabil/paotui/issues/16), [PR #75](https://github.com/zznabil/paotui/pull/75)
+
+### Added
+
+- `paotui install [--all | <host>...] [--exclusive]` and `paotui uninstall <host>` wire paotui into Claude Code, Antigravity, Codex, oh-my-pi, OpenCode and Hermes from one shared install folder. Every edit is idempotent and backed up. Uninstall removes only paotui's own entries. `--exclusive` turns off each host's built-in computer use and reports what it changed. The installer refuses, before writing anything, to take over a Claude Code paotui registration it did not create, and names one step that fixes it. [Issue #21](https://github.com/zznabil/paotui/issues/21), [PR #74](https://github.com/zznabil/paotui/pull/74), [Issue #77](https://github.com/zznabil/paotui/issues/77), [PR #78](https://github.com/zznabil/paotui/pull/78)
 
 ### Fixed
 
-- Keep readback and manual recovery guidance when Windows cannot verify a target's integrity.
+- `element_press` refuses a browser tab's hidden Close button (zero-size or offscreen in a crowded tab strip) before sending input. The refusal names the working route: select the tab, then press its visible Close button. Page buttons that share the class name are unaffected. [Issue #20](https://github.com/zznabil/paotui/issues/20), [PR #73](https://github.com/zznabil/paotui/pull/73)
+- `element_press` accepts `AXInvoke`, `AXPress`, `invoke` and `press` in any case. An unknown action gets `InvalidArguments` that lists the valid actions, and no input is sent. [Issue #72](https://github.com/zznabil/paotui/issues/72), [PR #76](https://github.com/zznabil/paotui/pull/76)
+- Readback and manual recovery guidance are kept when Windows cannot verify a target's integrity.
+- The npm addon-install timeout no longer tells users to stop an install that has already exited. [Issue #79](https://github.com/zznabil/paotui/issues/79), [PR #80](https://github.com/zznabil/paotui/pull/80)
 
 ## [0.11.1] - 2026-12-04
 
