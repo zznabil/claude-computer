@@ -334,7 +334,7 @@ function loadConfig(env) {
 	const base = { ...process.env };
 	for (const k of Object.keys(base)) if (/^(CLAUDE_PLUGIN_|PLUGIN_|COMPUTER_|PAOTUI_)/.test(k)) delete base[k];
 	const r = spawnSync(process.execPath, ["--input-type=module", "-e",
-		`const m = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "config.mjs")).href)}); console.log(JSON.stringify({ host: m.HOST, dataDir: m.dataDir(), settings: m.SETTINGS, sources: m.SETTING_SOURCES, settingsFile: m.SETTINGS_FILE }));`,
+		`const m = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "config.mjs")).href)}); const { dataDir } = await import(${JSON.stringify(pathToFileURL(path.join(root, "server", "settings.mjs")).href)}); console.log(JSON.stringify({ host: m.HOST, dataDir: dataDir(), settings: m.SETTINGS, sources: m.SETTING_SOURCES, settingsFile: m.SETTINGS_FILE }));`,
 	], { env: { ...base, ...env }, encoding: "utf8" });
 	assert.equal(r.status, 0, r.stderr);
 	return JSON.parse(r.stdout);
@@ -367,6 +367,34 @@ test("config: host, data dir and settings precedence", () => {
 		assert.equal(alone.dataDir, path.join(home, ".cache", "paotui"));
 		assert.deepEqual([alone.settings.takeover, alone.settings.max_width], ["prefer", 1366]);
 		assert.equal(alone.sources.takeover, "default");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("config: installed Claude distinguishes manifest values from inherited settings", () => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-config-claude-"));
+	try {
+		writeFileSync(path.join(dir, "settings.json"), '{"takeover":"fallback","max_width":733}');
+		const env = {
+			CLAUDE_PLUGIN_ROOT: root, PAOTUI_DATA_DIR: dir,
+			PAOTUI_TAKEOVER: "paotui:inherited:refuse", COMPUTER_TAKEOVER: "paotui:inherited:unset",
+			PAOTUI_CLAUDE_OPTION_TAKEOVER: "paotui:option:prefer",
+			PAOTUI_MAX_WIDTH: "paotui:inherited:unset", COMPUTER_MAX_WIDTH: "paotui:inherited:unset",
+			PAOTUI_CLAUDE_OPTION_MAX_WIDTH: "paotui:option:-1",
+		};
+		const values = input => {
+			const { settings, sources } = loadConfig(input);
+			return [settings.takeover, settings.max_width, sources.takeover];
+		};
+		assert.deepEqual(values(env), ["prefer", 733, "env PAOTUI_CLAUDE_OPTION_TAKEOVER"]);
+		assert.deepEqual(values({ ...env, COMPUTER_TAKEOVER: "refuse" }), ["refuse", 733, "env COMPUTER_TAKEOVER"]);
+		assert.deepEqual(values({ ...env, PAOTUI_TAKEOVER: "refuse" }), ["refuse", 733, "env PAOTUI_TAKEOVER"]);
+		assert.deepEqual(values({ ...env, PAOTUI_CLAUDE_OPTION_TAKEOVER: "paotui:option:saved" }), ["refuse", 733, "env PAOTUI_TAKEOVER"]);
+		// Another host can update the shared runtime before the old manifest.
+		assert.deepEqual(values({
+			PAOTUI_DATA_DIR: dir, PAOTUI_TAKEOVER: "refuse", PAOTUI_CLAUDE_OPTION_TAKEOVER: "prefer",
+		}), ["prefer", 733, "env PAOTUI_CLAUDE_OPTION_TAKEOVER"]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

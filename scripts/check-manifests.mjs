@@ -2,6 +2,7 @@
 // CI runs these checks alongside the hosts' own validators.
 // Usage: node scripts/check-manifests.mjs [--tag vX.Y.Z] [--bundled]
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -43,8 +44,8 @@ if (!exactEntries(Object.keys(deps), addonNames.map(name => `@oh-my-pi/${name}`)
 if (process.argv.includes("--bundled")) {
 	const scope = "node_modules/@oh-my-pi";
 	const entries = dir => readdirSync(path.join(root, dir));
-	if (!exists(scope) || !exactEntries(entries("node_modules"), ["@oh-my-pi"]) || !exactEntries(entries(scope), addonNames)) {
-		fail("release archive must bundle only the two Windows addons");
+	if (!exists(scope) || !exactEntries(entries(scope), addonNames)) {
+		fail("release archive must bundle both Windows addons and no foreign native targets");
 	} else {
 		for (const [index, name] of addonNames.entries()) {
 			const dir = `${scope}/${name}`;
@@ -54,6 +55,12 @@ if (process.argv.includes("--bundled")) {
 				!entries(dir).some(file => file.endsWith(".node")))
 				fail(`release archive is missing the pinned Windows ${arches[index]} addon at ${dir}`);
 		}
+	}
+	const require = createRequire(path.join(root, "package.json"));
+	for (const [name, version] of Object.entries(pkg.dependencies)) {
+		const manifest = `node_modules/${name}/package.json`;
+		if (!exists(manifest) || read(manifest).version !== version) fail(`release archive must bundle ${name}@${version}`);
+		else require.resolve(name);
 	}
 }
 
@@ -90,7 +97,7 @@ else if (statSync(path.join(root, "rules/AGENTS.md")).size > 24000) fail("rules/
 // Shared files.
 const serverModules = [
 	"ax-frames", "ax-glyphs", "blank", "config", "delta", "image-cost",
-	"index", "mcp", "native", "session", "session-worker", "tools", "windows", "win32-value",
+	"index", "mcp", "native", "platform", "session", "session-worker", "tools", "windows", "win32-value",
 ];
 for (const moduleName of serverModules) {
 	const file = `server/${moduleName}.mjs`;

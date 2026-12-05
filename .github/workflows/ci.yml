@@ -34,6 +34,7 @@ jobs:
         with:
           path: ~/.cache/paotui
           key: pi-natives-19.3.0-${{ runner.os }}-${{ runner.arch }}
+      - run: npm install --no-package-lock --ignore-scripts --no-audit --no-fund
       - run: npm test
 
   manifests:

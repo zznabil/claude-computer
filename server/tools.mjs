@@ -2,7 +2,8 @@
 // background-first ("fallback") and no-takeover ("refuse") modes.
 
 import { createHash } from "node:crypto";
-import { dataDir, HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
+import { HOST, SETTING_SOURCES, SETTINGS, SETTINGS_FILE, VERSION } from "./config.mjs";
+import { dataDir } from "./settings.mjs";
 import { describeOpened, describeWindow, describeWindowMiss, openedSince, snapshotWindows } from "./windows.mjs";
 import { dropSession, getNative, getSession as openSession, onMainDropped, peekSession, setSessionLogger, useNative } from "./session.mjs";
 import { cropScale, decodePng, encodePng, isUniform, pngDimensions } from "./blank.mjs";

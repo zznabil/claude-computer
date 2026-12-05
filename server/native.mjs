@@ -6,11 +6,13 @@
 // the N-API `.node` file directly, which works in Node.js.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { dataDir, SETTINGS } from "./config.mjs";
+import { SETTINGS } from "./config.mjs";
+import { dataDir } from "./settings.mjs";
+import { findBundledAddon } from "./platform.mjs";
 
 export const NATIVE_VERSION = "19.3.0";
 const LEAF = `@oh-my-pi/pi-natives-win32-${process.arch}`;
@@ -32,22 +34,6 @@ const NPM_ARGS = "install --no-audit --no-fund --ignore-scripts --omit=dev --no-
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-
-function findAddon(root) {
-	let manifest;
-	try {
-		manifest = createRequire(path.join(root, "package.json")).resolve(`${LEAF}/package.json`);
-	} catch {
-		return null;
-	}
-	const version = JSON.parse(readFileSync(manifest, "utf8")).version;
-	if (version !== NATIVE_VERSION) return null;
-	const dir = path.dirname(manifest);
-	const files = readdirSync(dir).filter(f => f.endsWith(".node"));
-	// The baseline build runs on every CPU of the platform; prefer it over AVX2 "modern".
-	const file = files.find(f => f.includes("baseline")) ?? files[0];
-	return file ? path.join(dir, file) : null;
-}
 
 function npmInstall(dir, log) {
 	mkdirSync(dir, { recursive: true });
@@ -84,10 +70,15 @@ let loading;
 /** Resolve the native addon module, installing it into the data dir when absent. */
 export function loadNative(log = () => {}) {
 	loading ??= (async () => {
-		let file = findAddon(pluginRoot) ?? findAddon(dataDir());
+		let file = process.env.PAOTUI_NATIVE_FILE;
+		if (file && !existsSync(file)) throw new Error(`Shared addon missing at ${file}; rerun paotui install`);
 		if (!file) {
-			await npmInstall(dataDir(), log);
-			file = findAddon(dataDir());
+			const dir = dataDir();
+			file = findBundledAddon(pluginRoot, LEAF, NATIVE_VERSION) ?? findBundledAddon(dir, LEAF, NATIVE_VERSION);
+			if (!file) {
+				await npmInstall(dir, log);
+				file = findBundledAddon(dir, LEAF, NATIVE_VERSION);
+			}
 		}
 		if (!file || !existsSync(file)) throw new Error(`Could not find ${LEAF}@${NATIVE_VERSION} after install`);
 		const native = createRequire(import.meta.url)(file);
