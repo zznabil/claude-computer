@@ -49,12 +49,15 @@ After adoption, use `claude plugin enable paotui@skills-dir` to enable the repla
 If both Claude Code plugin identities compete, remove the unwanted preference and retry.
 
 Adoption keeps the active plugin’s options. If neither plugin is active and their saved options conflict, align or remove one saved option and retry.
+Adoption keeps customised defaults that the original MCP server uses. If install names unused saved options, remove those options from the named Claude settings and retry.
 
 Restart Claude Code after changing plugin options. Explicit MCP environment overrides take precedence. Otherwise, an unset option uses inherited environment values, then shared paotui settings.
 
 In Claude’s plugin configuration, set any numeric option to `-1` to clear its override. Select `saved` to clear the takeover override.
 
 Install keeps the Claude plugin’s MCP registration in its manifest or plugin-local `.mcp.json`.
+If retiring an older inline registration would change the local registration or its active policy, install and uninstall leave both files unchanged.
+Keep the intended policy in `.mcp.json`, remove the inline `paotui` entry, then retry.
 Uninstall preserves active options and later MCP changes in the restored registration.
 Uninstall refuses before writing if it cannot verify that the restored Claude plugin preserves an inherited value, including an untouched unset option.
 Set explicit values for all settings named in the error, then retry.

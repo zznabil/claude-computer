@@ -358,7 +358,12 @@ test("Claude reads changed skills options without reinstalling and keeps explici
 	const id = "paotui@skills-dir";
 	const settings = path.join(dir, "settings.json");
 	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
-	const originalManifest = '{"name":"paotui","mcpServers":{"paotui":{"command":"old","env":{"PAOTUI_MAX_WIDTH":"803","PAOTUI_MAX_HEIGHT":"805","PAOTUI_IMAGE_MAX_EDGE":"0"}}}}\n';
+	const model = parse(path.join(checkout, ".claude-plugin", "plugin.json"));
+	const originalManifest = JSON.stringify({ name: "paotui", userConfig: { takeover: model.userConfig.takeover }, mcpServers: { paotui: {
+		command: "old", env: {
+			PAOTUI_TAKEOVER: "${user_config.takeover}", PAOTUI_MAX_WIDTH: "803", PAOTUI_MAX_HEIGHT: "805", PAOTUI_IMAGE_MAX_EDGE: "0",
+		},
+	} } }) + "\n";
 	write(manifest, originalManifest);
 	write(path.join(dir, "plugins", "data", "paotui-skills-dir", "settings.json"), '{"takeover":"fallback","max_width":888,"max_height":799}\n');
 	const enabledPlugins = { [id]: true };
@@ -424,9 +429,10 @@ for (const prefix of ["PAOTUI", "COMPUTER"]) test(`Claude keeps later ${prefix} 
 	const original = { name: "paotui", mcpServers: { paotui: { command: "original", env: {
 		CUSTOM_SETTING: "keep", PAOTUI_MAX_HEIGHT: "768", PAOTUI_IMAGE_MAX_EDGE: "0",
 	} }, sibling: { command: "other" } } };
-	write(settings, options);
+	write(settings, '{"enabledPlugins":{"paotui@skills-dir":true}}\n');
 	write(manifest, JSON.stringify(original) + "\n");
 	invoke(["install", "claude"]);
+	write(settings, options);
 	const server = ["mcpServers", "paotui", "env"];
 	const check = expected => {
 		const { takeover, max_width } = probeClaudeSettings(manifest, settings, { ...env, PAOTUI_TAKEOVER: "fallback", PAOTUI_MAX_WIDTH: "888" });
@@ -639,7 +645,7 @@ for (const prefix of ["PAOTUI", "COMPUTER"]) for (const upgrade of [false, true]
 			delete original.mcpServers;
 		}
 		write(manifest, JSON.stringify(original) + "\n");
-		if (mode === "untouched" || mode === "removed" && upgrade) save();
+		if (mode === "explicit" || mode === "untouched" || mode === "removed" && upgrade) save();
 		else save("prefer", 999);
 		const observe = (takeover, width) => {
 			const result = probeClaudeSettings(manifest, settings, {
@@ -709,7 +715,7 @@ test("Claude can restore identical inherited bindings at the same shared launche
 	assert.deepEqual(observe(), expected);
 });
 
-for (const priorInline of [false, true]) test(`Claude ${priorInline ? "retires an older managed inline overlay" : "adopts plugin-local literals in place"}`, t => {
+for (const priorInline of [false, true]) test(`Claude ${priorInline ? "retires an equivalent inline overlay without rewriting the local file" : "adopts plugin-local literals in place"}`, t => {
 	const { configs, env, invoke, temp } = scratch(t);
 	const { dir } = configs.claude;
 	const skills = "paotui@skills-dir";
@@ -726,17 +732,18 @@ for (const priorInline of [false, true]) test(`Claude ${priorInline ? "retires a
 	});
 	delete original.mcpServers;
 	const policy = { enabledPlugins: { [skills]: true }, pluginConfigs: { [skills]: {
-		options: { takeover: "prefer", max_width: 999 },
+		options: priorInline ? { takeover: "refuse", max_width: 777, max_height: 768, image_max_edge: 0 } : { takeover: "prefer", max_width: 999 },
 	} } };
 	write(manifest, JSON.stringify(original) + "\n");
 	write(settings, JSON.stringify(policy));
 	const sibling = { command: "fixture-sibling" };
-	const fileText = win(JSON.stringify({ mcpServers: { paotui: server, sibling } }, null, 2) + "\n");
-	const override = ["mcpServers", "paotui", "env", "PAOTUI_MAX_WIDTH"];
 	if (priorInline) {
 		invoke(["install", "claude"]);
-		write(manifest, editConfig("json", read(manifest), [[override, "705"]]));
+		Object.assign(server, parse(manifest).mcpServers.paotui);
+		Object.assign(server.env, { PAOTUI_TAKEOVER: "refuse", SCOPED_FIXTURE: "keep" });
 	}
+	const fileText = "// Retain this file as written.\r\n" + win(JSON.stringify({ mcpServers: { paotui: server, sibling } }, null, 2) + "\n");
+	const override = ["mcpServers", "paotui", "env", "PAOTUI_MAX_WIDTH"];
 	write(mcp, fileText);
 	const observe = () => {
 		const { takeover, max_width } = probeClaudeSettings(manifest, settings, env, mcp);
@@ -745,7 +752,8 @@ for (const priorInline of [false, true]) test(`Claude ${priorInline ? "retires a
 	assert.deepEqual(observe(), ["refuse", 777]);
 	invoke(["install", "claude"], priorInline ? newerSource(temp, "99.0.0") : undefined);
 	assert.equal(parse(manifest).mcpServers?.paotui, undefined);
-	assert.deepEqual(observe(), ["refuse", priorInline ? 705 : 777]);
+	assert.deepEqual(observe(), ["refuse", 777]);
+	if (priorInline) assert.equal(read(mcp), fileText);
 	if (!priorInline) {
 		write(mcp, editConfig("json", read(mcp), [[override, "705"]]));
 		invoke(["install", "claude"], newerSource(temp, "99.0.0"));
@@ -756,12 +764,153 @@ for (const priorInline of [false, true]) test(`Claude ${priorInline ? "retires a
 	write(settings, editConfig("json", read(settings), [[["language"], "French"]]));
 	invoke(["uninstall", "claude"]);
 	assert.equal(parse(manifest).mcpServers?.paotui, undefined);
-	assert.deepEqual(observe(), ["refuse", 705]);
+	assert.deepEqual(observe(), ["refuse", priorInline ? 777 : 705]);
 	assert.deepEqual(parse(mcp).mcpServers.sibling, sibling);
 	assert.equal(parse(mcp).mcpServers.paotui.env.SCOPED_FIXTURE, "keep");
 	assert.ok(read(mcp).startsWith(comment));
 	assert.deepEqual(parse(settings), { ...policy, language: "French" });
 });
+
+for (const field of ["command", "arguments", "transport", "environment"]) test(`Claude leaves a later local ${field} intact when the policy matches`, t => {
+	const { configs, launcher, invoke, temp, root } = scratch(t);
+	const { dir } = configs.claude;
+	const id = "paotui@skills-dir";
+	const plugin = path.join(dir, "skills", "paotui");
+	const settings = path.join(dir, "settings.json");
+	const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
+	const mcp = path.join(plugin, ".mcp.json");
+	const original = parse(path.join(checkout, ".claude-plugin", "plugin.json"));
+	delete original.mcpServers;
+	write(manifest, JSON.stringify(original) + "\n");
+	write(settings, JSON.stringify({ enabledPlugins: { [id]: true }, pluginConfigs: { [id]: {
+		options: { takeover: "refuse", max_width: 777, max_height: 731, image_max_edge: 800 },
+	} } }));
+	invoke(["install", "claude"]);
+	const server = parse(manifest).mcpServers.paotui;
+	if (field === "command") server.command = "node";
+	if (field === "arguments") server.args = [...server.args, "fixture"];
+	if (field === "transport") Object.assign(server, { type: "http", url: "http://127.0.0.1:9/mcp", headers: { "X-Fixture": "keep" } });
+	if (field === "environment") server.env.PAOTUI_TAKEOVER = "${user_config.takeover}";
+	write(mcp, "// Local comment.\n" + JSON.stringify({ paotui: server, sibling: { command: "other" } }) + "\n");
+	const state = path.join(root, "hosts", readdirSync(path.join(root, "hosts")).find(file => file.startsWith("claude-")));
+	const files = [settings, manifest, mcp, launcher, state, path.join(dir, "rules", "paotui.md"), path.join(plugin, "skills", "paotui", "SKILL.md")];
+	const before = files.map(read);
+	for (const source of [undefined, newerSource(temp, "99.0.0")]) {
+		assert.throws(() => invoke(["install", "claude"], source), /cannot safely retire the inline paotui registration;/);
+		assert.deepEqual(files.map(read), before);
+	}
+	if (field === "transport") {
+		assert.throws(() => invoke(["uninstall", "claude"]), /cannot safely retire the inline paotui registration;/);
+		assert.deepEqual(files.map(read), before);
+	} else {
+		invoke(["uninstall", "claude"]);
+		assert.equal(read(mcp), before[2]);
+		assert.equal(read(settings), before[0]);
+		assert.equal(parse(manifest).mcpServers?.paotui, undefined);
+	}
+});
+
+for (const prefix of ["PAOTUI", "COMPUTER"]) for (const action of ["reinstall", "upgrade", "uninstall"]) for (const reverse of [false, true]) {
+	test(`Claude ${action} refuses ${reverse ? "relaxing the live" : "overwriting the local"} ${prefix} policy before writing`, t => {
+		const { configs, env, root, launcher, invoke, temp } = scratch(t);
+		const { dir } = configs.claude;
+		const id = "paotui@skills-dir";
+		const plugin = path.join(dir, "skills", "paotui");
+		const settings = path.join(dir, "settings.json");
+		const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
+		const mcp = path.join(plugin, ".mcp.json");
+		const options = { takeover: reverse ? "refuse" : "fallback", max_width: reverse ? 777 : 811, max_height: 731, image_max_edge: 800 };
+		const local = { takeover: reverse ? "fallback" : "refuse", max_width: reverse ? 811 : 777, max_height: 731, image_max_edge: 800 };
+		write(manifest, '{"name":"paotui"}\n');
+		write(settings, JSON.stringify({ enabledPlugins: { [id]: true }, pluginConfigs: { [id]: { options } }, language: "French" }));
+		invoke(["install", "claude"]);
+		if (!reverse) write(manifest, editConfig("json", read(manifest), ["takeover", "max_width"].map(key =>
+			[["mcpServers", "paotui", "env", `${prefix}_${key.toUpperCase()}`], String(options[key])])));
+		const envFor = opts => Object.fromEntries(Object.entries(opts).map(([key, value]) => [`PAOTUI_${key.toUpperCase()}`, String(value)]));
+		const sibling = { command: "other" };
+		write(mcp, "// Keep this comment.\n" + JSON.stringify({ mcpServers: {
+			sibling, paotui: { command: process.execPath, args: [path.join(checkout, "server", "index.mjs")], env: envFor(local) },
+		} }) + "\n");
+		const observe = file => {
+			const { takeover, max_width, max_height, image_max_edge } = probeClaudeSettings(manifest, settings, env, file);
+			return { takeover, max_width, max_height, image_max_edge };
+		};
+		assert.deepEqual(observe(), options);
+		const state = path.join(root, "hosts", readdirSync(path.join(root, "hosts")).find(file => file.startsWith("claude-")));
+		const files = [settings, manifest, mcp, launcher, state, path.join(dir, "rules", "paotui.md"), path.join(plugin, "skills", "paotui", "SKILL.md")];
+		const before = files.map(read);
+		const command = action === "uninstall" ? "uninstall" : "install";
+		const source = action === "upgrade" ? newerSource(temp, "99.0.0") : undefined;
+		assert.throws(() => invoke([command, "claude"], source), error =>
+			error.message.includes(manifest) && error.message.includes(mcp) &&
+			/cannot safely retire the inline paotui registration for 'takeover', 'max_width'/.test(error.message));
+		assert.deepEqual(files.map(read), before);
+		assert.deepEqual(observe(), options);
+		write(manifest, editConfig("json", read(manifest), [[["mcpServers", "paotui"], undefined, "delete"]]));
+		invoke([command, "claude"], source);
+		assert.deepEqual(observe(mcp), local);
+		assert.equal(read(settings), before[0]);
+		assert.ok(read(mcp).startsWith("// Keep this comment."));
+		assert.deepEqual(parse(mcp).mcpServers.sibling, sibling);
+		if (action === "uninstall") assert.equal(read(mcp), before[2]);
+	});
+}
+
+for (const prefix of ["PAOTUI", "COMPUTER"]) for (const separate of [false, true]) for (const custom of [true, false]) {
+	test(`Claude ${custom ? "preserves bound custom defaults" : "does not activate unused saved options"} with ${prefix} in ${separate ? ".mcp.json" : "the manifest"}`, t => {
+		const { configs, env, root, invoke, temp } = scratch(t);
+		const { dir } = configs.claude;
+		const id = "paotui@skills-dir";
+		const plugin = path.join(dir, "skills", "paotui");
+		const settings = path.join(dir, "settings.json");
+		const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
+		const mcp = separate ? path.join(plugin, ".mcp.json") : undefined;
+		const model = parse(path.join(checkout, ".claude-plugin", "plugin.json"));
+		const server = model.mcpServers.paotui;
+		server.command = process.execPath;
+		server.args = [path.join(checkout, "server", "index.mjs")];
+		Object.assign(server.env, { PAOTUI_MAX_HEIGHT: "731", PAOTUI_IMAGE_MAX_EDGE: "800" });
+		const values = { takeover: "refuse", max_width: 777 };
+		for (const [key, value] of Object.entries(values)) {
+			if (custom) model.userConfig[key].default = value;
+			else delete server.env[`PAOTUI_${key.toUpperCase()}`];
+		}
+		Object.assign(env, { [`${prefix}_TAKEOVER`]: custom ? "prefer" : "refuse", [`${prefix}_MAX_WIDTH`]: custom ? "999" : "777" });
+		if (mcp) {
+			write(mcp, JSON.stringify({ mcpServers: model.mcpServers }) + "\n");
+			delete model.mcpServers;
+		}
+		write(manifest, JSON.stringify(model) + "\n");
+		const save = options => write(settings, JSON.stringify({
+			enabledPlugins: { [id]: true }, language: "French", ...(options && { pluginConfigs: { [id]: { options } } }),
+		}) + "\n");
+		save(!custom && { takeover: "prefer", max_width: 999 });
+		const observe = () => {
+			const { takeover, max_width } = probeClaudeSettings(manifest, settings, env, mcp);
+			return { takeover, max_width };
+		};
+		assert.deepEqual(observe(), values);
+		const files = [manifest, ...(mcp ? [mcp] : []), settings];
+		if (!custom) {
+			const before = files.map(read);
+			assert.throws(() => invoke(["install", "claude"]), /install would activate unused paotui options 'takeover', 'max_width'/);
+			assert.deepEqual(files.map(read), before);
+			assert.deepEqual(readdirSync(root), []);
+			assert.deepEqual(observe(), values);
+			save();
+		}
+		const before = files.map(read);
+		invoke(["install", "claude"]);
+		assert.deepEqual(observe(), values);
+		invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+		assert.deepEqual(observe(), values);
+		if (!custom) save(values);
+		invoke(["uninstall", "claude"]);
+		assert.deepEqual(observe(), values);
+		assert.equal(parse(settings).language, "French");
+		if (custom) assert.deepEqual(files.map(read), before);
+	});
+}
 
 test("Claude does not restore unsupported skills reset values even when literals mask them", t => {
 	const { configs, env, invoke } = scratch(t);
