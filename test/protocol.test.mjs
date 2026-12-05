@@ -3,7 +3,8 @@
 // guard fails with a native error instead of acting.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -302,22 +303,53 @@ test("call deadline cancels a slow call and the queue recovers", { timeout: 10_0
 	assert.equal(textOf(recovered), tree);
 });
 
-test("npm install is killed at its timeout", async () => {
+test("npm install timeout waits for its process tree to release the data directory", { timeout: 9000 }, async () => {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-install-"));
 	const scratchRoot = path.join(dir, "plugin");
+	const data = path.join(dir, "data");
+	const stopped = path.join(dir, "stopped");
+	const preload = path.join(dir, "install-fixture.mjs");
 	mkdirSync(scratchRoot);
 	cpSync(path.join(root, "server"), path.join(scratchRoot, "server"), { recursive: true });
 	cpSync(path.join(root, "package.json"), path.join(scratchRoot, "package.json"));
-	const s = startServer({ CLAUDE_PLUGIN_DATA: path.join(dir, "data"), PAOTUI_INSTALL_TIMEOUT_MS: "1" }, scratchRoot);
+	// Keep a real child in the data directory, and delay the real Windows kill.
+	// A response that races ahead of taskkill leaves the directory locked.
+	const delayKill = `
+		import { spawnSync } from "node:child_process";
+		import { writeFileSync } from "node:fs";
+		import path from "node:path";
+		await new Promise(resolve => setTimeout(resolve, 350));
+		const command = path.join(process.env.SystemRoot, "System32", "taskkill.exe");
+		const result = spawnSync(command, process.argv.slice(1), { stdio: "ignore", windowsHide: true });
+		if (result.status !== 0) process.exit(1);
+		writeFileSync(${JSON.stringify(stopped)}, "stopped");
+	`;
+	writeFileSync(preload, `
+		import childProcess from "node:child_process";
+		import { syncBuiltinESMExports } from "node:module";
+		const spawn = childProcess.spawn;
+		childProcess.spawn = (command, args, options) => {
+			if (options?.cwd === ${JSON.stringify(data)} && args[0] === "/d")
+				return spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], options);
+			if (command === "taskkill")
+				return spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(delayKill)}, "--", ...args], options);
+			return spawn(command, args, options);
+		};
+		syncBuiltinESMExports();
+	`);
+	const s = startServer({
+		CLAUDE_PLUGIN_DATA: data, PAOTUI_INSTALL_TIMEOUT_MS: "1",
+		NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+	}, scratchRoot);
 	try {
 		await s.init();
 		const r = await s.call("capabilities");
 		assert.match(textOf(r), /^InstallTimeout: npm install of @oh-my-pi\/pi-natives-.* took longer than 1 ms/);
+		assert.ok(existsSync(stopped), "timeout returned before the Windows kill completed");
+		rmSync(data, { recursive: true });
 	} finally {
 		s.close();
-		await new Promise(r => setTimeout(r, 500));
-		// taskkill of the npm tree can release the folder late on Windows (EBUSY): retry.
-		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+		await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 	}
 });
 
