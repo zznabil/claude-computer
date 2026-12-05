@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBundledAddon, unsupportedHost } from "../server/platform.mjs";
 import { applyFiles, FilePlan, json, keyFor } from "./files.mjs";
-import { configRoots, hostWriters, isInstalled, preparePackages, restoreClaudePreferences, sharedPackages, writeOmpStore } from "./hosts.mjs";
+import { checkClaudeInstall, configRoots, hostWriters, isInstalled, prepareClaudeUninstall, preparePackages, sharedPackages, writeOmpStore } from "./hosts.mjs";
 import { launcherScript } from "./launcher.mjs";
 import { collectSettings, migrateSettings } from "./settings.mjs";
 
@@ -89,7 +89,7 @@ function planOmpStore(shared, config, owner, ctx, backups, removing) {
 	return plan.finish(removing);
 }
 
-export function run(args, { env = process.env, log = console.log, source = packageRoot } = {}) {
+export function run(args, { env = process.env, log = console.log, source = packageRoot, cwd = process.cwd() } = {}) {
 	const pkg = JSON.parse(readFileSync(path.join(source, "package.json"), "utf8"));
 	const { version } = pkg;
 	if (args.length === 0 || ["--help", "-h", "help"].includes(args[0])) return log(usage(version));
@@ -106,6 +106,9 @@ export function run(args, { env = process.env, log = console.log, source = packa
 
 	const removing = command === "uninstall";
 	if (removing && !existsSync(root)) return log(`${selected[0]}: no managed installation found`);
+	const scopeFor = (host, config) => path.join(root, "hosts", `${host}-${keyFor(config.anchor)}.json`);
+	// An unmanaged Claude registration must not even create the shared install directory.
+	if (!removing && selected.includes("claude")) checkClaudeInstall(new FilePlan(scopeFor("claude", configs.claude)), configs.claude, cwd);
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	const lock = path.join(root, ".installer-lock");
 	try {
@@ -123,18 +126,18 @@ export function run(args, { env = process.env, log = console.log, source = packa
 		const hasSharedSettings = !removing && existsSync(settings);
 		const sources = new Set();
 		const guidance = removing ? null : readFileSync(path.join(source, "rules", "AGENTS.md"), "utf8").replaceAll("\r\n", "\n");
-		const context = { root, source, version, guidance, node: process.execPath, launcher: path.join(root, "launch.mjs") };
+		const context = { root, source, version, guidance, cwd, node: process.execPath, launcher: path.join(root, "launch.mjs") };
 		if (!removing) preparePackages(context);
 		const plans = selected.map(host => {
 			const config = configs[host];
-			const scope = path.join(root, "hosts", `${host}-${keyFor(config.anchor)}.json`);
+			const scope = scopeFor(host, config);
 			// Hermes loads YAML with PyYAML, including YAML 1.1 boolean values.
 			const plan = new FilePlan(scope, path.join(backups, host), host === "hermes" ? "1.1" : undefined);
 			const hostContext = !removing && (!hasSharedSettings || !plan.history.size) ? {
 				...context,
 				collectSettings: (overrides, file) => collectSettings(sources, env, home, overrides, file),
 			} : context;
-			if (removing && host === "claude") restoreClaudePreferences(plan, config, { home, sharedSettings: settings });
+			if (removing && host === "claude") prepareClaudeUninstall(plan, config);
 			const exclusiveNotes = removing ? [] : hostWriters[host](plan, config, hostContext, exclusive);
 			const entries = plan.finish(removing);
 			if (host === "omp") entries.push(...planOmpStore(shared, config, path.basename(scope), context, backups, removing));

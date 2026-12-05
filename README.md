@@ -24,16 +24,18 @@ Run `npm install` first if you use a checkout. Name hosts to install only for th
 
 | Host | Registration and guidance | `--exclusive` disables |
 | --- | --- | --- |
-| Claude Code (`claude`) | User skills-directory plugin, MCP server and rules | Not applicable |
+| Claude Code (`claude`) | User skills-directory plugin, MCP server and rules; requires no existing unmanaged paotui registration | Not applicable |
 | Antigravity CLI (`agy`) | User plugin with MCP server and rules | Not applicable |
 | Codex (`codex`) | Local marketplace plugin, skill and TOML MCP registration | Both OpenAI-bundled computer-use plugins |
 | oh-my-pi (`omp`) | User plugin with skill and three TTSR rules, plus MCP registration | `computer.enabled` |
 | OpenCode 1 and 2 (`opencode`) | Local plugin with guidance and JSONC MCP registration | Not applicable |
 | Hermes (`hermes`) | User plugin with skill and YAML MCP registration | `computer_use` on all platforms |
 
-Install updates an existing direct Claude Code or Antigravity `paotui` server in place. Claude Code gains a personal skill and rules. Antigravity gains plugin rules. Neither gains a second server, so existing permission rules still apply.
+Install updates an existing direct Antigravity `paotui` server in place and adds plugin rules without changing its permission namespace.
 
 If install reports a duplicate, remove the unwanted registration and retry.
+
+For Claude Code, remove the existing MCP registration from its named scope before installing, or keep using the native plugin. The installer does not change existing Claude Code registrations it did not create.
 
 ```powershell
 npx --offline paotui install codex omp hermes --exclusive
@@ -42,26 +44,9 @@ npx --offline paotui uninstall omp
 
 Install and upgrade leave disabled servers disabled. If `--exclusive` refuses a disabled server, rerun without `--exclusive` to keep its existing tool access.
 
-The installer carries forward Claude Code plugin settings without enabling a disabled plugin. If both identities are disabled, the replacement stays disabled and the old preference no longer blocks it.
-
-After adoption, use `claude plugin enable paotui@skills-dir` to enable the replacement.
-
-If both Claude Code plugin identities compete, remove the unwanted preference and retry.
-
-Adoption keeps the active plugin’s options. If neither plugin is active and their saved options conflict, align or remove one saved option and retry.
-Adoption keeps defaults that the original MCP server uses. If install names unused saved options, remove those options from the named Claude settings and retry.
-
 Restart Claude Code after changing plugin options. Explicit MCP environment overrides take precedence. Otherwise, an unset option uses inherited environment values, then shared paotui settings.
-An existing `COMPUTER_*` binding keeps its original priority: the matching `PAOTUI_*` value takes precedence.
 
 In Claude’s plugin configuration, set any numeric option to `-1` to clear its override. Select `saved` to clear the takeover override.
-
-Install keeps the Claude plugin’s MCP registration in its manifest or plugin-local `.mcp.json`.
-Install and uninstall leave both files unchanged if they cannot verify the policy of the server that would take over, including its timeout settings.
-Keep the intended policy in `.mcp.json`, remove the inline `paotui` entry, then retry.
-Uninstall preserves active options and later MCP changes in the restored registration.
-Uninstall refuses before writing if it cannot verify that the restored Claude plugin preserves an inherited value, including an untouched unset option.
-Set explicit values for all settings named in the error, then retry.
 
 If Hermes reports a shared YAML value it cannot safely edit, expand the indicated alias or merge into explicit values and retry.
 
