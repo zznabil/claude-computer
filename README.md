@@ -20,7 +20,7 @@ Extract a [release archive](https://github.com/zznabil/paotui/releases/latest), 
 npx --offline paotui install --all
 ```
 
-Run `npm install` first if you use a checkout. Name hosts to install only for those hosts, even if the installer does not detect them.
+Run `npm install` first if you use a checkout. Name hosts to install only for those hosts. Claude Code is skipped if `claude` is not on `PATH`.
 
 | Host | Registration and guidance | `--exclusive` disables |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Install updates an existing direct Antigravity `paotui` server in place and adds
 
 If install reports a duplicate, remove the unwanted registration and retry.
 
-For Claude Code, remove the existing MCP registration from its named scope before installing, or keep using the native plugin. The installer does not change existing Claude Code registrations it did not create.
+For Claude Code, follow the refusal's removal instructions and retry, or keep using the existing plugin. The installer does not change Claude Code registrations it did not create.
 
 ```powershell
 npx --offline paotui install codex omp hermes --exclusive

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -21,7 +21,7 @@ const parse = (file, format = "json") => {
 };
 const win = text => text.replaceAll("\n", "\r\n");
 
-function scratch(t) {
+function scratch(t, withClaude = true) {
 	const temp = mkdtempSync(path.join(os.tmpdir(), "paotui installer "));
 	t.after(() => rmSync(temp, { recursive: true, force: true }));
 	const home = path.join(temp, "Scratch Home");
@@ -36,6 +36,13 @@ function scratch(t) {
 		TEMP: temp, TMP: temp, PATH: path.join(temp, "bin"), PATHEXT: ".EXE;.CMD",
 		npm_config_offline: "true",
 	};
+	const inventory = path.join(temp, "plugin inventory.json");
+	if (withClaude) write(path.join(env.PATH, "claude.cmd"), win([
+		"@echo off",
+		'if not "%*"=="plugin list --json" exit /b 1',
+		`if exist "${inventory}" (type "${inventory}") else (echo [])`,
+		"",
+	].join("\n")));
 	const root = path.join(env.LOCALAPPDATA, "paotui");
 	const launcher = path.join(root, "launch.mjs");
 	const configs = configRoots(env, home);
@@ -44,7 +51,7 @@ function scratch(t) {
 		run(args, { env, source, cwd, log: line => output.push(line) });
 		return output;
 	};
-	return { temp, env, root, launcher, configs, invoke };
+	return { temp, env, root, launcher, configs, invoke, inventory };
 }
 
 function fixtureConfigs(configs) {
@@ -199,11 +206,24 @@ test("shared installer wires six hosts, upgrades one launcher and restores only 
 });
 
 test("installer detects Windows command aliases and leaves unselected hosts alone", t => {
-	const { env, configs, invoke } = scratch(t);
+	const { env, configs, invoke } = scratch(t, false);
 	write(path.join(env.PATH, "opencode2.cmd"), "@exit /b 0\n");
 	assert.match(invoke(["install"])[0], /^opencode: installed/);
 	assert.ok(existsSync(configs.opencode.file));
 	for (const [host, config] of Object.entries(configs)) if (host !== "opencode") assert.ok(!existsSync(config.dir));
+});
+
+test("A Claude configuration without the CLI is not detected or changed", t => {
+	const { root, configs, invoke } = scratch(t, false);
+	const settings = path.join(configs.claude.dir, "settings.json");
+	const original = '{"language":"French"}\n';
+	write(settings, original);
+	assert.deepEqual(invoke(["install", "claude"]), ["claude: not detected (Claude CLI not found on PATH)"]);
+	assert.throws(() => invoke(["install", "--all"]), /No supported hosts detected/);
+	assert.equal(read(settings), original);
+	assert.ok(!existsSync(root));
+	assert.match(invoke(["install", "claude", "hermes"])[1], /^hermes: installed/);
+	assert.equal(read(settings), original);
 });
 
 test("Claude refuses the direct legacy policy reproducer before changing any host", t => {
@@ -229,20 +249,24 @@ test("Claude refuses the direct legacy policy reproducer before changing any hos
 	assert.ok(!existsSync(configs.omp.dir));
 });
 
-for (const scope of ["local", "project", "known project", "inline", "plugin-local", "flat plugin-local", "referenced", "native"]) {
+for (const scope of ["local", "project", "known project", "known ancestor", "inline", "alternate skills", "plugin identity",
+	"plugin-local", "flat plugin-local", "string reference", "array reference", "native"]) {
 	test(`Claude refuses a foreign ${scope} registration without writing`, t => {
-		const { configs, root, invoke, temp } = scratch(t);
+		const { configs, root, invoke, temp, inventory } = scratch(t);
 		const { dir, file } = configs.claude;
-		const plugin = path.join(dir, "skills", "paotui");
+		const skills = path.join(dir, "skills");
+		const plugin = path.join(skills, scope === "alternate skills" ? "zz-desktop" : "paotui");
 		const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
 		const settings = path.join(dir, "settings.json");
 		const project = path.join(temp, "Test Project");
-		const cwd = scope === "known project" ? temp : path.join(project, "nested");
-		mkdirSync(cwd, { recursive: true });
+		const known = scope === "known project" || scope === "known ancestor";
+		const nested = path.join(project, "nested");
+		const cwd = known ? temp : nested;
+		mkdirSync(nested, { recursive: true });
 		const mcpServers = { paotui: { type: "http", url: "http://127.0.0.1:9/mcp" }, sibling: { command: "keep" } };
 		const files = new Map([[settings, '{"enabledPlugins":{"paotui@paotui":false,"paotui@skills-dir":false}}\n']]);
 		const record = (file, value) => files.set(file, win(JSON.stringify(value, null, 2) + "\n"));
-		let source, remedy;
+		let source, remedy = `move "${plugin}" outside "${skills}"`;
 		switch (scope) {
 			case "local":
 				source = file;
@@ -251,40 +275,56 @@ for (const scope of ["local", "project", "known project", "inline", "plugin-loca
 				break;
 			case "project":
 			case "known project":
+			case "known ancestor":
 				source = path.join(project, ".mcp.json");
-				if (scope === "known project") record(file, { projects: { [project]: {} } });
+				if (known) record(file, { projects: { [scope === "known ancestor" ? nested : project]: {}, [path.join(temp, "stale")]: {} } });
 				record(source, { mcpServers });
-				remedy = "claude mcp remove paotui -s project";
+				remedy = `from "${project}", run claude mcp remove paotui -s project`;
 				break;
 			case "inline":
+			case "alternate skills":
+			case "plugin identity":
 				source = manifest;
-				record(source, { name: "paotui", mcpServers });
+				record(source, { name: "paotui", ...(scope !== "plugin identity" && { mcpServers }) });
 				break;
 			case "plugin-local":
 			case "flat plugin-local":
 				source = path.join(plugin, ".mcp.json");
 				record(source, scope === "plugin-local" ? { mcpServers } : mcpServers);
 				break;
-			case "referenced":
-				source = path.join(plugin, "additional.json");
-				record(manifest, { name: "paotui", mcpServers: [{ unrelated: { command: "keep" } }, "./additional.json"] });
+			case "string reference":
+			case "array reference": {
+				source = path.join(plugin, "local-servers.json");
+				const reference = "./local-servers.json";
+				record(manifest, { name: "paotui", mcpServers: scope === "string reference" ? reference : [{ unrelated: { command: "keep" } }, reference] });
+				remedy += " to remove the active manifest reference and its server together";
 				record(source, { mcpServers });
 				break;
+			}
 			case "native": {
 				const native = registerClaudeMarketplace(dir, read(path.join(checkout, ".claude-plugin", "plugin.json")));
 				source = path.join(dir, "plugins", "installed_plugins.json");
 				files.set(source, read(source));
 				files.set(native, read(native));
-				remedy = 'uninstall the native plugin "paotui@paotui"';
+				write(inventory, JSON.stringify([{ id: "paotui@paotui", scope: "user", enabled: false, installPath: path.dirname(path.dirname(native)) }]));
+				remedy = 'claude plugin uninstall "paotui@paotui" --scope user';
 				break;
 			}
 		}
 		for (const [file, text] of files) write(file, text);
 		assert.throws(() => invoke(["install", "claude"], undefined, cwd), error =>
-			error.message.includes(source) && error.message.includes(remedy ?? "remove the paotui MCP entry") &&
+			error.message.includes(source) && error.message.includes(remedy) &&
 			error.message.includes("rerun install"));
 		for (const [file, text] of files) assert.equal(read(file), text, file);
 		assert.ok(!existsSync(root));
+		if (scope === "alternate skills" || scope === "plugin identity" || scope.endsWith(" reference")) {
+			const saved = path.join(temp, "saved plugin");
+			renameSync(plugin, saved);
+			for (const [file, text] of files) {
+				if (file.startsWith(plugin + path.sep)) assert.equal(read(path.join(saved, path.relative(plugin, file))), text);
+			}
+			assert.match(invoke(["install", "claude"], undefined, cwd)[0], /^claude: installed/);
+		}
 	});
 }
 
@@ -344,9 +384,7 @@ for (const prefix of ["PAOTUI", "COMPUTER"]) test(`Claude keeps later ${prefix} 
 	const settings = path.join(dir, "settings.json");
 	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
 	const options = '{"enabledPlugins":{"paotui@skills-dir":true},"pluginConfigs":{"paotui@skills-dir":{"options":{"takeover":"prefer","max_width":999}}}}\n';
-	const original = '{"name":"paotui","mcpServers":{"sibling":{"command":"other"}}}\n';
 	write(settings, options);
-	write(manifest, original);
 	invoke(["install", "claude"]);
 	const check = expected => {
 		const live = probeClaudeSettings(manifest, settings, { ...env, PAOTUI_TAKEOVER: "fallback", PAOTUI_MAX_WIDTH: "888" });
@@ -368,7 +406,7 @@ for (const prefix of ["PAOTUI", "COMPUTER"]) test(`Claude keeps later ${prefix} 
 	invoke(["install", "claude"], upgrade);
 	check(["prefer", 999, 120000, 30000, 600000]);
 	invoke(["uninstall", "claude"]);
-	assert.equal(read(manifest), original);
+	assert.ok(!existsSync(manifest));
 	assert.equal(read(settings), options);
 });
 
@@ -421,6 +459,51 @@ for (const [label, upgrade, comment] of [
 		assert.deepEqual(readdirSync(path.join(root, "hosts")), []);
 	});
 }
+
+test("Claude uninstall keeps foreign registration records and removes only its own files", t => {
+	const { configs, env, root, invoke } = scratch(t);
+	const { dir, file } = configs.claude;
+	const settings = path.join(dir, "settings.json");
+	const plugin = path.join(dir, "skills", "paotui");
+	invoke(["install", "claude"]);
+	const hosts = path.join(root, "hosts");
+	const state = path.join(hosts, readdirSync(hosts).find(name => name.startsWith("claude-")));
+	const prior = JSON.parse(read(state));
+	const before = '{"mcpServers":{"paotui":{"command":"previous","env":{"PAOTUI_TAKEOVER":"prefer"}}}}\n';
+	const after = '{"mcpServers":{"paotui":{"command":"foreign","env":{"PAOTUI_TAKEOVER":"refuse"}},"other":{"command":"keep"}}}\n';
+	const foreign = [file, { format: "json", before, after, backup: "retained-backup" }];
+	write(state, JSON.stringify([...prior, foreign]));
+	write(file, after);
+	write(settings, win(JSON.stringify(parse(settings), null, 4) + "\n"));
+	rmSync(path.join(env.PATH, "claude.cmd"));
+
+	assert.match(invoke(["uninstall", "claude"])[0], /uninstalled; restored managed edits/);
+	assert.equal(read(file), after);
+	assert.deepEqual(JSON.parse(read(state)), [foreign]);
+	for (const managed of [settings, path.join(plugin, ".claude-plugin", "plugin.json"), path.join(plugin, "skills", "paotui", "SKILL.md"),
+		path.join(dir, "rules", "paotui.md")]) assert.ok(!existsSync(managed), managed);
+	assert.match(invoke(["uninstall", "claude"])[0], /no managed installation found/);
+	assert.deepEqual(JSON.parse(read(state)), [foreign]);
+	assert.equal(read(file), after);
+});
+
+test("Claude uninstall leaves pre-existing plugin history alone", t => {
+	const { configs, root, invoke } = scratch(t);
+	const dir = configs.claude.dir;
+	const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+	invoke(["install", "claude"]);
+	const hosts = path.join(root, "hosts");
+	const state = path.join(hosts, readdirSync(hosts).find(name => name.startsWith("claude-")));
+	const current = read(manifest);
+	const entries = JSON.parse(read(state));
+	const record = entries.find(([file]) => file === manifest)[1];
+	record.before = '{"name":"paotui","mcpServers":"./local-servers.json"}\n';
+	write(state, JSON.stringify(entries));
+	const history = read(state);
+	assert.match(invoke(["uninstall", "claude"])[0], /no managed installation found/);
+	assert.equal(read(manifest), current);
+	assert.equal(read(state), history);
+});
 
 test("Claude refuses even a copy of its own launcher registration in an unowned config", t => {
 	const { configs, env, root, invoke, temp } = scratch(t);

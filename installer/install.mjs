@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBundledAddon, unsupportedHost } from "../server/platform.mjs";
+import { listClaudePlugins } from "./claude-cli.mjs";
 import { applyFiles, FilePlan, json, keyFor } from "./files.mjs";
-import { checkClaudeInstall, configRoots, finishClaudeUninstall, hostWriters, isInstalled, preparePackages, sharedPackages, writeOmpStore } from "./hosts.mjs";
+import { checkClaudeInstall, configRoots, finishClaudeUninstall, hostExecutable, hostWriters, isInstalled, preparePackages, sharedPackages, writeOmpStore } from "./hosts.mjs";
 import { launcherScript } from "./launcher.mjs";
 import { collectSettings, migrateSettings } from "./settings.mjs";
 
@@ -18,8 +19,9 @@ Usage:
   paotui uninstall <host>
 
 Hosts: ${hosts.join(", ")}
-Without host names, install selects the detected hosts. Run install from a newer
-release to update the shared server. Restart host sessions to load the update.`;
+Without host names, install selects the detected hosts. Claude Code requires
+its CLI on PATH. Run install from a newer release to update the shared server.
+Restart host sessions to load the update.`;
 
 function parseArgs(args) {
 	const [command, ...rest] = args;
@@ -101,14 +103,26 @@ export function run(args, { env = process.env, log = console.log, source = packa
 	const local = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
 	const root = path.resolve(env.PAOTUI_INSTALL_DIR || path.join(local, "paotui"));
 	const configs = configRoots(env, home);
-	const selected = names.length ? names : hosts.filter(host => isInstalled(host, configs[host], env));
-	if (!selected.length) throw new Error(`No supported hosts detected; choose ${hosts.join(", ")} explicitly to preconfigure one`);
-
 	const removing = command === "uninstall";
+	const claude = !removing && (!names.length || names.includes("claude")) ? hostExecutable("claude", env) : undefined;
+	const selected = names.length ? names.filter(host => host !== "claude" || removing || claude)
+		: hosts.filter(host => host === "claude" ? claude : isInstalled(host, configs[host], env));
+	if (!removing && names.includes("claude") && !claude) log("claude: not detected (Claude CLI not found on PATH)");
+	if (!selected.length) {
+		if (names.length) return;
+		throw new Error(`No supported hosts detected; install the Claude CLI or choose ${hosts.filter(host => host !== "claude").join(", ")} explicitly`);
+	}
 	if (removing && !existsSync(root)) return log(`${selected[0]}: no managed installation found`);
 	const scopeFor = (host, config) => path.join(root, "hosts", `${host}-${keyFor(config.anchor)}.json`);
 	// An unmanaged Claude registration must not even create the shared install directory.
-	if (!removing && selected.includes("claude")) checkClaudeInstall(new FilePlan(scopeFor("claude", configs.claude)), configs.claude, cwd);
+	let claudePlugins;
+	if (claude) {
+		const config = configs.claude;
+		const preflight = new FilePlan(scopeFor("claude", config));
+		const settings = preflight.value(path.join(config.dir, "settings.json"), "json");
+		claudePlugins = listClaudePlugins(claude, config.dir, settings.enabledPlugins, env);
+		checkClaudeInstall(preflight, config, cwd, claudePlugins);
+	}
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	const lock = path.join(root, ".installer-lock");
 	try {
@@ -126,7 +140,7 @@ export function run(args, { env = process.env, log = console.log, source = packa
 		const hasSharedSettings = !removing && existsSync(settings);
 		const sources = new Set();
 		const guidance = removing ? null : readFileSync(path.join(source, "rules", "AGENTS.md"), "utf8").replaceAll("\r\n", "\n");
-		const context = { root, source, version, guidance, cwd, node: process.execPath, launcher: path.join(root, "launch.mjs") };
+		const context = { root, source, version, guidance, cwd, claudePlugins, node: process.execPath, launcher: path.join(root, "launch.mjs") };
 		if (!removing) preparePackages(context);
 		const plans = selected.map(host => {
 			const config = configs[host];
