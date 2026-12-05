@@ -7,7 +7,7 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +59,17 @@ async function stopNpm(child) {
 	}
 }
 
+function installDirReleased(dir) {
+	try {
+		const real = realpathSync.native(dir);
+		// A same-path rename checks Windows delete sharing without moving install data.
+		renameSync(real, real);
+		return true;
+	} catch (error) {
+		return error.code === "ENOENT";
+	}
+}
+
 function npmInstall(dir, log) {
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(
@@ -81,7 +92,11 @@ function npmInstall(dir, log) {
 			try {
 				if (child.pid) await stopNpm(child);
 			} catch (cause) {
-				reject(new Error(`${message}; could not stop the npm process tree (${cause.message}); stop the stalled install before retrying`, { cause }));
+				const exited = child.exitCode !== null || child.signalCode !== null;
+				const next = exited && installDirReleased(dir)
+					? "check the network and retry"
+					: "check whether the npm install is still running and stop it if needed before retrying";
+				reject(new Error(`${message}; ${cause.message}; ${next}`, { cause }));
 				return;
 			}
 			reject(new Error(`${message}; check the network and retry`));
