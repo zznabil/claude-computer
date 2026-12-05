@@ -637,6 +637,34 @@ test("#4 element_press still fails when nothing opened, and ignores other proces
 	await assert.rejects(start("element_press", { ref: "e1" }), /Timeout: element_press did not finish within 150 ms/);
 });
 
+test("element_press delivers every press alias through the Windows default action", async () => {
+	let presses = 0;
+	impl.axPerform = async (_ref, action) => {
+		if (action !== "press") throw new Error(`AxFailed: unsupported UI Automation action '${action}'`);
+		presses++;
+	};
+	const aliases = ["AXInvoke", "AXPress", "invoke", "press", "  aXiNvOkE  "];
+	for (const action of aliases) assert.match(await run("element_press", { ref: "e1", action }), /performed on e1/);
+	assert.equal(presses, aliases.length);
+});
+
+test("element_press refuses unknown actions before native access and preserves specific actions", async () => {
+	for (const action of ["", "  ", "AX", "zoom", "constructor"]) {
+		await assert.rejects(start("element_press", { ref: "e1", action }),
+			/^Error: InvalidArguments: unsupported action .*; valid actions: press, toggle, expand, collapse, select, scrollintoview; nothing was sent$/);
+	}
+	assert.equal(sessions.length, 0);
+
+	const completed = [];
+	const actions = ["toggle", "expand", "collapse", "select", "scrollintoview"];
+	impl.axPerform = async (_ref, action) => {
+		if (!actions.includes(action)) throw new Error(`AxFailed: unsupported UI Automation action '${action}'`);
+		completed.push(action);
+	};
+	for (const action of actions) await run("element_press", { ref: "e1", action });
+	assert.deepEqual(completed, actions);
+});
+
 // ---------- #10: window id spellings ----------
 test("#10 a window:<id> target is the bare id, and raise_window takes target as an alias of id", async () => {
 	impl.capture = async () => ({ target: "5", width: 2, height: 2, sourceWidth: 2, sourceHeight: 2, coordinateWidth: 2, coordinateHeight: 2, data: new Uint8Array() });

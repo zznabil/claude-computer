@@ -97,6 +97,7 @@ Each image has a short `Caption:` line in a text block. Full screenshot and `obs
 - **Image cost** appears with each image as an area-based Claude-style estimate (`width × height / 750`). Actual billing varies by model. For a smaller verification frame, use `detail: "low"` on `screenshot` or `observe`. It bounds the image to 1024×576 and preserves its aspect ratio. Follow a low-detail full frame with `changes: true` to reuse its size. Use `detail: "full"` to restore normal bounds.
 - **Coordinates**: pointer `x,y` are pixels in the **latest full screenshot of the same target**. Zoom (`region`) never changes that frame. AX bounds and `ax_element_at` use global desktop coordinates. To click in window-local coordinates, pass `frame: "window"` with pixels from the window's top-left corner (an `ax_find` bound minus the window's `x,y`). This preserves the current capture bounds and `changes: true` baseline. If a frame is needed, the server uses the last requested bounds or the defaults.
 - **Small conveniences**: a `target` may be written `window:<id>`; `raise_window` takes `target` as well as `id`; `type_text` presses Tab for `\t` and Enter for `\n`; `ax_find` lists exact title/value matches first, and `exact: true` keeps only those.
+- **Element actions**: `AXInvoke`, `AXPress`, `invoke`, and `press` all use the default action. Other Windows actions are `toggle`, `expand`, `collapse`, `select`, and `scrollintoview`.
 
 </details>
 

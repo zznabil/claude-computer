@@ -221,6 +221,8 @@ test("#20 hidden tab Close refuses without sending input or taking focus", async
 		for (const [args, cause] of [
 			[{ ref: "e1" }, /has empty bounds/],
 			[{ ref: "e2", action: "invoke" }, /has empty bounds/],
+			[{ ref: "e2", action: "AXInvoke" }, /has empty bounds/],
+			[{ ref: "e3", action: "AXPress" }, /is offscreen/],
 			[{ ref: "e3", action: "press" }, /is offscreen/],
 		]) {
 			await assert.rejects(invoke("element_press", args), error => {

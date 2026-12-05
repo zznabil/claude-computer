@@ -215,9 +215,12 @@ function refuse(call, effect, route = "Use a window target, an element action, o
 	);
 }
 
-/** Match the Windows action aliases for guards without changing the native action. */
+const ELEMENT_ACTIONS = ["press", "toggle", "expand", "collapse", "select", "scrollintoview"];
+const ELEMENT_ACTION_NAMES = ELEMENT_ACTIONS.join(", ");
+
 function actionKey(action) {
-	return action.trim().toLowerCase().replace(/^ax/, "");
+	const key = action.trim().toLowerCase().replace(/^ax/, "");
+	return key === "invoke" ? "press" : key;
 }
 
 /** omp's valueText: a number that cannot be written exactly as plain decimal text is refused. */
@@ -1863,20 +1866,24 @@ const TOOLS = [
 		"element_press",
 		"Press element",
 		'Perform an accessibility action on an element: default "press"; see ax_element for other actions. When a control requires the foreground, the server takes over if its setting allows.',
-		obj({ ref: REF, action: str('Action name (default "press").') }, ["ref"]),
+		obj({ ref: REF, action: str(`Windows actions: ${ELEMENT_ACTION_NAMES}. AXInvoke, AXPress and invoke mean press (the default).`) }, ["ref"]),
 		ACT,
 		async (a, ctx) => {
+			const action = a.action ?? "press";
+			const key = actionKey(action);
+			const refuseRaise = TAKEOVER === "refuse" && key === "raise";
+			if (!refuseRaise && !ELEMENT_ACTIONS.includes(key)) {
+				const route = key === "raise" ? "; use raise_window to bring a window forward" : "";
+				throw new Error(`InvalidArguments: unsupported action ${JSON.stringify(action)}; valid actions: ${ELEMENT_ACTION_NAMES}${route}; nothing was sent`);
+			}
 			const s = await getSession(ctx);
 			checkEscape(s);
-			const action = a.action ?? "press";
-			if (!action.trim()) throw new Error("InvalidArguments: action must be non-empty; nothing was sent");
-			const key = actionKey(action);
-			if (TAKEOVER === "refuse" && key === "raise")
+			if (refuseRaise)
 				refuse(`element_press(${JSON.stringify(action)})`, "bring the window's application to the front", "Background input reaches covered windows, so no raise is needed.");
 			const attributes = await s.axAttributes(a.ref);
 			const framework = axAttribute(attributes, "FrameworkId");
 			const gecko = framework === "STRING(Gecko)";
-			const activate = key === "press" || key === "invoke";
+			const activate = key === "press";
 			let browser;
 			if (gecko) {
 				const node = await enabledBrowserNode(s, a.ref, attributes, GECKO_DISABLED);
@@ -1887,7 +1894,7 @@ const TOOLS = [
 			const prepare = browser ? windows => requireGeckoForeground(browser, "press", windows)
 				: activate && isChromiumTabClose(attributes) ? prepareTabClose(s, a.ref) : undefined;
 			const lines = await watchAction(ctx, s, `${action} performed on ${a.ref}`, target,
-				() => s.axPerform(a.ref, action), prepare);
+				() => s.axPerform(a.ref, key), prepare);
 			if (!lines.includes(RECYCLED)) lines.push("Verify with a fresh read.");
 			return [text(lines.join("\n"))];
 		},
