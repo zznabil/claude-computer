@@ -303,7 +303,9 @@ test("call deadline cancels a slow call and the queue recovers", { timeout: 10_0
 	assert.equal(textOf(recovered), tree);
 });
 
-test("npm install timeout waits for its process tree to release the data directory", { timeout: 9000 }, async () => {
+for (const npmExits of [false, true]) test(npmExits
+	? "npm install timeout offers retry when npm exits before taskkill reports failure"
+	: "npm install timeout waits for its process tree to release the data directory", { timeout: 9000 }, async () => {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-install-"));
 	const scratchRoot = path.join(dir, "plugin");
 	const data = path.join(dir, "data");
@@ -328,11 +330,28 @@ test("npm install timeout waits for its process tree to release the data directo
 		import childProcess from "node:child_process";
 		import { syncBuiltinESMExports } from "node:module";
 		const spawn = childProcess.spawn;
+		let npm;
 		childProcess.spawn = (command, args, options) => {
-			if (options?.cwd === ${JSON.stringify(data)} && args[0] === "/d")
+			if (options?.cwd === ${JSON.stringify(data)} && args[0] === "/d") {
+				if (${npmExits}) {
+					npm = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+						...options, stdio: ["pipe", process.stderr, process.stderr],
+					});
+					return npm;
+				}
 				return spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], options);
-			if (command === "taskkill")
+			}
+			if (command === "taskkill") {
+				if (${npmExits}) {
+					const helper = spawn(process.execPath, ["-e", 'process.stdin.once("end", () => process.exitCode = 128); process.stdin.resume()'], {
+						...options, stdio: ["pipe", "ignore", "ignore"],
+					});
+					npm.once("close", () => helper.stdin.end());
+					npm.stdin.end();
+					return helper;
+				}
 				return spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(delayKill)}, "--", ...args], options);
+			}
 			return spawn(command, args, options);
 		};
 		syncBuiltinESMExports();
@@ -345,7 +364,8 @@ test("npm install timeout waits for its process tree to release the data directo
 		await s.init();
 		const r = await s.call("capabilities");
 		assert.match(textOf(r), /^InstallTimeout: npm install of @oh-my-pi\/pi-natives-.* took longer than 1 ms/);
-		assert.ok(existsSync(stopped), "timeout returned before the Windows kill completed");
+		if (npmExits) assert.match(textOf(r), /; taskkill exited with code 128; check the network and retry$/);
+		else assert.ok(existsSync(stopped), "timeout returned before the Windows kill completed");
 		rmSync(data, { recursive: true });
 	} finally {
 		s.close();
