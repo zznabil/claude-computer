@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { findBundledAddon, unsupportedHost } from "../server/platform.mjs";
 import { applyFiles, FilePlan, json, keyFor } from "./files.mjs";
 import { configRoots, hostWriters, isInstalled, preparePackages, restoreClaudePreferences, sharedPackages, writeOmpStore } from "./hosts.mjs";
+import { launcherScript } from "./launcher.mjs";
 import { collectSettings, migrateSettings } from "./settings.mjs";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -145,7 +146,7 @@ export function run(args, { env = process.env, log = console.log, source = packa
 			const addon = stageAddon(root, source, leaf, pkg.optionalDependencies[leaf]);
 			const release = stageRelease(root, source, version);
 			sharedPackages(shared, context);
-			shared.text(context.launcher, `import { fileURLToPath } from "node:url";\nprocess.env.PAOTUI_DATA_DIR = fileURLToPath(new URL("./data/", import.meta.url));\nprocess.env.PAOTUI_NATIVE_FILE = fileURLToPath(new URL("./${addon}", import.meta.url));\nawait import(${JSON.stringify(`./versions/${release}/server/index.mjs`)});\n`);
+			shared.text(context.launcher, launcherScript(addon, release));
 		}
 		const saved = applyFiles([...migration.finish(), ...shared.finish(), ...plans.flatMap(plan => plan.entries)]);
 		for (const { host, exclusiveNotes, entries } of plans) {
