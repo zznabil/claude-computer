@@ -338,7 +338,8 @@ export class FilePlan {
 				if (this.directoryClaim) state.claim = { ...this.directoryClaim, history: this.history };
 			}
 		}
-		return [...this.files.values()].filter(entry => entry.before.text !== entry.after).map(entry => ({
+		// Applying a claim fills in the new identity, so its provisional state bytes may still match.
+		return [...this.files.values()].filter(entry => entry.claim || entry.before.text !== entry.after).map(entry => ({
 			...entry,
 			backup: this.backupDir && entry.file !== this.stateFile && entry.before.text !== null ? this.backupFor(entry.file) : null,
 		}));

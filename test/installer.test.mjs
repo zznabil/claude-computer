@@ -386,6 +386,33 @@ for (const name of ["paotui", "Paotui"]) test(`Claude will not activate an unown
 	assert.deepEqual(files.map(name => read(path.join(saved, name))), before.map(([text]) => text));
 });
 
+for (const reference of ["string", "array"]) test(`Claude names the ${reference} reference in an occupied destination`, t => {
+	const { configs, root, temp, invoke } = scratch(t);
+	const skills = path.join(configs.claude.dir, "skills");
+	const plugin = path.join(skills, "paotui");
+	const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
+	const source = path.join(plugin, "local-servers.json");
+	const definition = "./local-servers.json";
+	const configsBefore = new Map([
+		[manifest, JSON.stringify({ name: "occupied-plugin", mcpServers: reference === "string" ? definition : [{ sibling: { command: "keep" } }, definition] })],
+		[source, '{"mcpServers":{"example":{"command":"keep"}}}\n'],
+	]);
+	for (const [file, text] of configsBefore) write(file, text);
+	const install = ["install", "--all"];
+	const move = `move "${plugin}" outside "${skills}"`;
+	assert.throws(() => invoke(install), error =>
+		error.message.includes(`"${source}" (referenced by "${manifest}")`) &&
+		error.message.includes(`${move}, then rerun install`) &&
+		error.message.indexOf(move) === error.message.lastIndexOf(move));
+	for (const [file, text] of configsBefore) assert.equal(read(file), text);
+	assert.ok(!existsSync(root));
+
+	const saved = path.join(temp, "saved plugin");
+	renameSync(plugin, saved);
+	assert.match(invoke(install)[0], /^claude: installed/);
+	for (const [file, text] of configsBefore) assert.equal(read(path.join(saved, path.relative(plugin, file))), text);
+});
+
 test("Claude reinstalls and uninstalls its own directory after a case-only rename", t => {
 	const { configs, root, invoke } = scratch(t);
 	const skills = path.join(configs.claude.dir, "skills");
@@ -411,13 +438,38 @@ test("Claude reinstalls and uninstalls its own directory after a case-only renam
 	assert.match(invoke(install)[0], /^claude: installed/);
 });
 
+test("Claude owns the destination it recreates after a managed directory moves", t => {
+	const { configs, root, temp, invoke } = scratch(t);
+	const skills = path.join(configs.claude.dir, "skills");
+	const plugin = path.join(skills, "paotui");
+	const saved = path.join(temp, "saved owned plugin");
+	const relativeManifest = path.join(".claude-plugin", "plugin.json");
+	const install = ["install", "--all"];
+	invoke(install);
+	const original = read(path.join(plugin, relativeManifest));
+	renameSync(plugin, saved);
+
+	assert.match(invoke(install)[0], /^claude: installed/);
+	const tree = readdirSync(root, { recursive: true }).sort();
+	const repeat = invoke(install);
+	assert.equal(repeat[0], "claude: already configured");
+	assert.ok(!repeat.some(line => line.startsWith("Backup:")));
+	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), tree);
+	assert.match(invoke(["uninstall", "claude"])[0], /uninstalled; restored managed edits/);
+	assert.ok(!existsSync(plugin));
+	assert.equal(read(path.join(saved, relativeManifest)), original);
+	assert.match(invoke(["uninstall", "claude"])[0], /no managed installation found/);
+});
+
 test("Claude will not reuse directory ownership for a replacement at the same path", t => {
 	const { configs, root, temp, invoke } = scratch(t);
 	const skills = path.join(configs.claude.dir, "skills");
 	const plugin = path.join(skills, "paotui");
 	const saved = path.join(temp, "saved owned plugin");
 	const install = ["install", "claude"];
+	const manifest = path.join(".claude-plugin", "plugin.json");
 	invoke(install);
+	const installed = read(path.join(plugin, manifest));
 	renameSync(plugin, saved);
 	const example = path.join(plugin, ".mcp.json");
 	const original = '{"mcpServers":{"example":{"command":"example"}}}\n';
@@ -430,8 +482,11 @@ test("Claude will not reuse directory ownership for a replacement at the same pa
 	assert.equal(read(example), original);
 	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), tree);
 	renameSync(plugin, path.join(temp, "saved replacement"));
-	renameSync(saved, plugin);
+	assert.match(invoke(install)[0], /^claude: installed/);
+	assert.equal(invoke(install)[0], "claude: already configured");
 	assert.match(invoke(["uninstall", "claude"])[0], /uninstalled; restored managed edits/);
+	assert.ok(!existsSync(plugin));
+	assert.equal(read(path.join(saved, manifest)), installed);
 });
 
 test("Claude gives one complete recovery for simultaneous direct and plugin registrations", t => {
@@ -686,6 +741,39 @@ test("Claude refuses to replace or hand off its active registration to a later p
 	assert.ok(!existsSync(manifest));
 	assert.equal(read(direct), later);
 });
+
+for (const form of ["wrapped", "flat"]) test(`Claude refuses to deactivate ${form} sibling MCP servers on uninstall`, t => {
+	const { configs, launcher, root, invoke } = scratch(t);
+	const dir = configs.claude.dir;
+	const skills = path.join(dir, "skills");
+	const plugin = path.join(skills, "paotui");
+	const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
+	const mcp = path.join(plugin, ".mcp.json");
+	const sibling = { example: { command: "keep" } };
+	const original = win("// Keep the sibling declaration.\n" + JSON.stringify(form === "wrapped" ? { mcpServers: sibling } : sibling) + "\n");
+	invoke(["install", "claude"]);
+	write(mcp, original);
+	const hosts = path.join(root, "hosts");
+	const state = path.join(hosts, readdirSync(hosts).find(name => name.startsWith("claude-")));
+	const files = [mcp, manifest, path.join(dir, "settings.json"), launcher, state];
+	const snapshot = () => files.map(file => [read(file), statSync(file, { bigint: true }).mtimeNs]);
+	const before = snapshot();
+	const tree = readdirSync(root, { recursive: true }).sort();
+	assert.throws(() => invoke(["uninstall", "claude"]), error =>
+		error.message.includes("uninstall would disable sibling Claude MCP servers") &&
+		error.message.includes(`move "example" from "${mcp}" into a separate Claude plugin, then rerun uninstall`));
+	assert.deepEqual(snapshot(), before);
+	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), tree);
+
+	const separate = path.join(skills, "example-plugin");
+	write(path.join(separate, ".claude-plugin", "plugin.json"), '{"name":"example-plugin","version":"1.0.0"}\n');
+	const moved = path.join(separate, ".mcp.json");
+	renameSync(mcp, moved);
+	assert.match(invoke(["uninstall", "claude"])[0], /uninstalled; restored managed edits/);
+	assert.ok(!existsSync(plugin));
+	assert.equal(read(moved), original);
+});
+
 test("Claude refuses incompatible saved data for two disabled plugins before writing", t => {
 	const { configs, invoke, launcher } = scratch(t);
 	const { dir } = configs.claude;
