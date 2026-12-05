@@ -6,6 +6,7 @@
 // the N-API `.node` file directly, which works in Node.js.
 
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -14,7 +15,7 @@ import { SETTINGS } from "./config.mjs";
 import { dataDir } from "./settings.mjs";
 import { findBundledAddon } from "./platform.mjs";
 
-export const NATIVE_VERSION = "19.3.0";
+export const NATIVE_VERSION = "19.4.4";
 const LEAF = `@oh-my-pi/pi-natives-win32-${process.arch}`;
 
 /** Desktop methods this server calls; an addon without them is the wrong ABI. */
@@ -30,10 +31,33 @@ const REQUIRED_GETTERS = ["capabilities", "screenState", "escapeStops"];
 /** Top-level clipboard functions. */
 const REQUIRED_FUNCTIONS = ["readTextFromClipboard", "readImageFromClipboard", "copyToClipboard"];
 const INSTALL_MS = SETTINGS.install_timeout_ms;
+const INSTALL_CLEANUP_MS = 5000;
 const NPM_ARGS = "install --no-audit --no-fund --ignore-scripts --omit=dev --no-package-lock";
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+
+async function stopNpm(child) {
+	const exited = once(child, "close");
+	const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+	const killed = once(killer, "close").then(([code, signal]) => {
+		if (code !== 0) throw new Error(`taskkill exited with ${signal ?? `code ${code}`}`);
+	});
+	let timer;
+	try {
+		await Promise.race([
+			Promise.all([exited, killed]),
+			new Promise((_, reject) => {
+				timer = setTimeout(() => {
+					killer.kill();
+					reject(new Error(`npm process tree did not stop within ${INSTALL_CLEANUP_MS} ms`));
+				}, INSTALL_CLEANUP_MS);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 function npmInstall(dir, log) {
 	mkdirSync(dir, { recursive: true });
@@ -41,7 +65,7 @@ function npmInstall(dir, log) {
 		path.join(dir, "package.json"),
 		JSON.stringify({ name: "paotui-deps", private: true, dependencies: { [LEAF]: NATIVE_VERSION } }, null, 2),
 	);
-	log(`installing ${LEAF}@${NATIVE_VERSION} into ${dir} (one-time; about 130–155 MB unpacked)`);
+	log(`installing ${LEAF}@${NATIVE_VERSION} into ${dir} (one-time; about 145–170 MB unpacked)`);
 	// npm is npm.cmd on Windows, which needs cmd.exe; a fixed command string avoids
 	// spawn's args-with-shell path (DEP0190). stdout carries the MCP protocol, so npm
 	// output goes to stderr only.
@@ -49,17 +73,26 @@ function npmInstall(dir, log) {
 		cwd: dir, stdio: ["ignore", process.stderr, process.stderr], windowsHide: true,
 	});
 	return new Promise((resolve, reject) => {
-		const timer = setTimeout(() => {
+		let timedOut = false;
+		const timer = setTimeout(async () => {
+			timedOut = true;
+			const message = `InstallTimeout: npm install of ${LEAF}@${NATIVE_VERSION} took longer than ${INSTALL_MS} ms in ${dir}`;
 			log(`npm install exceeded ${INSTALL_MS} ms; killing it`);
-			if (child.pid) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-			reject(new Error(`InstallTimeout: npm install of ${LEAF}@${NATIVE_VERSION} took longer than ${INSTALL_MS} ms in ${dir}; check the network and retry`));
+			try {
+				if (child.pid) await stopNpm(child);
+			} catch (cause) {
+				reject(new Error(`${message}; could not stop the npm process tree (${cause.message}); stop the stalled install before retrying`, { cause }));
+				return;
+			}
+			reject(new Error(`${message}; check the network and retry`));
 		}, INSTALL_MS);
-		child.on("error", error => {
+		child.once("error", error => {
 			clearTimeout(timer);
-			reject(error);
+			if (!timedOut) reject(error);
 		});
-		child.on("exit", code => {
+		child.once("close", code => {
 			clearTimeout(timer);
+			if (timedOut) return;
 			code === 0 ? resolve() : reject(new Error(`npm install exited with code ${code} in ${dir}`));
 		});
 	});

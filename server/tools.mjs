@@ -288,7 +288,7 @@ const ACTIVATE_REFUSED = /^InputFailed: Windows refused to activate the exact ta
 const NO_FOREGROUND = /^InputFailed: (?:cannot save the current foreground window(?:; no input was sent)?|the previous foreground window is unavailable; no input was sent)$/;
 /** Windows' foreground lock can also refuse raise_window; raise_window sends no input. */
 const RAISE_REFUSED = /refused to raise window[^\n]*foreground lock/;
-// Win32 19.3.0 guards UIA presses and value writes before pattern dispatch.
+// Win32 guards UIA presses and value writes before dispatch, including after pattern lookup.
 // menu_select resolves the existing menu without opening it, then guards before dispatching the command.
 const AX_FOREGROUND_REFUSED = /^BackgroundUnavailable: window (\d+)( \([^\r\n]*\))? can take foreground during UI Automation actions; no action was sent; use coordinate input instead$/;
 const WPF_CLICK_REFUSED = /^BackgroundUnavailable: window (\d+)(?: \([^\r\n]*\))? drops background mouse_click events: WPF ignores posted [^\r\n]*; no input was sent$/;

@@ -14,13 +14,17 @@ const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
  * that no code came. While the session is locked, say so and how to recover.
  */
 export function tidyNativeError(message) {
-	const integrityFailure = /^PermissionDenied: (window|button) \d+ cannot receive synthetic input: cannot (?:read process \d+'s integrity token|inspect process \d+'s integrity level); no input was sent(?=$|[. (])/.exec(message);
+	const integrityFailure = /^(PermissionDenied: (window|button) \d+ cannot receive synthetic input: cannot (?:read process \d+'s integrity token|inspect process \d+'s integrity level)(?: \([^\r\n]*?\))?); (?:the target may run elevated,[^\r\n]*?, so )?(no input was sent|the failed step sent nothing)(?=$|[. (\r\n])/.exec(message);
 	if (integrityFailure) {
+		const [, diagnostic, target, delivery] = integrityFailure;
+		// Remove the addon's escalation advice without losing notes from the call.
+		const notes = message.slice(integrityFailure[0].length)
+			.replace(/^\. Run omp at the target's integrity level and user, or use an accessibility action the app exposes instead\.?(?=$|[ (\r\n])/, "");
 		const cause = "The Windows addon could not verify the target's integrity. This can happen with AppContainer or other restricted processes.";
-		const guidance = integrityFailure[1] === "button"
+		const guidance = target === "button"
 			? "Read the current state with ax_find or ax_tree to see whether the action took effect. If the action is still needed or the state cannot be verified, ask the user to perform it manually."
 			: "Before any retry, read the current state with ax_find or ax_tree. If the action is still needed and the control is exposed, use element_focus (which can bring the window to the front), then try element_press once and verify the result with AX. If that attempt is refused or the AX route is unavailable, ask the user to perform the action manually. Takeover uses the same integrity check.";
-		return `${message}\n${cause} ${guidance}`;
+		return `${diagnostic}; ${delivery}${notes}\n${cause} ${guidance}`;
 	}
 
 	const why = /UI Automation|^Ax[A-Z]/.test(message)

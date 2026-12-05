@@ -78,14 +78,25 @@ test("a probe without takeover support refuses desktop reads", async () => {
 	}
 });
 
+const noInput = "no input was sent";
+const unreadableTarget = "the target may run elevated, as another user or service, or as a protected or restricted process, and Windows would silently discard input it cannot deliver, so no input was sent. Run omp at the target's integrity level and user, or use an accessibility action the app exposes instead";
+const integrityFailures = [
+	["cannot read process 27's integrity token", noInput],
+	["cannot inspect process 27's integrity level", noInput],
+	["cannot read process 27's integrity token (OpenProcessToken: Access is denied. (os error 5))", unreadableTarget],
+	["cannot inspect process 27's integrity level (OpenProcess: Access is denied. (os error 5))", unreadableTarget],
+];
+
 test("#27 a window integrity query failure suggests one focused AX attempt and does not retry input", async () => {
-	for (const failure of ["cannot read process 27's integrity token", "cannot inspect process 27's integrity level"]) {
-		const refusal = `PermissionDenied: window 7 cannot receive synthetic input: ${failure}; no input was sent`;
+	for (const [failure, nativeHint] of integrityFailures) {
+		const diagnostic = `PermissionDenied: window 7 cannot receive synthetic input: ${failure}`;
+		const refusal = `${diagnostic}; ${nativeHint}`;
 		impl.keyChord = async () => { throw new Error(refusal); };
 		await assert.rejects(start("press_keys", { target: "7", keys: "7" }), error => {
 			assert.equal(error.message, refusal);
 			const reply = tidyNativeError(error.message);
-			assert.equal(reply.split("\n")[0], refusal);
+			assert.equal(reply.split("\n")[0], `${diagnostic}; ${noInput}`);
+			assert.doesNotMatch(reply, /run omp/i);
 			assert.match(reply, /AppContainer.*Before any retry, read the current state with ax_find or ax_tree/);
 			assert.match(reply, /element_focus \(which can bring the window to the front\), then try element_press once and verify the result with AX/);
 			assert.match(reply, /If that attempt is refused .* ask the user to perform the action manually/);
@@ -93,22 +104,57 @@ test("#27 a window integrity query failure suggests one focused AX attempt and d
 			return true;
 		});
 	}
-	assert.equal(called("keyChord").length, 2);
+	assert.equal(called("keyChord").length, integrityFailures.length);
 	assert.equal(called("axPerform").length, 0);
 });
 
 test("#27 a refused AX button press advises readback and manual action without another press", async () => {
-	const refusal = "PermissionDenied: button 7 cannot receive synthetic input: cannot read process 27's integrity token; no input was sent";
+	for (const [failure, nativeHint] of integrityFailures) {
+		const diagnostic = `PermissionDenied: button 7 cannot receive synthetic input: ${failure}`;
+		const refusal = `${diagnostic}; ${nativeHint}`;
+		impl.axPerform = async () => { throw new Error(refusal); };
+		await assert.rejects(start("element_press", { ref: "e7" }), error => {
+			assert.equal(error.message, refusal);
+			const reply = tidyNativeError(error.message);
+			assert.equal(reply.split("\n")[0], `${diagnostic}; ${noInput}`);
+			assert.match(reply, /AppContainer.*ax_find or ax_tree.*took effect.*ask the user.*manually/);
+			assert.doesNotMatch(reply, /element_focus|element_press|run omp/i);
+			return true;
+		});
+	}
+	assert.equal(called("axPerform").length, integrityFailures.length);
+});
+
+test("#27 a confirmed higher-integrity refusal does not get unreadable-token recovery", () => {
+	const refusal = "PermissionDenied: window 7 cannot receive synthetic input: process 27 runs at high integrity, above this process's medium integrity, so Windows UIPI discards input sent to it; run omp at the same integrity level to drive it";
+	assert.equal(tidyNativeError(refusal), refusal);
+});
+
+test("#27 unreadable integrity preserves new-window, completed-step and focus-return notes", () => {
+	const reason = "cannot read process 27's integrity token (OpenProcessToken: Access is denied. (os error 5))";
+	const opened = ' (a new window opened meanwhile: id 2 "All done" (Example, pid 27); the action may have taken effect, so inspect before retrying)';
+	const focus = "\nelement_press ran in takeover because the accessibility action requires the foreground; focus was handed back to the app that was in front before";
+	const partial = "\nPartial delivery: 1 input step(s) completed. Inspect the target before retrying; do not repeat completed steps.";
+	const failedStep = "the failed step sent nothing";
+	for (const [target, hint, delivery, notes] of [
+		["window", unreadableTarget, noInput, opened],
+		["button", noInput, noInput, focus],
+		["window", unreadableTarget.replace(noInput, failedStep), failedStep, partial + focus],
+	]) {
+		const diagnostic = `PermissionDenied: ${target} 7 cannot receive synthetic input: ${reason}`;
+		const reply = tidyNativeError(`${diagnostic}; ${hint}${notes}`);
+		assert.ok(reply.startsWith(`${diagnostic}; ${delivery}${notes}\n`), reply);
+		assert.match(reply, /AppContainer.*ax_find or ax_tree/);
+		assert.doesNotMatch(reply, /run omp/i);
+	}
+});
+
+test("a dismissed popup without a native host does not retry the AX press", async () => {
+	const refusal = "AxFailed: cannot establish the native window hosting this UIA element";
 	impl.axPerform = async () => { throw new Error(refusal); };
-	await assert.rejects(start("element_press", { ref: "e7" }), error => {
-		assert.equal(error.message, refusal);
-		const reply = tidyNativeError(error.message);
-		assert.equal(reply.split("\n")[0], refusal);
-		assert.match(reply, /AppContainer.*ax_find or ax_tree.*took effect.*ask the user.*manually/);
-		assert.doesNotMatch(reply, /element_focus|element_press/);
-		return true;
-	});
-	assert.equal(called("axPerform").length, 1);
+	await assert.rejects(start("element_press", { ref: "e7" }), { message: refusal });
+	assert.deepEqual(called("axPerform"), [["axPerform", "e7", "press"]]);
+	assert.deepEqual(called("raiseWindow"), []);
 });
 
 test("#39 a guarded AX press takes over in fallback and restores focus", async () => {

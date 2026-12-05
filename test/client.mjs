@@ -15,6 +15,17 @@ export function startServer(env = {}, serverRoot = root) {
 	let next = 1;
 	const pending = new Map();
 	const stderr = [];
+	let failure;
+	const disconnect = error => {
+		if (failure) return;
+		failure = error;
+		for (const { reject } of pending.values()) reject(error);
+		pending.clear();
+	};
+	child.on("error", disconnect);
+	child.once("close", (code, signal) => disconnect(new Error(`MCP test server closed (${signal ?? `exit ${code}`})`)));
+	child.stdin.on("error", disconnect);
+	child.stdout.on("error", disconnect);
 	child.stderr.on("data", d => stderr.push(String(d)));
 	child.stdout.on("data", d => {
 		buf += d;
@@ -23,14 +34,15 @@ export function startServer(env = {}, serverRoot = root) {
 			const line = buf.slice(0, i);
 			buf = buf.slice(i + 1);
 			const msg = JSON.parse(line);
-			pending.get(msg.id)?.(msg);
+			pending.get(msg.id)?.resolve(msg);
 			pending.delete(msg.id);
 		}
 	});
 	const request = (method, params) =>
-		new Promise(resolve => {
+		new Promise((resolve, reject) => {
+			if (failure) return reject(failure);
 			const id = next++;
-			pending.set(id, resolve);
+			pending.set(id, { resolve, reject });
 			child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
 		});
 	return {
@@ -42,7 +54,13 @@ export function startServer(env = {}, serverRoot = root) {
 			return r;
 		},
 		call: (name, args = {}) => request("tools/call", { name, arguments: args }).then(m => m.result ?? m),
-		close: () => child.stdin.end(),
+		close({ force = false } = {}) {
+			if (!force) return child.stdin.end();
+			disconnect(new Error("MCP test server stopped"));
+			if (child.pid && child.exitCode === null && child.signalCode === null) child.kill();
+			for (const stream of child.stdio) stream.destroy();
+			child.unref();
+		},
 	};
 }
 
