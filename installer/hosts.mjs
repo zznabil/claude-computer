@@ -141,7 +141,8 @@ function* claudeMcpDeclarations(plan, plugin, file, manifest) {
 	let references;
 	for (const definition of claudeMcpDefinitions(manifest)) {
 		if (typeof definition !== "string") {
-			if (definition) yield [file, "inline", claudeMcpServers(definition)];
+			// Inline maps already use server names as keys, including "mcpServers".
+			if (definition) yield [file, "inline", definition];
 			continue;
 		}
 		const source = path.resolve(plugin, definition);
