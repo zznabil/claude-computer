@@ -137,17 +137,28 @@ const claudeMcpFile = plugin => path.join(plugin, ".mcp.json");
 const claudeMcpServers = config => config && Object.hasOwn(config, "mcpServers") ? config.mcpServers : config;
 const claudeMcpDefinitions = ({ mcpServers }) => Array.isArray(mcpServers) ? mcpServers : [mcpServers];
 
-function claudePluginMcpSources(plan, plugin, file, manifest, { includeInline = true, local } = {}) {
-	const hasServer = config => claudeMcpServers(config)?.paotui !== undefined;
-	const sources = new Map();
+function* claudeMcpDeclarations(plan, plugin, file, manifest) {
+	let references;
 	for (const definition of claudeMcpDefinitions(manifest)) {
-		if (typeof definition === "string") {
-			const source = path.resolve(plugin, definition);
-			if (hasServer(plan.value(source, "json"))) sources.set(source, true);
-		} else if (includeInline && hasServer(definition)) sources.set(file, false);
+		if (typeof definition !== "string") {
+			// Inline maps already use server names as keys, including "mcpServers".
+			if (definition) yield [file, "inline", definition];
+			continue;
+		}
+		const source = path.resolve(plugin, definition);
+		if (references?.has(source)) continue;
+		(references ??= new Set()).add(source);
+		yield [source, "reference", claudeMcpServers(plan.value(source, "json"))];
 	}
-	const source = claudeMcpFile(plugin);
-	if (!sources.has(source) && hasServer(local ?? plan.value(source, "json"))) sources.set(source, false);
+	const local = claudeMcpFile(plugin);
+	if (!references?.has(local)) yield [local, "local", claudeMcpServers(plan.value(local, "json"))];
+}
+
+function claudePluginMcpSources(plan, plugin, file, manifest) {
+	const sources = new Map();
+	for (const [source, kind, servers] of claudeMcpDeclarations(plan, plugin, file, manifest)) {
+		if (servers?.paotui !== undefined) sources.set(source, kind === "reference");
+	}
 	return sources;
 }
 
@@ -228,25 +239,31 @@ function collectClaudePluginInventory(plan, dir, plugins, conflicts) {
 }
 
 function collectClaudeOwnedServer(plan, plugin, file, manifest, conflicts, uninstall = false) {
-	const localFile = claudeMcpFile(plugin);
-	const local = uninstall ? plan.value(localFile, "json") : undefined;
-	let hasReferencedServer = false;
-	for (const [source, referenced] of claudePluginMcpSources(plan, plugin, file, manifest, { includeInline: false, local })) {
-		hasReferencedServer ||= referenced;
-		const remedy = referenced
-			? `remove the referenced paotui MCP entries and their references together, and restore the installer-managed inline definition in "${file}"`
-			: `remove the paotui MCP entry from "${source}"`;
-		conflicts.push([claudeSource(source, referenced, file), remedy]);
+	const inspectSiblings = uninstall && plan.file(file).after !== null;
+	let referencedPaotui, siblings;
+	for (const [source, kind, servers] of claudeMcpDeclarations(plan, plugin, file, manifest)) {
+		if (kind !== "inline" && servers?.paotui !== undefined) {
+			if (kind === "reference") (referencedPaotui ??= []).push(claudeSource(source, true, file));
+			else conflicts.push([source, `remove the paotui MCP entry from "${source}"`]);
+		}
+		if (!inspectSiblings || !servers) continue;
+		let names;
+		for (const [name, server] of Object.entries(servers)) {
+			if (name === "paotui" || !server || typeof server !== "object" || Array.isArray(server)) continue;
+			(names ??= []).push(JSON.stringify(name));
+		}
+		if (names) (siblings ??= []).push(`${names.join(", ")} from "${source}"`);
 	}
-	if (!hasReferencedServer && (typeof manifest.mcpServers === "string" || Array.isArray(manifest.mcpServers)))
-		conflicts.push([file, `restore the installer-managed inline MCP definition in "${file}"`]);
-	if (!uninstall || plan.file(file).after === null) return;
-	const siblings = Object.entries(claudeMcpServers(local) ?? {})
-		.filter(([name, server]) => name !== "paotui" && server && typeof server === "object" && !Array.isArray(server))
-		.map(([name]) => JSON.stringify(name));
-	if (siblings.length) conflicts.push([localFile,
-		`move ${siblings.join(", ")} from "${localFile}" into a separate Claude plugin`,
-		"uninstall would disable sibling Claude MCP servers"]);
+	const restore = typeof manifest.mcpServers === "string" || Array.isArray(manifest.mcpServers);
+	if (!siblings && !referencedPaotui && !restore) return;
+	const recovery = [
+		siblings && `move ${siblings.join(", ")} into ${siblings.length === 1 ? "a separate Claude plugin" : "one or more separate Claude plugins"}`,
+		referencedPaotui && "remove the referenced paotui MCP entries",
+		restore && `restore the installer-managed inline MCP definition in "${file}" from the recorded "after" in "${plan.stateFile}"`,
+	].filter(Boolean).join(", then ");
+	if (referencedPaotui) conflicts.push([referencedPaotui.join(", "), recovery]);
+	else if (!siblings) conflicts.push([file, recovery]);
+	if (siblings) conflicts.push([file, recovery, "uninstall would disable sibling Claude MCP servers"]);
 }
 
 export function checkClaudeInstall(plan, { dir, file }, cwd, plugins) {
