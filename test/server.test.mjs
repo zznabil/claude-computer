@@ -130,6 +130,25 @@ test("#27 a confirmed higher-integrity refusal does not get unreadable-token rec
 	assert.equal(tidyNativeError(refusal), refusal);
 });
 
+test("#27 unreadable integrity preserves new-window, completed-step and focus-return notes", () => {
+	const reason = "cannot read process 27's integrity token (OpenProcessToken: Access is denied. (os error 5))";
+	const opened = ' (a new window opened meanwhile: id 2 "All done" (Example, pid 27); the action may have taken effect, so inspect before retrying)';
+	const focus = "\nelement_press ran in takeover because the accessibility action requires the foreground; focus was handed back to the app that was in front before";
+	const partial = "\nPartial delivery: 1 input step(s) completed. Inspect the target before retrying; do not repeat completed steps.";
+	const failedStep = "the failed step sent nothing";
+	for (const [target, hint, delivery, notes] of [
+		["window", unreadableTarget, noInput, opened],
+		["button", noInput, noInput, focus],
+		["window", unreadableTarget.replace(noInput, failedStep), failedStep, partial + focus],
+	]) {
+		const diagnostic = `PermissionDenied: ${target} 7 cannot receive synthetic input: ${reason}`;
+		const reply = tidyNativeError(`${diagnostic}; ${hint}${notes}`);
+		assert.ok(reply.startsWith(`${diagnostic}; ${delivery}${notes}\n`), reply);
+		assert.match(reply, /AppContainer.*ax_find or ax_tree/);
+		assert.doesNotMatch(reply, /run omp/i);
+	}
+});
+
 test("a dismissed popup without a native host does not retry the AX press", async () => {
 	const refusal = "AxFailed: cannot establish the native window hosting this UIA element";
 	impl.axPerform = async () => { throw new Error(refusal); };

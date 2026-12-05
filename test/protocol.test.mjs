@@ -83,6 +83,21 @@ async function withServer(env, fn) {
 	}
 }
 
+test("the MCP test client rejects requests when its server exits without replying", { timeout: 5000 }, async t => {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "paotui-client-"));
+	const serverDir = path.join(dir, "server");
+	mkdirSync(serverDir);
+	writeFileSync(path.join(serverDir, "index.mjs"), 'process.stdin.once("data", () => process.exit(27));');
+	const s = startServer({}, dir);
+	t.after(() => {
+		s.close({ force: true });
+		rmSync(dir, { recursive: true, force: true });
+	});
+	const closed = { message: "MCP test server closed (exit 27)" };
+	await assert.rejects(s.request("ping"), closed);
+	await assert.rejects(s.request("ping"), closed);
+});
+
 test("initialize, tools/list, annotations, validation", async () => {
 	const s = startServer();
 	try {

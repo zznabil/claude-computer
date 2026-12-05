@@ -14,7 +14,10 @@ const ps =
 	"Add-Type -AssemblyName System.Windows.Forms; " +
 	`$f=New-Object Windows.Forms.Form; $f.Text='${title}'; $f.Width=420; $f.Height=220; ` +
 	"$t=New-Object Windows.Forms.TextBox; $t.Multiline=$true; $t.Dock='Fill'; $f.Controls.Add($t); " +
-	"$f.Add_Shown({$t.Focus()}); [void]$f.ShowDialog()";
+	"$f.Add_Shown({$t.Focus()}); " +
+	// The fixture closes itself if the parent cannot terminate it.
+	"$timer=New-Object Windows.Forms.Timer; $timer.Interval=30000; " +
+	"$timer.Add_Tick({$timer.Stop(); $f.Close()}); $timer.Start(); [void]$f.ShowDialog()";
 const s = startServer();
 const call = async (tool, args) => {
 	const r = await s.call(tool, args);
@@ -78,21 +81,31 @@ try {
 	ok("run", false, error.message);
 } finally {
 	clearTimeout(launch);
+	let timer;
+	let force = false;
 	try {
 		if (child) {
+			let step = "stop the scratch process";
+			const deadline = new Promise((_, reject) => {
+				timer = setTimeout(() => reject(fixtureError ?? new Error(`could not ${step} within 5000 ms (pid ${child.pid})`)), 5000);
+			});
 			if (child.pid && child.exitCode === null && child.signalCode === null) child.kill();
-			await closed;
-			if (fixtureError) ok("scratch process", false, fixtureError.message);
-			else {
-				const r = await s.call("list_windows", { title });
-				if (r.isError) ok("scratch window and process closed", false, textOf(r));
-				else {
-					const left = JSON.parse(textOf(r)).filter(window => window.title === title && window.pid === child.pid);
-					ok("scratch window and process closed", left.length === 0, `windows left=${left.length}`);
-				}
-			}
+			await Promise.race([closed, deadline]);
+			if (fixtureError) throw fixtureError;
+			step = "verify the scratch window closed";
+			const r = await Promise.race([call("list_windows", { title }), deadline]);
+			const left = JSON.parse(textOf(r)).filter(window => window.title === title && window.pid === child.pid);
+			ok("scratch window and process closed", left.length === 0, `windows left=${left.length}`);
 		}
+	} catch (error) {
+		force = true;
+		ok("scratch window and process closed", false, error.message);
 	} finally {
-		s.close();
+		clearTimeout(timer);
+		if (force) {
+			child.stderr.destroy();
+			child.unref();
+		}
+		s.close({ force });
 	}
 }
