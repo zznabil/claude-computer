@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBundledAddon, unsupportedHost } from "../server/platform.mjs";
 import { applyFiles, FilePlan, json, keyFor } from "./files.mjs";
-import { checkClaudeInstall, configRoots, hostWriters, isInstalled, prepareClaudeUninstall, preparePackages, sharedPackages, writeOmpStore } from "./hosts.mjs";
+import { checkClaudeInstall, configRoots, finishClaudeUninstall, hostWriters, isInstalled, preparePackages, sharedPackages, writeOmpStore } from "./hosts.mjs";
 import { launcherScript } from "./launcher.mjs";
 import { collectSettings, migrateSettings } from "./settings.mjs";
 
@@ -137,9 +137,8 @@ export function run(args, { env = process.env, log = console.log, source = packa
 				...context,
 				collectSettings: (overrides, file) => collectSettings(sources, env, home, overrides, file),
 			} : context;
-			if (removing && host === "claude") prepareClaudeUninstall(plan, config);
 			const exclusiveNotes = removing ? [] : hostWriters[host](plan, config, hostContext, exclusive);
-			const entries = plan.finish(removing);
+			const entries = removing && host === "claude" ? finishClaudeUninstall(plan, config) : plan.finish(removing);
 			if (host === "omp") entries.push(...planOmpStore(shared, config, path.basename(scope), context, backups, removing));
 			return { host, exclusiveNotes, entries };
 		});

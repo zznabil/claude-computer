@@ -387,6 +387,41 @@ test("Claude uninstalls fresh reset options without creating a rollback destinat
 	assert.deepEqual(readdirSync(path.join(root, "hosts"), { recursive: true }), []);
 });
 
+for (const [label, upgrade, comment] of [
+	["removes its empty reformatted manifest", false, ""],
+	["removes its reformatted manifest after upgrade", true, ""],
+	["protects a later manifest comment", false, "// Keep the later manifest comment.\r\n"],
+]) {
+	test(`Claude uninstall ${label}`, t => {
+		const { configs, root, invoke, temp } = scratch(t);
+		const { dir } = configs.claude;
+		const settings = path.join(dir, "settings.json");
+		const manifest = path.join(dir, "skills", "paotui", ".claude-plugin", "plugin.json");
+		const policy = '{"language":"French","permissions":{"allow":["mcp__plugin_paotui_paotui__capabilities"]}}\n';
+		write(settings, policy);
+		invoke(["install", "claude"]);
+		const plugin = parse(manifest);
+		plugin.mcpServers.paotui.env.COMPUTER_TAKEOVER = "refuse";
+		const changed = comment + win(JSON.stringify(plugin, null, 4) + "\n");
+		write(manifest, changed);
+		if (upgrade) {
+			invoke(["install", "claude"], newerSource(temp, "99.0.0"));
+			assert.equal(parse(manifest).version, "99.0.0");
+		}
+		if (comment) {
+			const before = read(settings);
+			assert.throws(() => invoke(["uninstall", "claude"]), /move those edits to unmanaged Claude configuration and rerun uninstall/);
+			assert.equal(read(manifest), changed);
+			assert.equal(read(settings), before);
+			write(manifest, changed.slice(comment.length));
+		}
+		invoke(["uninstall", "claude"]);
+		assert.ok(!existsSync(manifest));
+		assert.equal(read(settings), policy);
+		assert.deepEqual(readdirSync(path.join(root, "hosts")), []);
+	});
+}
+
 test("Claude refuses even a copy of its own launcher registration in an unowned config", t => {
 	const { configs, env, root, invoke, temp } = scratch(t);
 	const relative = path.join("skills", "paotui", ".claude-plugin", "plugin.json");

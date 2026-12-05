@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	claudeInheritedBinding, claudeOptionEnv, claudeOptionTag, isConfigured, settingEnvNames, settingSpecs,
 } from "../server/settings.mjs";
-import { editConfig, readConfig } from "./config-text.mjs";
+import { configComments, editConfig, readConfig } from "./config-text.mjs";
 import { json, physicalPath } from "./files.mjs";
 
 const description = "Inspect and act on desktop windows with paotui. Read before using desktop tools.";
@@ -160,15 +160,25 @@ function rebaseClaudeEnv(plan, file, server, history) {
 	if (changes.length) plan.history.set(file, { ...history, after: editConfig("json", history.after, changes) });
 }
 
-export function prepareClaudeUninstall(plan, { dir }) {
+export function finishClaudeUninstall(plan, { dir }) {
 	const file = claudeManifest(dir);
 	const owned = claudeOwnedManifest(plan, file);
-	if (!owned) return;
+	if (!owned) return plan.finish(true);
 	const manifest = plan.value(file, "json");
-	const server = claudeServer(manifest);
-	if (server === undefined) return;
 	refuseClaudeRegistrations(claudeLocalRegistrations(plan, dir, file, manifest, owned), "uninstall");
-	rebaseClaudeEnv(plan, file, server, owned);
+	if (claudeServer(manifest) !== undefined) rebaseClaudeEnv(plan, file, claudeServer(manifest), owned);
+	const entries = plan.finish(true);
+	// Upgrades can rebase `before` to an empty object; only an original file has a backup.
+	if (owned.backup !== undefined) return entries;
+	const entry = entries.find(entry => entry.file === file);
+	if (entry?.after != null) {
+		// A reformatted manifest can leave an empty object after scoped undo.
+		// Without its name it is not a valid plugin manifest.
+		if (Object.keys(readConfig("json", entry.after)).length || configComments("json", entry.after).length)
+			throw new Error(`${file}: uninstall would leave later edits in an incomplete Claude plugin manifest; move those edits to unmanaged Claude configuration and rerun uninstall`);
+		entry.after = null;
+	}
+	return entries;
 }
 
 function claudeOptionChanges(changes, userConfig, template, existing, installed) {
