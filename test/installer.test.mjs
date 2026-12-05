@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -255,7 +255,7 @@ for (const scope of ["local", "project", "known project", "known ancestor", "inl
 		const { configs, root, invoke, temp, inventory } = scratch(t);
 		const { dir, file } = configs.claude;
 		const skills = path.join(dir, "skills");
-		const plugin = path.join(skills, scope === "alternate skills" ? "zz-desktop" : "paotui");
+		const plugin = path.join(skills, scope === "alternate skills" ? "zz-desktop" : "review-plugin");
 		const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
 		const settings = path.join(dir, "settings.json");
 		const project = path.join(temp, "Test Project");
@@ -291,6 +291,7 @@ for (const scope of ["local", "project", "known project", "known ancestor", "inl
 			case "flat plugin-local":
 				source = path.join(plugin, ".mcp.json");
 				record(source, scope === "plugin-local" ? { mcpServers } : mcpServers);
+				record(manifest, { name: "review-plugin", version: "1.0.0" });
 				break;
 			case "string reference":
 			case "array reference": {
@@ -352,6 +353,85 @@ test("Claude ignores an ordinary skill's MCP example until the directory has a p
 	assert.equal(read(skill), load);
 	assert.equal(read(manifest), plugin);
 	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), installedTree);
+});
+
+for (const name of ["paotui", "Paotui"]) test(`Claude will not activate an unowned ${name} skills destination`, t => {
+	const { configs, root, temp, invoke } = scratch(t);
+	const skills = path.join(configs.claude.dir, "skills");
+	const plugin = path.join(skills, name);
+	const skill = path.join(plugin, "SKILL.md");
+	const example = path.join(plugin, ".mcp.json");
+	write(skill, "---\nname: paotui\ndescription: User guidance.\n---\nKeep this skill.\n");
+	if (name === "paotui") write(example, '{"mcpServers":{"example":{"command":"example"}}}\n');
+	const files = readdirSync(plugin).sort();
+	const before = files.map(name => {
+		const file = path.join(plugin, name);
+		return [read(file), statSync(file, { bigint: true }).mtimeNs];
+	});
+	const install = ["install", "--all"];
+	assert.throws(() => invoke(install), error =>
+		error.message.includes("Claude skills destination not created by the installer") &&
+		error.message.includes(`move "${plugin}" outside "${skills}", then rerun install`));
+	assert.deepEqual(readdirSync(plugin).sort(), files);
+	assert.deepEqual(files.map(name => {
+		const file = path.join(plugin, name);
+		return [read(file), statSync(file, { bigint: true }).mtimeNs];
+	}), before);
+	assert.ok(!existsSync(root));
+
+	const saved = path.join(temp, "saved skill");
+	renameSync(plugin, saved);
+	assert.match(invoke(install)[0], /^claude: installed/);
+	assert.deepEqual(readdirSync(saved).sort(), files);
+	assert.deepEqual(files.map(name => read(path.join(saved, name))), before.map(([text]) => text));
+});
+
+test("Claude reinstalls and uninstalls its own directory after a case-only rename", t => {
+	const { configs, root, invoke } = scratch(t);
+	const skills = path.join(configs.claude.dir, "skills");
+	const plugin = path.join(skills, "paotui");
+	const renamed = path.join(skills, "Paotui");
+	const intermediate = path.join(skills, "staging");
+	const sibling = path.join(skills, "keep", "SKILL.md");
+	write(sibling, "Unmanaged skill.\n");
+	const install = ["install", "claude"];
+	invoke(install);
+	renameSync(plugin, intermediate);
+	renameSync(intermediate, renamed);
+	assert.deepEqual(readdirSync(skills).sort(), ["Paotui", "keep"]);
+	const installed = readdirSync(root, { recursive: true }).sort();
+	const output = invoke(install);
+	assert.equal(output[0], "claude: already configured");
+	assert.ok(!output.some(line => line.startsWith("Backup:")));
+	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), installed);
+	assert.match(invoke(["uninstall", "claude"])[0], /uninstalled; restored managed edits/);
+	assert.deepEqual(readdirSync(skills), ["keep"]);
+	assert.equal(read(sibling), "Unmanaged skill.\n");
+	assert.match(invoke(["uninstall", "claude"])[0], /no managed installation found/);
+	assert.match(invoke(install)[0], /^claude: installed/);
+});
+
+test("Claude will not reuse directory ownership for a replacement at the same path", t => {
+	const { configs, root, temp, invoke } = scratch(t);
+	const skills = path.join(configs.claude.dir, "skills");
+	const plugin = path.join(skills, "paotui");
+	const saved = path.join(temp, "saved owned plugin");
+	const install = ["install", "claude"];
+	invoke(install);
+	renameSync(plugin, saved);
+	const example = path.join(plugin, ".mcp.json");
+	const original = '{"mcpServers":{"example":{"command":"example"}}}\n';
+	write(example, original);
+	const tree = readdirSync(root, { recursive: true }).sort();
+	assert.throws(() => invoke(install), error =>
+		error.message.includes(`move "${plugin}" outside "${skills}", then rerun install`));
+	assert.match(invoke(["uninstall", "claude"])[0], /no managed installation found/);
+	assert.deepEqual(readdirSync(plugin), [".mcp.json"]);
+	assert.equal(read(example), original);
+	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), tree);
+	renameSync(plugin, path.join(temp, "saved replacement"));
+	renameSync(saved, plugin);
+	assert.match(invoke(["uninstall", "claude"])[0], /uninstalled; restored managed edits/);
 });
 
 test("Claude gives one complete recovery for simultaneous direct and plugin registrations", t => {
@@ -574,7 +654,7 @@ test("Claude refuses even a copy of its own launcher registration in an unowned 
 	write(unowned, original);
 	env.CLAUDE_CONFIG_DIR = path.join(temp, "Alternate Claude");
 	const tree = readdirSync(root, { recursive: true }).sort();
-	assert.throws(() => invoke(["install", "claude"], newerSource(temp, "99.0.0")), /registration outside the installer/);
+	assert.throws(() => invoke(["install", "claude"], newerSource(temp, "99.0.0")), /Claude skills destination not created by the installer/);
 	assert.equal(read(unowned), original);
 	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), tree);
 });

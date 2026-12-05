@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { diff3Merge, diffIndices } from "node-diff3";
@@ -16,6 +16,11 @@ export function physicalPath(file) {
 		if (error.code !== "ENOENT" || parent === file) throw error;
 		return path.join(physicalPath(parent), path.basename(file));
 	}
+}
+
+export function directoryIdentity(directory) {
+	const stat = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+	if (stat?.isDirectory()) return `${stat.dev}:${stat.ino}`;
 }
 
 function fileAt(file) {
@@ -315,7 +320,7 @@ export class FilePlan {
 			}
 			if (this.history.size) this.text(this.stateFile, null);
 		} else if (this.stateFile) {
-			let updated = false;
+			let updated = this.historyChanged;
 			for (const entry of this.files.values()) {
 				const previous = this.history.get(entry.file);
 				const changed = entry.before.text !== entry.after;
@@ -324,10 +329,14 @@ export class FilePlan {
 				const before = adopted ? undo(entry.file, entry.before.text, adopted, this.yamlVersion) : entry.before.text;
 				const backup = previous ? previous.backup : entry.before.text !== null ? this.backupFor(entry.file) : undefined;
 				if (!changed && adopted === previous) continue;
-				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup });
+				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup, directory: previous?.directory });
 				updated = true;
 			}
-			if (updated) this.text(this.stateFile, json([...this.history]));
+			if (updated) {
+				const state = this.file(this.stateFile);
+				state.after = json([...this.history]);
+				if (this.directoryClaim) state.claim = { ...this.directoryClaim, history: this.history };
+			}
 		}
 		return [...this.files.values()].filter(entry => entry.before.text !== entry.after).map(entry => ({
 			...entry,
@@ -340,10 +349,38 @@ export class FilePlan {
 	}
 }
 
+function pruneDirectories({ paths, identity }) {
+	const root = paths.at(-1);
+	if (directoryIdentity(root) !== identity) return;
+	const resolved = physicalPath(root);
+	for (const directory of paths) {
+		const relative = path.relative(resolved, physicalPath(directory));
+		if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+		try {
+			rmdirSync(directory);
+		} catch (error) {
+			if (!["ENOENT", "ENOTEMPTY", "ENOTDIR", "EEXIST"].includes(error.code)) throw error;
+		}
+	}
+}
+
 export function applyFiles(entries) {
 	const applied = [];
 	const backupPaths = new Set();
+	const created = [];
 	try {
+		for (const entry of entries) {
+			if (!entry.claim) continue;
+			const { paths, file, history } = entry.claim;
+			const directory = paths.at(-1);
+			mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
+			// Only record ownership after an exclusive create, never after adopting an existing directory.
+			mkdirSync(directory, { mode: 0o700 });
+			const identity = directoryIdentity(directory);
+			created.push({ paths, identity });
+			history.get(file).directory = identity;
+			entry.after = json([...history]);
+		}
 		for (const { file, before, backup } of entries) {
 			if (readText(file) !== before.text) throw new Error(`${file} changed while planning the install; run the command again`);
 			if (backup) {
@@ -357,12 +394,20 @@ export function applyFiles(entries) {
 			writeAtomic(entry.file, entry.after, entry.before.mode);
 			applied.push(entry);
 		}
+		for (const { prune } of entries) if (prune) pruneDirectories(prune);
 	} catch (error) {
 		const problems = [];
 		for (const { file, before, after } of applied.reverse()) {
 			try {
 				if (readText(file) !== after) throw new Error(`${file} changed during rollback`);
 				writeAtomic(file, before.text, before.mode);
+			} catch (rollbackError) {
+				problems.push(rollbackError.message);
+			}
+		}
+		for (const directory of created.reverse()) {
+			try {
+				pruneDirectories(directory);
 			} catch (rollbackError) {
 				problems.push(rollbackError.message);
 			}

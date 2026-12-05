@@ -7,7 +7,7 @@ import {
 } from "../server/settings.mjs";
 import { claudeRegistry } from "./claude-cli.mjs";
 import { configComments, editConfig, readConfig } from "./config-text.mjs";
-import { json, physicalPath } from "./files.mjs";
+import { directoryIdentity, json, physicalPath } from "./files.mjs";
 
 const description = "Inspect and act on desktop windows with paotui. Read before using desktop tools.";
 const codexMarket = "paotui-local";
@@ -22,7 +22,7 @@ const add = (keys, value) => [keys, value, "add"];
 const del = keys => [keys, undefined, "delete"];
 
 export function configRoots(env, home) {
-	const claude = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"));
+	const claude = physicalPath(path.resolve(env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")));
 	const agy = path.resolve(env.AGY_CONFIG_DIR || path.join(env.GEMINI_CLI_HOME || home, ".gemini", "config"));
 	const codex = path.resolve(env.CODEX_HOME || path.join(home, ".codex"));
 	const ompBase = path.join(home, env.PI_CONFIG_DIR || ".omp");
@@ -68,20 +68,69 @@ const dropFields = (server, existing, ...keys) => keys.filter(key => Object.hasO
 const paotuiServer = ["mcpServers", "paotui"];
 const claudeSkills = "paotui@skills-dir";
 const claudePreference = ["enabledPlugins", claudeSkills];
-const claudePlugin = dir => path.join(dir, "skills", "paotui");
-const claudeManifest = dir => path.join(claudePlugin(dir), ".claude-plugin", "plugin.json");
-const claudeGuide = dir => path.join(claudePlugin(dir), "skills", "paotui", "SKILL.md");
+const isClaudeDestination = name => name.toLowerCase() === "paotui";
+const claudeManifest = plugin => path.join(plugin, ".claude-plugin", "plugin.json");
+const claudeGuide = plugin => path.join(plugin, "skills", "paotui", "SKILL.md");
 const claudeRule = dir => path.join(dir, "rules", "paotui.md");
 const claudeServer = config => config.mcpServers?.paotui;
 const claudeEnvPath = name => [...paotuiServer, "env", name];
 
-function claudeOwnedManifest(plan, file) {
-	const history = plan.history.get(file);
-	if (!history) return;
-	const before = readConfig("json", history.before);
-	if (before.name !== undefined || typeof before.mcpServers === "string" || Array.isArray(before.mcpServers) || claudeServer(before) !== undefined) return;
-	const after = readConfig("json", history.after);
-	if (after.name === "paotui" && claudeServer(after) !== undefined) return history;
+function claudeOwnedManifest(plan, plugin) {
+	const identity = directoryIdentity(plugin);
+	if (identity === undefined) return;
+	for (const [file, history] of plan.history) {
+		if (history.directory !== identity) continue;
+		const before = readConfig("json", history.before);
+		if (before.name !== undefined || typeof before.mcpServers === "string" || Array.isArray(before.mcpServers) || claudeServer(before) !== undefined) continue;
+		const after = readConfig("json", history.after);
+		if (after.name === "paotui" && claudeServer(after) !== undefined) return { file, history };
+	}
+}
+
+function claudeHistoryPath(plan, current, recorded) {
+	if (!plan.history.has(recorded)) return current;
+	if (physicalPath(current) === physicalPath(recorded)) return recorded;
+	// The directory identity already matched; its old spelling may no longer resolve.
+	plan.history.set(current, plan.history.get(recorded));
+	plan.history.delete(recorded);
+	plan.historyChanged = true;
+	return current;
+}
+
+function claudeSkillsEntries(skills) {
+	try {
+		return readdirSync(skills, { withFileTypes: true });
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+		return [];
+	}
+}
+
+function claudeDestination(plan, dir) {
+	const skills = path.join(dir, "skills");
+	const entries = claudeSkillsEntries(skills);
+	const occupied = [];
+	let plugin = path.join(skills, "paotui"), owner;
+	for (const entry of entries) {
+		if (!isClaudeDestination(entry.name)) continue;
+		const directory = path.join(skills, entry.name);
+		const record = claudeOwnedManifest(plan, directory);
+		if (record) {
+			plugin = directory;
+			owner = record;
+		} else occupied.push(directory);
+	}
+	let manifestPath = claudeManifest(plugin), guidePath = claudeGuide(plugin);
+	if (owner) {
+		manifestPath = claudeHistoryPath(plan, manifestPath, owner.file);
+		guidePath = claudeHistoryPath(plan, guidePath, claudeGuide(path.dirname(path.dirname(owner.file))));
+	}
+	return { skills, entries, occupied, plugin, manifestPath, guidePath, owned: owner?.history };
+}
+
+function claudeOwnedDirectories(plugin) {
+	const guide = path.dirname(claudeGuide(plugin));
+	return [path.dirname(claudeManifest(plugin)), guide, path.dirname(guide), plugin];
 }
 
 function claudePluginMcpSources(plan, plugin, file, manifest, includeInline = true) {
@@ -99,39 +148,38 @@ function claudePluginMcpSources(plan, plugin, file, manifest, includeInline = tr
 	return sources;
 }
 
-function refuseClaude(conflicts, command = "install") {
-	if (!conflicts.length) return;
+function refuseClaude(conflicts, command = "install", occupied = []) {
+	if (!conflicts.length && !occupied.length) return;
 	const sources = new Set(), remedies = new Set();
 	for (const [source, remedy] of conflicts) {
 		sources.add(source);
 		remedies.add(remedy);
 	}
+	const blocked = [];
+	if (sources.size) blocked.push(`${[...sources].join(", ")}: paotui registration outside the installer`);
+	if (occupied.length) {
+		blocked.push(`${occupied.join(", ")}: Claude skills destination not created by the installer`);
+		for (const plugin of occupied) remedies.add(`move "${plugin}" outside "${path.dirname(plugin)}"`);
+	}
 	const recovery = remedies.size > 1 ? "complete all of these removals: " : "";
-	throw new Error(`${[...sources].join(", ")}: paotui registration outside the installer; ${recovery}${[...remedies].join("; ")}, then rerun ${command}`);
+	throw new Error(`${blocked.join("; ")}; ${recovery}${[...remedies].join("; ")}, then rerun ${command}`);
 }
 
 function claudeSource(source, referenced, manifest) {
 	return referenced ? `${source} (referenced by "${manifest}")` : source;
 }
 
-function collectClaudeSkills(plan, skills, managedPlugin, conflicts) {
-	let entries;
-	try {
-		entries = readdirSync(skills, { withFileTypes: true });
-	} catch (error) {
-		if (error.code === "ENOENT") return;
-		throw error;
-	}
-	const destination = path.join(skills, "paotui");
+function collectClaudeSkills(plan, skills, entries, managedPlugin, conflicts) {
 	for (const entry of entries) {
+		if (isClaudeDestination(entry.name)) continue;
 		const plugin = path.join(skills, entry.name);
-		if (plugin === managedPlugin || !entry.isDirectory() && !(entry.isSymbolicLink() && statSync(plugin, { throwIfNoEntry: false })?.isDirectory())) continue;
-		const file = path.join(plugin, ".claude-plugin", "plugin.json");
-		// The destination gains a manifest at install; ordinary skills do not.
-		if (plugin !== destination && plan.file(file).after === null) continue;
+		if (!entry.isDirectory() && !(entry.isSymbolicLink() && statSync(plugin, { throwIfNoEntry: false })?.isDirectory())) continue;
+		if (managedPlugin && physicalPath(plugin) === managedPlugin) continue;
+		const file = claudeManifest(plugin);
+		if (plan.file(file).after === null) continue;
 		const manifest = plan.value(file, "json");
 		const sources = claudePluginMcpSources(plan, plugin, file, manifest);
-		const foreignPlugin = manifest.name === "paotui" || plugin === destination && manifest.name !== undefined;
+		const foreignPlugin = manifest.name === "paotui";
 		if (!foreignPlugin && !sources.size) continue;
 		let remedy = `move "${plugin}" outside "${skills}"`;
 		for (const referenced of sources.values()) {
@@ -159,9 +207,9 @@ function collectClaudePluginInventory(plan, dir, plugins, conflicts) {
 	}
 }
 
-function collectClaudeOwnedServer(plan, dir, file, manifest, conflicts) {
+function collectClaudeOwnedServer(plan, plugin, file, manifest, conflicts) {
 	let hasReferencedServer = false;
-	for (const [source, referenced] of claudePluginMcpSources(plan, claudePlugin(dir), file, manifest, false)) {
+	for (const [source, referenced] of claudePluginMcpSources(plan, plugin, file, manifest, false)) {
 		hasReferencedServer ||= referenced;
 		const remedy = referenced
 			? `remove the referenced paotui MCP entries and their references together, and restore the installer-managed inline definition in "${file}"`
@@ -193,14 +241,12 @@ export function checkClaudeInstall(plan, { dir, file }, cwd, plugins) {
 				conflicts.push([source, `from "${directory}", run claude mcp remove paotui -s project`]);
 		}
 	}
-	const manifestPath = claudeManifest(dir);
-	const manifest = plan.value(manifestPath, "json");
-	const owned = claudeOwnedManifest(plan, manifestPath);
-	const plugin = claudePlugin(dir);
-	collectClaudeSkills(plan, path.dirname(plugin), owned && plugin, conflicts);
+	const { skills, entries, occupied, plugin, manifestPath, guidePath, owned } = claudeDestination(plan, dir);
+	const manifest = owned ? plan.value(manifestPath, "json") : {};
+	collectClaudeSkills(plan, skills, entries, owned && physicalPath(plugin), conflicts);
 	collectClaudePluginInventory(plan, dir, plugins, conflicts);
-	if (owned) collectClaudeOwnedServer(plan, dir, manifestPath, manifest, conflicts);
-	refuseClaude(conflicts);
+	if (owned) collectClaudeOwnedServer(plan, plugin, manifestPath, manifest, conflicts);
+	refuseClaude(conflicts, "install", occupied);
 	if (owned) {
 		const server = claudeServer(manifest);
 		if (server !== undefined) {
@@ -209,7 +255,7 @@ export function checkClaudeInstall(plan, { dir, file }, cwd, plugins) {
 				throw new Error(`${manifestPath}: the installer-managed paotui MCP registration has overlapping edits; undo those edits and rerun install`);
 		}
 	}
-	return { manifestPath, manifest, owned };
+	return { plugin, manifestPath, guidePath, manifest, owned };
 }
 
 function claudeEnvEdits(env, previous) {
@@ -249,16 +295,15 @@ function claudeOnlyPreference({ before, after }) {
 }
 
 export function finishClaudeUninstall(plan, { dir }) {
-	const file = claudeManifest(dir);
-	const owned = claudeOwnedManifest(plan, file);
+	const { plugin, manifestPath: file, guidePath, owned } = claudeDestination(plan, dir);
 	if (!owned) return [];
 	const manifest = plan.value(file, "json");
 	const conflicts = [];
-	collectClaudeOwnedServer(plan, dir, file, manifest, conflicts);
+	collectClaudeOwnedServer(plan, plugin, file, manifest, conflicts);
 	refuseClaude(conflicts, "uninstall");
 	if (claudeServer(manifest) !== undefined) rebaseClaudeEnv(plan, file, claudeServer(manifest), owned);
 	const settings = path.join(dir, "settings.json");
-	const reversible = new Set([file, claudeGuide(dir), claudeRule(dir)]);
+	const reversible = new Set([file, guidePath, claudeRule(dir)]);
 	if (plan.history.has(settings) && claudeOnlyPreference(plan.history.get(settings))) reversible.add(settings);
 	const retained = [];
 	for (const [target, history] of plan.history) {
@@ -268,7 +313,10 @@ export function finishClaudeUninstall(plan, { dir }) {
 	}
 	const entries = plan.finish(true);
 	for (const entry of entries) {
-		if (entry.file === plan.stateFile && retained.length) entry.after = json(retained);
+		if (entry.file === plan.stateFile) {
+			if (retained.length) entry.after = json(retained);
+			entry.prune = { paths: claudeOwnedDirectories(plugin), identity: owned.directory };
+		}
 		// An upgrade can rebase `before` to an empty object; only an original file has a backup.
 		if ((entry.file !== file && entry.file !== settings) || entry.after === null || plan.history.get(entry.file).backup !== undefined) continue;
 		const hasLaterEdits = Object.keys(readConfig("json", entry.after)).length || configComments("json", entry.after).length;
@@ -380,7 +428,7 @@ function requireAvailable(exclusive, disabled, file) {
 export const hostWriters = {
 	claude(plan, config, ctx, exclusive) {
 		const { dir, file } = config;
-		const { manifestPath, manifest, owned } = checkClaudeInstall(plan, config, ctx.cwd, ctx.claudePlugins);
+		const { plugin, manifestPath, guidePath, manifest, owned } = checkClaudeInstall(plan, config, ctx.cwd, ctx.claudePlugins);
 		const settings = path.join(dir, "settings.json");
 		const user = plan.value(settings, "json");
 		const existing = claudeServer(manifest);
@@ -401,7 +449,8 @@ export const hostWriters = {
 		const preferences = preference === undefined && !owned && !plan.history.has(settings) ? [put(claudePreference, true)] : [];
 		if (preferences.length || plan.history.has(settings)) plan.config(settings, "json", preferences, [claudePreference]);
 		plan.config(manifestPath, "json", changes);
-		plan.text(claudeGuide(dir), skill(ctx.guidance));
+		if (!owned) plan.directoryClaim = { paths: claudeOwnedDirectories(plugin), file: manifestPath };
+		plan.text(guidePath, skill(ctx.guidance));
 		plan.text(claudeRule(dir), ctx.guidance);
 		return unsupported(exclusive);
 	},
