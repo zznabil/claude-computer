@@ -328,6 +328,66 @@ for (const scope of ["local", "project", "known project", "known ancestor", "inl
 	});
 }
 
+test("Claude ignores an ordinary skill's MCP example until the directory has a plugin manifest", t => {
+	const { configs, root, invoke } = scratch(t);
+	const skills = path.join(configs.claude.dir, "skills");
+	const ordinary = path.join(skills, "ordinary-skill");
+	const example = path.join(ordinary, ".mcp.json");
+	const skill = path.join(ordinary, "SKILL.md");
+	const manifest = path.join(ordinary, ".claude-plugin", "plugin.json");
+	const original = '{"mcpServers":{"paotui":{"command":"example"},"sibling":{"command":"keep"}}}\n';
+	const load = "---\nname: ordinary-skill\ndescription: An ordinary skill.\n---\nUse this example.\n";
+	write(example, original);
+	write(skill, load);
+
+	const install = ["install", "--all"];
+	assert.match(invoke(install)[0], /^claude: installed/);
+	invoke(["uninstall", "claude"]);
+	const installedTree = readdirSync(root, { recursive: true }).sort();
+	const plugin = '{"name":"ordinary-skill","version":"1.0.0"}\n';
+	write(manifest, plugin);
+	assert.throws(() => invoke(install), error =>
+		error.message.includes(example) && error.message.includes(`move "${ordinary}" outside "${skills}"`));
+	assert.equal(read(example), original);
+	assert.equal(read(skill), load);
+	assert.equal(read(manifest), plugin);
+	assert.deepEqual(readdirSync(root, { recursive: true }).sort(), installedTree);
+});
+
+test("Claude gives one complete recovery for simultaneous direct and plugin registrations", t => {
+	const { configs, root, temp, invoke } = scratch(t);
+	const { file, dir } = configs.claude;
+	const skills = path.join(dir, "skills");
+	const plugin = path.join(skills, "zz-desktop");
+	const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
+	const reference = path.join(plugin, "local-servers.json");
+	const direct = '{"mcpServers":{"paotui":{"command":"direct"},"sibling":{"command":"keep"}}}\n';
+	const config = '{"name":"paotui","mcpServers":[{"paotui":{"command":"inline"}},"./local-servers.json"]}\n';
+	const separate = '{"mcpServers":{"paotui":{"command":"referenced"},"review":{"command":"keep"}}}\n';
+	write(file, direct);
+	write(manifest, config);
+	write(reference, separate);
+	const install = ["install", "--all"];
+	const move = `move "${plugin}" outside "${skills}"`;
+	assert.throws(() => invoke(install), error => {
+		for (const detail of [file, manifest, reference, "complete all of these removals", "claude mcp remove paotui -s user", move, "rerun install"])
+			assert.ok(error.message.includes(detail), error.message);
+		assert.equal(error.message.indexOf(move), error.message.lastIndexOf(move));
+		return true;
+	});
+	assert.equal(read(file), direct);
+	assert.equal(read(manifest), config);
+	assert.equal(read(reference), separate);
+	assert.ok(!existsSync(root));
+
+	write(file, editConfig("json", direct, [[["mcpServers", "paotui"], undefined, "delete"]]));
+	const saved = path.join(temp, "saved plugin");
+	renameSync(plugin, saved);
+	assert.match(invoke(install)[0], /^claude: installed/);
+	assert.deepEqual(parse(file).mcpServers, { sibling: { command: "keep" } });
+	assert.equal(read(path.join(saved, "local-servers.json")), separate);
+});
+
 test("Claude keeps a disabled skills preference and its options during owned install and upgrade", t => {
 	const { configs, env, invoke, temp } = scratch(t);
 	const { dir } = configs.claude;

@@ -84,28 +84,37 @@ function claudeOwnedManifest(plan, file) {
 	if (after.name === "paotui" && claudeServer(after) !== undefined) return history;
 }
 
-function claudePluginMcpSource(plan, plugin, file, manifest, includeInline = true) {
+function claudePluginMcpSources(plan, plugin, file, manifest, includeInline = true) {
 	const hasServer = config => (config?.mcpServers ?? config)?.paotui !== undefined;
+	const sources = new Map();
 	const definitions = manifest.mcpServers;
 	for (const definition of Array.isArray(definitions) ? definitions : [definitions]) {
 		if (typeof definition === "string") {
 			const source = path.resolve(plugin, definition);
-			if (hasServer(plan.value(source, "json"))) return { source, reference: definition };
-		} else if (includeInline && hasServer(definition)) return { source: file };
+			if (hasServer(plan.value(source, "json"))) sources.set(source, true);
+		} else if (includeInline && hasServer(definition)) sources.set(file, false);
 	}
 	const source = path.join(plugin, ".mcp.json");
-	if (hasServer(plan.value(source, "json"))) return { source };
+	if (!sources.has(source) && hasServer(plan.value(source, "json"))) sources.set(source, false);
+	return sources;
 }
 
-function refuseClaude(source, remedy, command = "install") {
-	throw new Error(`${source}: paotui registration outside the installer; ${remedy}, then rerun ${command}`);
+function refuseClaude(conflicts, command = "install") {
+	if (!conflicts.length) return;
+	const sources = new Set(), remedies = new Set();
+	for (const [source, remedy] of conflicts) {
+		sources.add(source);
+		remedies.add(remedy);
+	}
+	const recovery = remedies.size > 1 ? "complete all of these removals: " : "";
+	throw new Error(`${[...sources].join(", ")}: paotui registration outside the installer; ${recovery}${[...remedies].join("; ")}, then rerun ${command}`);
 }
 
-function claudeSource(conflict, manifest) {
-	return conflict?.reference ? `${conflict.source} (referenced by "${manifest}")` : conflict?.source ?? manifest;
+function claudeSource(source, referenced, manifest) {
+	return referenced ? `${source} (referenced by "${manifest}")` : source;
 }
 
-function checkClaudeSkills(plan, skills, managedPlugin) {
+function collectClaudeSkills(plan, skills, managedPlugin, conflicts) {
 	let entries;
 	try {
 		entries = readdirSync(skills, { withFileTypes: true });
@@ -113,52 +122,66 @@ function checkClaudeSkills(plan, skills, managedPlugin) {
 		if (error.code === "ENOENT") return;
 		throw error;
 	}
+	const destination = path.join(skills, "paotui");
 	for (const entry of entries) {
 		const plugin = path.join(skills, entry.name);
 		if (plugin === managedPlugin || !entry.isDirectory() && !(entry.isSymbolicLink() && statSync(plugin, { throwIfNoEntry: false })?.isDirectory())) continue;
 		const file = path.join(plugin, ".claude-plugin", "plugin.json");
+		// The destination gains a manifest at install; ordinary skills do not.
+		if (plugin !== destination && plan.file(file).after === null) continue;
 		const manifest = plan.value(file, "json");
-		const conflict = claudePluginMcpSource(plan, plugin, file, manifest);
-		if (conflict || manifest.name === "paotui" || plugin === path.join(skills, "paotui") && manifest.name !== undefined) {
-			const why = conflict?.reference ? " to remove the active manifest reference and its server together" : "";
-			refuseClaude(claudeSource(conflict, file), `move "${plugin}" outside "${skills}"${why}`);
+		const sources = claudePluginMcpSources(plan, plugin, file, manifest);
+		const foreignPlugin = manifest.name === "paotui" || plugin === destination && manifest.name !== undefined;
+		if (!foreignPlugin && !sources.size) continue;
+		let remedy = `move "${plugin}" outside "${skills}"`;
+		for (const referenced of sources.values()) {
+			if (!referenced) continue;
+			remedy += " to remove the active manifest reference and its server together";
+			break;
 		}
+		if (foreignPlugin) conflicts.push([file, remedy]);
+		for (const [source, referenced] of sources) conflicts.push([claudeSource(source, referenced, file), remedy]);
 	}
 }
 
-function checkClaudePluginInventory(plan, dir, plugins) {
+function collectClaudePluginInventory(plan, dir, plugins, conflicts) {
 	const registry = claudeRegistry(dir);
 	for (const { id, scope, installPath, projectPath, mcpServers } of plugins) {
 		const file = installPath && path.join(installPath, ".claude-plugin", "plugin.json");
-		const conflict = file && claudePluginMcpSource(plan, installPath, file, plan.value(file, "json"));
-		if (id.split("@", 1)[0] !== "paotui" && !claudeServer({ mcpServers }) && !conflict) continue;
-		const source = conflict ? `${claudeSource(conflict, file)} (plugin registered in "${registry}")` : registry;
+		const sources = file && claudePluginMcpSources(plan, installPath, file, plan.value(file, "json"));
+		if (!id.startsWith("paotui@") && id !== "paotui" && mcpServers?.paotui === undefined && !sources?.size) continue;
 		const scoped = scope === "local" || scope === "project";
 		const from = scoped && projectPath ? `from "${path.normalize(projectPath)}", ` : "";
 		const removal = scope === "managed" ? `ask your Claude administrator to remove "${id}"`
 			: `${from}run claude plugin uninstall "${id}" --scope ${scoped ? scope : "user"}`;
-		refuseClaude(source, removal);
+		conflicts.push([registry, removal]);
+		if (sources) for (const [source, referenced] of sources) conflicts.push([claudeSource(source, referenced, file), removal]);
 	}
 }
 
-function checkClaudeOwnedServer(plan, dir, file, manifest, command) {
-	const conflict = claudePluginMcpSource(plan, claudePlugin(dir), file, manifest, false);
-	if (conflict?.reference) refuseClaude(claudeSource(conflict, file),
-		`remove the paotui MCP entry and its reference together, and restore the installer-managed inline definition in "${file}"`, command);
-	if (conflict) refuseClaude(conflict.source, `remove the paotui MCP entry from "${conflict.source}"`, command);
-	if (typeof manifest.mcpServers === "string" || Array.isArray(manifest.mcpServers))
-		throw new Error(`${file}: the installer-managed paotui plugin has an external MCP definition; restore its inline MCP definition and rerun ${command}`);
+function collectClaudeOwnedServer(plan, dir, file, manifest, conflicts) {
+	let hasReferencedServer = false;
+	for (const [source, referenced] of claudePluginMcpSources(plan, claudePlugin(dir), file, manifest, false)) {
+		hasReferencedServer ||= referenced;
+		const remedy = referenced
+			? `remove the referenced paotui MCP entries and their references together, and restore the installer-managed inline definition in "${file}"`
+			: `remove the paotui MCP entry from "${source}"`;
+		conflicts.push([claudeSource(source, referenced, file), remedy]);
+	}
+	if (!hasReferencedServer && (typeof manifest.mcpServers === "string" || Array.isArray(manifest.mcpServers)))
+		conflicts.push([file, `restore the installer-managed inline MCP definition in "${file}"`]);
 }
 
 export function checkClaudeInstall(plan, { dir, file }, cwd, plugins) {
+	const conflicts = [];
 	const config = plan.value(file, "json");
-	if (claudeServer(config) !== undefined) refuseClaude(file, "run claude mcp remove paotui -s user");
+	if (claudeServer(config) !== undefined) conflicts.push([file, "run claude mcp remove paotui -s user"]);
 	const projects = new Set([path.resolve(cwd)]);
 	for (const [project, settings] of Object.entries(config.projects ?? {})) {
 		if (!path.isAbsolute(project) || !statSync(project, { throwIfNoEntry: false })?.isDirectory()) continue;
 		const directory = path.normalize(project);
 		if (claudeServer(settings ?? {}) !== undefined)
-			refuseClaude(file, `from "${directory}", run claude mcp remove paotui -s local`);
+			conflicts.push([file, `from "${directory}", run claude mcp remove paotui -s local`]);
 		projects.add(directory);
 	}
 	const checked = new Set();
@@ -167,17 +190,18 @@ export function checkClaudeInstall(plan, { dir, file }, cwd, plugins) {
 			checked.add(directory.toLowerCase());
 			const source = path.join(directory, ".mcp.json");
 			if (claudeServer(plan.value(source, "json")) !== undefined)
-				refuseClaude(source, `from "${directory}", run claude mcp remove paotui -s project`);
+				conflicts.push([source, `from "${directory}", run claude mcp remove paotui -s project`]);
 		}
 	}
 	const manifestPath = claudeManifest(dir);
 	const manifest = plan.value(manifestPath, "json");
 	const owned = claudeOwnedManifest(plan, manifestPath);
 	const plugin = claudePlugin(dir);
-	checkClaudeSkills(plan, path.dirname(plugin), owned && plugin);
-	checkClaudePluginInventory(plan, dir, plugins);
+	collectClaudeSkills(plan, path.dirname(plugin), owned && plugin, conflicts);
+	collectClaudePluginInventory(plan, dir, plugins, conflicts);
+	if (owned) collectClaudeOwnedServer(plan, dir, manifestPath, manifest, conflicts);
+	refuseClaude(conflicts);
 	if (owned) {
-		checkClaudeOwnedServer(plan, dir, manifestPath, manifest, "install");
 		const server = claudeServer(manifest);
 		if (server !== undefined) {
 			rebaseClaudeEnv(plan, manifestPath, server, owned);
@@ -229,7 +253,9 @@ export function finishClaudeUninstall(plan, { dir }) {
 	const owned = claudeOwnedManifest(plan, file);
 	if (!owned) return [];
 	const manifest = plan.value(file, "json");
-	checkClaudeOwnedServer(plan, dir, file, manifest, "uninstall");
+	const conflicts = [];
+	collectClaudeOwnedServer(plan, dir, file, manifest, conflicts);
+	refuseClaude(conflicts, "uninstall");
 	if (claudeServer(manifest) !== undefined) rebaseClaudeEnv(plan, file, claudeServer(manifest), owned);
 	const settings = path.join(dir, "settings.json");
 	const reversible = new Set([file, claudeGuide(dir), claudeRule(dir)]);
