@@ -774,6 +774,54 @@ for (const form of ["wrapped", "flat"]) test(`Claude refuses to deactivate ${for
 	assert.equal(read(moved), original);
 });
 
+test("Claude groups dependent sibling MCP servers into one uninstall recovery", t => {
+	const { configs, launcher, root, invoke } = scratch(t);
+	const dir = configs.claude.dir;
+	const skills = path.join(dir, "skills");
+	const plugin = path.join(skills, "paotui");
+	const manifest = path.join(plugin, ".claude-plugin", "plugin.json");
+	const settings = path.join(dir, "settings.json");
+	const declarations = [
+		["first.json", "first", { first: { command: "keep-first" } }],
+		["second.json", "second", { mcpServers: { second: { command: "keep-second" } } }],
+		[".mcp.json", "local", { mcpServers: { local: { command: "keep-local" } } }],
+	];
+	invoke(["install", "claude"]);
+	const inline = parse(manifest).mcpServers;
+	const references = ["./first.json", "./second.json"];
+	write(manifest, editConfig("json", read(manifest), [[["mcpServers"], [inline, ...references]]]));
+	const originals = declarations.map(([name, , definition]) => {
+		const original = win("// Keep the sibling declaration.\n" + JSON.stringify(definition) + "\n");
+		write(path.join(plugin, name), original);
+		return original;
+	});
+	const hosts = path.join(root, "hosts");
+	const state = path.join(hosts, readdirSync(hosts).find(name => name.startsWith("claude-")));
+	const files = [manifest, settings, launcher, state, ...declarations.map(([name]) => path.join(plugin, name))];
+	const snapshot = () => files.map(file => [read(file), statSync(file, { bigint: true }).mtimeNs]);
+	const tree = () => [dir, root].map(directory => readdirSync(directory, { recursive: true }).sort());
+	const before = snapshot(), paths = tree();
+	const args = ["uninstall", "claude"];
+	assert.throws(() => invoke(args), ({ message }) => {
+		assert.match(message, /uninstall would disable sibling Claude MCP servers/);
+		for (const [file, name] of declarations) assert.ok(message.includes(`"${name}" from "${path.join(plugin, file)}"`), message);
+		assert.ok(message.includes(`restore the installer-managed inline MCP definition in "${manifest}"`), message);
+		assert.ok(message.includes(state), message);
+		assert.equal(message.match(/rerun uninstall/g)?.length, 1, message);
+		return true;
+	});
+	assert.deepEqual(snapshot(), before);
+	assert.deepEqual(tree(), paths);
+
+	const separate = path.join(skills, "keep-siblings");
+	write(path.join(separate, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "keep-siblings", version: "1.0.0", mcpServers: references }));
+	for (const [file] of declarations) renameSync(path.join(plugin, file), path.join(separate, file));
+	write(manifest, editConfig("json", read(manifest), [[["mcpServers"], inline]]));
+	assert.match(invoke(args)[0], /uninstalled; restored managed edits/);
+	assert.ok(!existsSync(plugin));
+	assert.deepEqual(declarations.map(([file]) => read(path.join(separate, file))), originals);
+});
+
 test("Claude refuses incompatible saved data for two disabled plugins before writing", t => {
 	const { configs, invoke, launcher } = scratch(t);
 	const { dir } = configs.claude;
