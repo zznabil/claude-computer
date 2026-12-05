@@ -3,7 +3,7 @@
 ![Six agent hosts use the paotui MCP server over stdio; separate native sessions handle window listing and other calls on Windows.](assets/how-it-works.svg)
 
 **TL;DR:** paotui (跑腿, ‘errand runner’) gives six agent hosts window-targeted desktop control on Windows.  
-Requires Windows build 22000 or later (Windows 11 or Server 2025) and Node.js 18+ on x64 or Arm64. The [oh-my-pi](https://github.com/can1357/oh-my-pi) native addon is pinned to `19.4.4`.
+Requires Windows build 22000 or later (Windows 11 or Server 2025) and Node.js 18+ on x64 or Arm64. Uses [oh-my-pi](https://github.com/can1357/oh-my-pi)’s `@oh-my-pi/pi-natives-win32-<arch>@19.4.4`.
 
 ## Quick start
 
