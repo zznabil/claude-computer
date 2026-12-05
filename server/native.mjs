@@ -14,7 +14,7 @@ import { SETTINGS } from "./config.mjs";
 import { dataDir } from "./settings.mjs";
 import { findBundledAddon } from "./platform.mjs";
 
-export const NATIVE_VERSION = "19.3.0";
+export const NATIVE_VERSION = "19.4.4";
 const LEAF = `@oh-my-pi/pi-natives-win32-${process.arch}`;
 
 /** Desktop methods this server calls; an addon without them is the wrong ABI. */
@@ -41,7 +41,7 @@ function npmInstall(dir, log) {
 		path.join(dir, "package.json"),
 		JSON.stringify({ name: "paotui-deps", private: true, dependencies: { [LEAF]: NATIVE_VERSION } }, null, 2),
 	);
-	log(`installing ${LEAF}@${NATIVE_VERSION} into ${dir} (one-time; about 130–155 MB unpacked)`);
+	log(`installing ${LEAF}@${NATIVE_VERSION} into ${dir} (one-time; about 145–170 MB unpacked)`);
 	// npm is npm.cmd on Windows, which needs cmd.exe; a fixed command string avoids
 	// spawn's args-with-shell path (DEP0190). stdout carries the MCP protocol, so npm
 	// output goes to stderr only.

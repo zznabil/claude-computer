@@ -10,6 +10,11 @@ All notable changes to this plugin. Versions follow [Semantic Versioning](https:
   - `element_select_text` is no longer available.
   - `click`, `element_click` and `element_press` reject the `menu` option with `InvalidArguments`.
   - `open_application` rejects the `app` and `reveal` options with `InvalidArguments`.
+- Update the bundled Windows desktop addon to 19.4.4. [Issue #16](https://github.com/zznabil/paotui/issues/16)
+
+### Fixed
+
+- Keep readback and manual recovery guidance when Windows cannot verify a target's integrity.
 
 ## [0.11.1] - 2026-12-04
 

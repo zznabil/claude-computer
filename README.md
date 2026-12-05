@@ -58,7 +58,7 @@ Uninstall restores only that host's managed edits, including its `--exclusive` s
 
 Ask an installed host to list your open windows. For direct use without the installer, Claude Code still supports `claude plugin install paotui@paotui` after `claude plugin marketplace add zznabil/paotui`, and Antigravity supports `agy plugin install https://github.com/zznabil/paotui`.
 
-Direct repository plugins download `@oh-my-pi/pi-natives-win32-<arch>@19.3.0` on first use. If migrating from `computer@claude-computer`, remove that older plugin and update its tool allow-lists.
+Direct repository plugins download `@oh-my-pi/pi-natives-win32-<arch>@19.4.4` on first use. If migrating from `computer@claude-computer`, remove that older plugin and update its tool allow-lists.
 
 ## When paotui interrupts
 
