@@ -151,10 +151,11 @@ test("refuse setting blocks takeover, desktop input, raises and focus before sen
 	});
 });
 
-test("fallback setting does not refuse a raise action before native", async () => {
+test("fallback mode reports unsupported element raise with the window route", async () => {
 	await withServer({ PAOTUI_TAKEOVER: "fallback" }, async s => {
 		const r = await s.call("element_press", { ref: "e999999", action: "raise" });
-		assert.doesNotMatch(textOf(r), /^BackgroundUnavailable/);
+		assert.equal(r.isError, true);
+		assert.match(textOf(r), /^InvalidArguments: unsupported action "raise"; valid actions: .*use raise_window.*nothing was sent$/);
 	});
 });
 
