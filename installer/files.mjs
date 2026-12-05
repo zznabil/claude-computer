@@ -73,6 +73,7 @@ const isMapping = value => value !== null && typeof value === "object" && !Array
 
 const own = (value, key) => value && Object.hasOwn(value, key) ? value[key] : undefined;
 const registrations = [
+	["paotui"],
 	["mcpServers", "paotui"], ["mcp_servers", "paotui"],
 	["mcp", "paotui"], ["mcp", "servers", "paotui"],
 ];
@@ -321,11 +322,9 @@ export class FilePlan {
 				if (!changed && (!previous || !entry.userBooleans)) continue;
 				const adopted = previous && rebaseBooleans(entry.before.text, previous, entry.userBooleans, this.yamlVersion);
 				const before = adopted ? undo(entry.file, entry.before.text, adopted, this.yamlVersion) : entry.before.text;
-				if (!changed && adopted === previous) continue;
 				const backup = previous ? previous.backup : entry.before.text !== null ? this.backupFor(entry.file) : undefined;
-				this.history.set(entry.file, {
-					before, after: entry.after, format: entry.format, backup, metadata: previous?.metadata ?? entry.metadata,
-				});
+				if (!changed && adopted === previous) continue;
+				this.history.set(entry.file, { before, after: entry.after, format: entry.format, backup });
 				updated = true;
 			}
 			if (updated) this.text(this.stateFile, json([...this.history]));
